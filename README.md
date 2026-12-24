@@ -1,0 +1,89 @@
+# FDBase Mobile
+
+Official pure-native **Android (Kotlin 2 + Jetpack Compose)** and **iOS (Swift 6 + SwiftUI)** clients for **[FDBase](https://github.com/fdbase/fdbase)**, unified around **Tone UI v1.3 (`TN-BRAND-111`)** and the FDBase L2 OpenAPI 3.1 + SSE + L1 Tone IR contracts.
+
+## Architecture Overview
+
+```text
++--------------------------------------+       +--------------------------------------+
+|   Pure Native Android (android/)     |       |     Pure Native iOS (ios/)           |
+|  - Kotlin 2 + Jetpack Compose        |       |  - Swift 6 (Strict Concurrency)      |
+|  - ToneTheme (zero M3 color bleed)   |       |  - SwiftUI + Swift Charts            |
+|  - Keystore / Tink + Custom Tabs     |       |  - Keychain + ASWebAuthentication    |
+|  - Room cache + Outbox + SSE         |       |  - GRDB.swift WAL + URLSession.bytes |
++------------------+-------------------+       +-------------------+------------------+
+                   |                                               |
+                   +---- shared/ (Tone UI v1.3 SSOT + Tone IR) ----+
+                                           |
+                       HTTPS / SPKI Pinning + OIDC PKCE + SSE
+                                           v
+                       +--------------------------------------+
+                       |  FDBase Control Plane (fdbase/fdbase)|
+                       |  Go static binary + Standard PG17    |
+                       +--------------------------------------+
+```
+
+## Key Design Principles
+
+- **100% Pure Native UI**: No React Native, Flutter, or WebView shells for core workflows. Both platforms share deterministic **Tone UI v1.3** design tokens and **L1 Tone IR** golden fixtures while honoring native ergonomics, accessibility, IME handling, and 60/120Hz performance budgets.
+- **Zero Embedded Database / Zero Docker**: Mobile clients never embed PostgreSQL or Docker. Local SQLite storage (Room on Android, GRDB.swift on iOS) acts solely as an offline cache and idempotent write outbox synchronized with `fdbased`.
+- **Single Source of Truth for Tone UI v1.3**: [`shared/tokens/tone-tokens.json`](shared/tokens/tone-tokens.json) deterministically generates both [`shared/generated/android/ToneTokens.kt`](shared/generated/android/ToneTokens.kt) and [`shared/generated/ios/ToneTokens.swift`](shared/generated/ios/ToneTokens.swift), verified in CI against drift.
+- **Native L1 Tone IR Rendering**: Both clients render all **14 L1 Tone IR block kinds** and **9 chart kinds** defined in [`shared/contracts/tone-ir-golden.json`](shared/contracts/tone-ir-golden.json), plus graceful mobile degradation for extension `ui-manifest` entries via `platforms: ["web", "desktop", "mobile"]`.
+- **Hardware-Backed Security**: Multi-server onboarding via `fdb://pair` and `/api/v1/capabilities` version-skew checks, OIDC PKCE, hardware Keystore/Tink (Android) & Keychain (iOS), and SPKI certificate pinning for private-LAN self-signed servers.
+
+## Documentation & Constitutions
+
+| Document | Purpose |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | Concise AI-Native execution constitution & hard redlines |
+| [docs/MOBILE_ARCHITECTURE.md](docs/MOBILE_ARCHITECTURE.md) | Shared mobile architecture, FDBase L2 OpenAPI/SSE contract inventory, security & parity model |
+| [docs/TONE_UI_MOBILE_SPEC.md](docs/TONE_UI_MOBILE_SPEC.md) | Tone UI v1.3 (`TN-BRAND-111`) native Compose/SwiftUI token mapping, 14+9 Tone IR spec & static rules |
+| [docs/ANDROID_CONSTITUTION.md](docs/ANDROID_CONSTITUTION.md) | Pure native Android engineering constitution (Kotlin 2, Compose, Gradle DAG, Konsist/Roborazzi) |
+| [docs/IOS_CONSTITUTION.md](docs/IOS_CONSTITUTION.md) | Pure native iOS engineering constitution (Swift 6, SwiftUI, SwiftPM DAG, Swift Testing/Snapshots) |
+
+## Repository Layout
+
+```text
+.
+├── docs/                           # Shared architecture, Tone UI spec & Android/iOS constitutions
+├── shared/
+│   ├── tokens/tone-tokens.json     # Tone UI v1.3 semantic token SSOT (Light + Dark, sRGB/P3)
+│   ├── contracts/tone-ir-golden.json # L1 Tone IR golden fixtures (14 blocks + 9 charts + platforms)
+│   └── generated/
+│       ├── android/ToneTokens.kt   # Deterministically generated Kotlin Compose tokens
+│       └── ios/ToneTokens.swift    # Deterministically generated Swift 6 Sendable tokens
+├── scripts/
+│   ├── generate-tone-tokens.py     # Stdlib-only Kotlin + Swift token generator (--check supported)
+│   ├── test_generate_tone_tokens.py # Unit tests for deterministic token generation
+│   └── check-mobile-repo.py        # Repo hygiene, links, schemas, token drift & SHA-pinned CI gate
+├── android/                        # Pure native Android app & modules (scaffolded in M0)
+├── ios/                            # Pure native iOS app & SwiftPM packages (scaffolded in M0)
+├── AGENTS.md                       # AI-Native repository constitution
+├── VERSION                         # Release version source
+└── .github/workflows/ci.yml        # SHA-pinned CI gate (hygiene + future Android/iOS path hooks)
+```
+
+## Local Verification
+
+```bash
+# Regenerate Kotlin & Swift Tone UI tokens from shared/tokens/tone-tokens.json
+python3 scripts/generate-tone-tokens.py
+
+# Run token codegen unit tests
+python3 -m unittest scripts/test_generate_tone_tokens.py -v
+
+# Run full repository hygiene, Markdown link, JSON schema, token drift & CI checks
+python3 scripts/check-mobile-repo.py
+```
+
+## Related Repositories
+
+- **Core Control Plane & Web OS**: [github.com/fdbase/fdbase](https://github.com/fdbase/fdbase)
+- **Desktop Client & Edge Compute Sidecar**: [github.com/fdbase/desktop](https://github.com/fdbase/desktop)
+- **Official Plugins**: [github.com/fdbase/plugins](https://github.com/fdbase/plugins)
+- **Official Templates & Themes**: [github.com/fdbase/templates](https://github.com/fdbase/templates)
+- **Extension & Template Registry**: [github.com/fdbase/registry](https://github.com/fdbase/registry)
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

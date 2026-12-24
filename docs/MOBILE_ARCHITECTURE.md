@@ -1,0 +1,184 @@
+# FDBase 原生移动端架构总纲（`github.com/fdbase/mobile`）
+
+> **文档定位**：本规范落地 `fdbase/fdbase` 的 [ADR-0005](https://github.com/fdbase/fdbase/blob/main/docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md) §2.3（`github.com/fdbase`「1 底座 + 2 客户端 + 3 生态仓」拓扑），定义 `github.com/fdbase/mobile` 仓库（`android/` + `ios/` + `shared/`）的系统边界、真实 FDBase L2 服务端契约映射、安全与数据主权红线，以及与上游 `fdbase/fdbase` 的契约一致性 CI 门禁。
+>
+> **上游真源**：
+> - OpenAPI 3.1.0 契约：`fdbase/fdbase:docs/openapi.json`（实测 343 条路径、48 个路由分组）
+> - 架构总纲：`fdbase/fdbase:docs/ARCHITECTURE.md`、`docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md`
+> - 人机交互宪法：`fdbase/fdbase:docs/FRONTEND_DESIGN_PRINCIPLES.md`（v2.0）
+> - 视觉与交互设计真源：[TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md) · [tone-tokens.json](../shared/tokens/tone-tokens.json) · [tone-ir-golden.json](../shared/contracts/tone-ir-golden.json)
+
+---
+
+## 1. 为什么采用「单仓双纯原生 + 共享 L2 契约与 Token SSOT」
+
+`ADR-0005 §2.3` 明确规定：官方原生移动端在 `github.com/fdbase/mobile` 单仓内统一覆盖 iOS 与 Android，严禁按 OS 拆碎仓，也严禁把重型服务端底座或数据库塞进客户端。在技术路线选择上，我们做出如下不可动摇的架构拍板：
+
+1. **100% 纯原生 UI 与平台运行时（零跨端 UI 折中）**：
+   - **Android（`android/`）**：100% **Kotlin 2 + Jetpack Compose**（OpenJDK 21 / `compileSdk = targetSdk = 36` / `minSdk = 26`，自定义 `ToneTheme` 剥离默认 Material 3 色彩与水波纹污染、Kotlin Coroutines / Flow、Room SQLite WAL 离线缓存、**Android Keystore + Google Tink + Proto DataStore**（禁用已废弃的 `EncryptedSharedPreferences`）、OkHttp 5 + SSE、Chrome Custom Tabs OIDC PKCE）。
+   - **iOS（`ios/`）**：100% **Swift 6（Strict Concurrency，Xcode 27.3 / Swift 6.4.4 基线）+ SwiftUI**（原生 `.rect(cornerRadius:, style: .continuous)` G² 连续圆角、URLSession `AsyncBytes` SSE、**GRDB.swift SQLite WAL** 离线缓存与 Outbox、Keychain Services + Secure Enclave、`ASWebAuthenticationSession` OIDC PKCE、原生 Dynamic Type 与 VoiceOver）。
+   - **明确拒绝 React Native / Flutter / KMP Compose Multiplatform UI**：
+     - 避免 JS Bridge / Skia / Impeller 渲染管线在中文 IME 选词（`isComposing`）、系统级安全键盘、Biometric Prompt、后台音频录制/上传、Share Extension、Display P3 广色域与 120Hz ProMotion 物理弹簧阻尼上产生次等体验；
+     - 规避跨端框架升级滞后于 iOS / Android 新系统特性（如系统级 Predictive Back、Live Activities / 通知审批快捷动作、硬件级 Keystore/Secure Enclave 绑定）的长期维护税。
+2. **用「共享声明式契约（`shared/`）」而非「共享渲染引擎」消除双端漂移**：
+   - `shared/tokens/tone-tokens.json`：Tone UI v1.3 (`TN-BRAND-111`) 唯一语义 Token 真源，通过确定性代码生成分别输出 Kotlin `ToneTokens.kt` 与 Swift `ToneTokens.swift`；
+   - `shared/contracts/tone-ir-golden.json`：同步自 `fdbase/fdbase:server/pkg/extsdk/testdata_parity_vectors.json` 与 `tone_ir.go` 的 14 种 L1 Tone IR 积木、9 种图表、12 标准槽位、XSS 负样本及 `platforms` 移动端降级黄金校验向量，Android JUnit 与 iOS Swift Testing 共用同一份 JSON 执行 100% 契约一致性测试；
+   - `shared/openapi/`（或上游 OpenAPI 3.1 锁定快照）：作为 Kotlin / Swift DTO 与接口测试的契约锚点。
+3. **绝对无状态薄客户端定位（Zero Embedded Backend）**：
+   - 与 `fdbase/desktop`（仅 Electron 薄壳 + 本地 Rust `edge/` 算力节点，零内嵌 PG）一脉相承，`fdbase/mobile` **绝不内嵌 PostgreSQL、绝不内嵌 Docker/S3、绝不在手机端运行服务端云端插件代码**。所有业务真源留在客户私有化部署的 `fdbased` 控制面与 PG17 / S3 中。
+
+```text
+github.com/fdbase/mobile
+├── docs/                                  # 架构总纲、Tone UI 移动规范、Android & iOS 原生宪法
+├── shared/
+│   ├── tokens/tone-tokens.json            # Tone UI v1.3 (TN-BRAND-111) SSOT -> Kotlin/Swift Codegen
+│   ├── contracts/tone-ir-golden.json      # L1 Tone IR (14 blocks + 9 charts) + ui-manifest 黄金向量
+│   ├── generated/
+│   │   ├── android/ToneTokens.kt          # 确定性生成的 Compose Token 文件（禁止手改）
+│   │   └── ios/ToneTokens.swift           # 确定性生成的 Swift 6 Sendable Token 文件（禁止手改）
+│   └── openapi/                           # （M0 接入）上游 fdbase/fdbase docs/openapi.json 版本锁
+├── scripts/                               # Token Codegen、单测与仓内架构/契约 CI 门禁（纯 stdlib）
+├── android/                               # 100% Pure Kotlin 2 + Jetpack Compose（M0 落地）
+└── ios/                                   # 100% Pure Swift 6 + SwiftUI（M0 落地）
+```
+
+---
+
+## 2. FDBase L2 服务端真实契约清单（基于 `docs/openapi.json`）
+
+以下所有路径、字段与行为均经 `fdbase/fdbase:docs/openapi.json`（OpenAPI `3.1.0`，共 **343 条路径 / 48 个路由分组**）及对应 Go 处理器实码核验。
+
+### 2.1 多服务器接入、能力握手与版本偏移门禁（Multi-Server Onboarding & Version Skew）
+
+企业私有化用户常同时连接多个 FDBase 实例（如「公司生产环境」「部门测试环境」「个人自托管节点」）。移动端采用 **Profile-Per-Server 隔离模型**（独立 `serverId` 隔离本地缓存库、Keychain/Keystore 凭据槽、TLS Pin 与 Brand 皮肤），每次接入或冷启动必须执行 **2 步握手**：
+
+1. **Step 1：公开能力与版本偏移握手 —— `GET /api/v1/capabilities`**（支持 `ETag` / `If-None-Match` → `304 Not Modified`）
+   - 响应结构（`CapabilitiesOutputBody`）：
+     - `server_version`、`api_version`、`ws_protocol_version`
+     - `min_desktop_version`、`hard_block_below`（版本偏移硬阻断下限；移动端按语义版本校验，若服务端低于客户端最低兼容协议基线或客户端低于服务端 `hard_block_below`，弹出 L0 人话升级提示并阻断写入）
+     - `setup_required`、`setup_token_required`（若实例尚未完成初始化，引导管理员在 Web 端完成 `/api/v1/setup/bootstrap`，不在移动端堆砌初始化运维表单）
+     - `password_login_enabled`、`oidc_enabled`（动态决定登录页展示账号密码、企业 SSO 还是配对码入口）
+     - `features[]`（如 `capabilities`、`password_lifecycle`、`sessions`、`pair_codes` 等功能开关）
+2. **Step 2：1-RTT 壳层引导聚合 —— `GET /api/v1/shell/bootstrap`**（支持 `ETag` / `304`，认证后调用）
+   - 一次网络往返即可取回：`setup`、`brand`（白标名称/文案/色板 `BrandPalette`）、`me`（当前用户与组织）、`spaces[]`、`pending_approvals_count`、`capabilities` 及经 RBAC 预过滤的 `ui_manifest`（含 12 标准槽位与 L1 Tone IR 载荷）。
+   - 若遇到旧版服务端返回 `404`/`405`，自动优雅降级为并发调用 `GET /api/v1/brand`、`GET /api/v1/auth/me`、`GET /api/v1/spaces`、`GET /api/v1/approvals/count?status=pending` 与 `GET /api/v1/extensions/ui-manifest`。
+
+### 2.2 免密扫码配对契约（`fdb://pair` Deep Link & QR Pairing）
+
+完全复用 FDBase 现有 120 秒一次性配对码安全状态机（`server/internal/api/auth/lifecycle.go`）：
+
+1. **生成（Web / Desktop 已登录端）**：`POST /api/v1/auth/pair-codes`（Cookie-only）产出：
+   ```text
+   fdb://pair?origin=https%3A%2F%2Ffdbase.corp.example&code=<SINGLE_USE_CODE>
+   ```
+2. **扫码 / 唤起后先做防 CSRF 非消耗预览**：
+   - 客户端解析 `origin` 与 `code`，先对 `origin` 做 HTTPS / 私有局域网白名单与 TLS 校验；
+   - 调用 `POST {origin}/api/v1/auth/pair-codes/preview`（Body: `{"code": "..."}`，公开且受 IP 限流）；
+   - 响应 `PairCodePreview`：`org_name`、`origin`、`username`、`display_name`、`expires_at`。
+   - **强制二次确认**：客户端在原生 Bottom Sheet 中以 L0 人话展示「即将登录到 `{org_name}`（账号：`{display_name}`）」与剩余有效期，待用户点击主按钮「确认登录」后才真正消耗配对码（防恶意扫码 CSRF）。
+3. **原子兑换凭据**：
+   - 调用 `POST {origin}/api/v1/auth/pair-codes/redeem`，Body：`{"code": "...", "device_id": "<stable-app-uuid>", "device_name": "iPhone 16 Pro / Pixel 9", "enroll_node": false}`（移动端默认 `enroll_node: false`，避免把手机误注册为桌面常驻算力节点）。
+   - 响应 `PairCodeRedeemOutputBody` 同时签发：
+     - `Set-Cookie: fdbase_session=...; HttpOnly; SameSite=...`
+     - `desktop_token`（作用域受控的 Bearer Token，`fdb_...`）、`desktop_token_id`、`desktop_token_expires_at`、`desktop_token_scopes`、`session_id`、`user`、`org`。
+
+### 2.3 认证方式、OIDC PKCE 与会话全生命周期
+
+FDBase OpenAPI `securitySchemes` 声明两套并列标准凭据：
+- **`bearerAuth`（移动端首选）**：`Authorization: Bearer fdb_<token>`（来自 `pair-codes/redeem`、`auth/desktop/exchange` 或用户 `POST /api/v1/auth/tokens` 签发的 scoped PAT），天然免疫移动端 WebView/Cookie Jar 进程回收与跨线程同步问题；
+- **`cookieAuth`（兼容兜底）**：`fdbase_session` HttpOnly Cookie（由 `POST /api/v1/auth/login` 签发，需配合原生安全 Cookie 存储并隔离每个 `serverId`）。
+
+完整登录与会话生命周期端点：
+| 场景 | L2 服务端端点 | 移动端执行契约 |
+| :--- | :--- | :--- |
+| 账号密码登录 | `POST /api/v1/auth/login` | 仅当 `capabilities.password_login_enabled == true` 显示；提交后立即持久化安全会话并拉取 `/api/v1/shell/bootstrap` |
+| 企业 OIDC / SSO（PKCE） | `GET /api/v1/auth/oidc/providers`<br>`GET /api/v1/auth/oidc/{slug}/login`<br>`GET /api/v1/auth/oidc/{slug}/callback`<br>`POST /api/v1/auth/desktop/exchange` | iOS 使用 `ASWebAuthenticationSession`、Android 使用 Chrome Custom Tabs（严禁内嵌 `WKWebView`/`WebView` 跑 OIDC，防范凭据窃取与 IdP 拒绝）；生成 S256 `code_verifier` / `code_challenge`，回调后调用 `POST /api/v1/auth/desktop/exchange` 以 `code + code_verifier + device_name` 换取 Bearer Token |
+| 当前身份与会话自检 | `GET /api/v1/auth/me`<br>`GET /api/v1/auth/sessions` | 展示当前账号与已登录设备列表 |
+| 令牌轮换与远端踢线 | `POST /api/v1/auth/tokens/{id}/rotate`<br>`DELETE /api/v1/auth/sessions/{id}`<br>`POST /api/v1/auth/sessions/revoke-others`<br>`POST /api/v1/auth/logout` | 退出登录立即销毁该 `serverId` 的 Keychain/Keystore 凭据、清空 ETag 缓存与本地离线数据库、取消全部 SSE 连接 |
+| 实时吊销监听（控制面 SSE） | `GET /api/v1/auth/events` | 后台保活/前台长连监听 `auth_revoked` / `session_revoked`；一旦收到立即清除本地凭据并平滑切回登录页（附温和人话提示，零报错弹窗轰炸） |
+
+### 2.4 SSE 流式传输与断线续传协议
+
+FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`，带 `X-Accel-Buffering: no` 与 `: ping` 心跳），移动端**不依赖非标准私有长连接框架**：
+
+1. **AI 对话与多 Agent 实时轨迹流**：
+   - 发起消息：`POST /api/v1/conversations/{id}/messages` → 返回 `202 Accepted`（`{ conversation, run, user_message }`）；
+   - 订阅实时流：`GET /api/v1/conversations/{id}/events`（等价别名 `/api/v1/conversations/{id}/stream`），支持 `Last-Event-ID` 请求头或 `?after_seq=<seq>&run_id=<id>` 精确断点续传；
+   - 真实服务端事件枚举（`server/internal/modules/conversations/types.go`）：
+     - 消息与运行生命周期：`message.created`、`run.started`、`run.completed`、`run.aborted`、`run.failed`、`status`、`context_compacted`
+     - 增量输出与工具轨迹：`thinking_delta`、`text_delta`、`tool_start`、`tool_update`、`tool_end`（L0 界面按《人机交互宪法》聚合为「已查阅 N 份资料」，原始工具名与耗时收拢入 L2 折叠层）
+     - 安全控制事件：`auth_revoked`、`kill_switch`
+   - 停止与中止：`POST /api/v1/conversations/{id}/stop` 或 `/abort`。
+2. **其他标准 SSE 端点**：
+   - `GET /api/v1/auth/events`：账号/会话吊销实时推送；
+   - `GET /api/v1/system/update/events`（管理员，支持 `Last-Event-ID`）：系统升级进度流；
+   - `GET /api/v1/apps/{id}/logs?stream=1`（开发者 L2 视图）：构建/部署日志流。
+3. **移动端 SSE 重连状态机（铁律）**：
+   - 维护持久化 `lastEventSeq`；断网、切换 Wi-Fi/5G 或 App 切回前台时，携带 `Last-Event-ID` + `?after_seq=` 自动无缝续传；
+   - 指数退避 + 全抖动（Full Jitter）：`min(30s, 1s * 2^attempt) * random(0.5..1.0)`；
+   - 遇到 `401 Unauthorized` / `403 Forbidden` / `event: auth_revoked` 立即停止重试并触发鉴权失效边界；
+   - App 退入后台超过 OS 宽限期（iOS ~25s / Android Process Lifecycle `ON_STOP` 后延迟 15s）主动挂起 SSE，切回前台 100ms 内按 `after_seq` 增量补齐，兼顾省电与消息零丢失。
+
+### 2.5 移动端分期域矩阵（MVP → V1 → V2，100% 对齐真实 OpenAPI）
+
+| 阶段 | 核心业务域 | 真实 FDBase L2 API 路由 | 移动端产品职责 |
+| :--- | :--- | :--- | :--- |
+| **MVP（核心闭环）** | 接入、白标与壳层 | `GET /api/v1/capabilities`<br>`GET /api/v1/shell/bootstrap`<br>`GET /api/v1/brand`<br>`GET /api/v1/extensions/ui-manifest` | 多服务器管理、版本偏移检查、企业白标与个人皮肤加载、12 槽位与 L1 Tone IR 发现 |
+| **MVP** | 认证与会话安全 | `POST /api/v1/auth/pair-codes/{preview,redeem}`<br>`POST /api/v1/auth/login`<br>`GET /api/v1/auth/oidc/{providers,{slug}/login,{slug}/callback}`<br>`POST /api/v1/auth/desktop/exchange`<br>`GET /api/v1/auth/events` · `POST /api/v1/auth/logout` | 扫码免密登录、OIDC PKCE、账号密码、设备会话管理与实时吊销 |
+| **MVP** | AI 指挥中心与会话 | `GET\|POST /api/v1/conversations`<br>`GET /api/v1/conversations/unread-summary`<br>`GET\|POST /api/v1/conversations/{id}/messages`<br>`GET /api/v1/conversations/{id}/events`<br>`POST /api/v1/conversations/{id}/{stop,abort,read,compact}` | 流式 AI 对话、群组频道、上下文整理、随时中止生成、未读汇总 |
+| **MVP** | HITL 人工审批总闸 | `GET /api/v1/approvals` · `GET /api/v1/approvals/count`<br>`GET /api/v1/approvals/inbox-summary`<br>`GET /api/v1/approvals/{id}` · `.../timeline`<br>`POST /api/v1/approvals/{id}/decide` · `/cancel`<br>`POST /api/v1/approvals/batch-decide` | 移动最高频刚需：L0–L3 高危动作差异预览、一键批准/拒绝与备注、时间线审计 |
+| **MVP** | 空间、文件与全局检索 | `GET /api/v1/spaces` · `GET /api/v1/spaces/{slug}/tree`<br>`GET\|PUT /api/v1/spaces/{slug}/file`<br>`POST /api/v1/spaces/{slug}/uploads/{init,{upload_id}/complete}`<br>`GET /api/v1/search` · `GET /api/v1/resources/resolve` | 空间浏览、文档/图片只读预览与相册拍照直传（分片/预签名）、`fdb://` 统一门牌跳转、跨全库权限优先检索 |
+| **V1（专业工作台）** | L1 Tone IR 原生积木 & 本体行动 | `POST /api/v1/ontology/spaces/{slug}/namespaces/{ns}/objects/{type}/query`<br>`GET /api/v1/ontology/spaces/{slug}/namespaces/{ns}/objects/{type}/{id}`<br>`POST /api/v1/ontology/spaces/{slug}/namespaces/{ns}/actions/{action}/execute`<br>`GET /api/v1/ontology/spaces/{slug}/actions/executions`<br>`GET /api/v1/dashboard/{overview,brief,widgets}` | 完整渲染全部 **14 种 L1 Tone IR 积木 + 9 种原生图表**，直绑 `ontology://` 对象（自动处理 PSP 掩码 `••••`）与 `action://` 行动（含 Dry-Run 模拟与 HITL 审批跳转） |
+| **V1** | 多维表移动视图 | `GET /api/v1/spaces/{slug}/tables`<br>`GET /api/v1/tables/{id}`<br>`POST /api/v1/tables/{id}/records/query`<br>`GET\|POST\|PATCH\|DELETE /api/v1/tables/{id}/records/{record_id}`<br>`GET /api/v1/spaces/{slug}/preview/sheet` | 卡片流/列表式多维表查阅、单条记录编辑、扫码录入与电子表格只读分页预览 |
+| **V1** | 语音会议与移动端录音 | `GET\|POST /api/v1/spaces/{slug}/meetings`<br>`POST /api/v1/meetings/{id}/audio` · `/transcribe` · `/enhance`<br>`GET /api/v1/meetings/{id}` · `/speakers` · `/action-items`<br>`PATCH /api/v1/meetings/{id}/notes` | 原生后台录音（抗来电中断、本地落盘断点续传）、转写纪要查阅与待办推送 |
+| **V2（全场景协同）** | 日历、项目、协作与只读运维 | `GET\|POST /api/v1/calendar/{calendars,events,find-slots,freebusy}`<br>`GET /api/v1/spaces/{slug}/projects` · `GET /api/v1/projects/{id}/memories`<br>`GET /api/v1/collab/mentions` · `GET\|POST /api/v1/spaces/{slug}/comments`<br>`GET /api/v1/dashboard/governance-health` · `GET /api/v1/system/info` | 日程与空档查询、项目记忆审批、@提及收件箱、管理员只读健康总览与移动端快捷触发工作流（`POST /api/v1/workflows/{id}/trigger`） |
+
+---
+
+## 3. 安全、隐私与数据主权红线（不可妥协）
+
+1. **零内嵌服务端与零静态代码执行**：
+   - 客户端永不内嵌 PG17 / Docker / S3；
+   - 严禁下载并执行任何远程 JS/DEX/Mach-O 补丁；云端插件在移动端仅通过 **L1 声明式 Tone IR（JSON）** 原生渲染，且每份载荷必须经过与 `pkg/extsdk/tone_ir.go` 等价的强校验器（白名单 14 积木 + 9 图表 + `fld_*` + `ontology://`/`action://` + `depth ≤ 16` + `count ≤ 200` + `size ≤ 512 KiB` + 零 XSS 键值扫描）。
+2. **硬件级凭据隔离（Keystore / Keychain）**：
+   - **iOS**：所有 Bearer Token、Session Cookie、SPKI Pin 均存入 Keychain Services，属性固定 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（严禁同步至 iCloud Keychain 泄露企业内网凭据）；支持可选 Face ID / Touch ID 本地生物识别锁（`LAContext`）。
+   - **Android**：使用 Android Keystore（优先 StrongBox / TEE 硬件背书 AES-256-GCM 密钥）加密凭据存储，禁用 `android:allowBackup="true"` 及云端 Auto Backup 导出凭据与缓存库，敏感审批/密钥页按租户策略支持 `FLAG_SECURE` 防截屏。
+   - **按 `serverId` 严格物理隔离**：不同 FDBase 实例的 Token、缓存数据库与文件预览沙箱目录严格分桶，切服时内存状态全量清零。
+3. **传输安全与私有局域网 TLS / SPKI Pinning**：
+   - 公网实例强制 HTTPS（TLS 1.2+），拒绝明文 HTTP；
+   - 企业内网自签证书或私有 CA 场景：严禁「全局关闭证书校验（`TrustAllCerts`）」！采用 **TOFU + SPKI SHA-256 指纹固定（Pinning）**：首次接入私有自签服务器时，在原生 L2 安全确认页展示证书主题与 SPKI SHA-256 指纹，经用户显式信任后将其持久化绑定至该 `serverId`；后续若指纹变更立即硬阻断并告警（防中间人攻击）。
+   - **仅在明确开发调试模式且指向本机回环（`127.0.0.1` / `10.0.2.2`）时**允许明文连接，Release 构建编译期剥离明文放行开关。
+4. **离线优先读缓存 vs 服务端强权威写入（Offline-First Read, Server-Authoritative Write）**：
+   - **只读离线可用**：已访问的空间目录树、最近会话消息、文档预览缓存（受 LRU 容量与租户 TTL 管控）、已批准/待审快照、Tone IR 静态视图与 `brand.json` 落盘加密缓存，地铁/弱网下首帧秒开（Zero Blank Screen）。
+   - **写操作严格服务端权威**：
+     - 普通草稿（未发出的聊天输入、会议录音音频分片、笔记本地草稿）可本地暂存并断点续传；
+     - **所有高危与治理写入（HITL `approvals/{id}/decide`、Ontology `actions/{type}/execute`、权限/会话变更）严禁离线乐观假成功**，必须实时在线获得服务端 2xx 审计回执后才变更 UI 终态，并携带幂等键防弱网重复提交；
+     - 离线只读态下统一遵循《人机交互宪法》：仅在断网时于顶栏温和提示「当前离线，已显示缓存内容」，网络恢复正常即自动静默消失（严禁常驻「在线」绿点自夸条）。
+5. **L2 iframe 槽位移动端优雅降级（`ADR-0005 §2.4`）**：
+   - `GET /api/v1/extensions/ui-manifest` 返回的每个槽位，若 `render_tier == "l2_iframe"` 或 `"l3_iframe"`：
+     - 首先检查 `meta.platforms`（默认若未声明则保守视为 `["web", "desktop"]`）；
+     - 若不含 `"mobile"`：按 `meta.mobile_fallback.mode` 执行确定性降级——`"hide"` 直接隐藏入口，`"summary_card"` 渲染原生 Tone 摘要卡片并附安全外链按钮（调用系统浏览器 `SFSafariViewController` / Custom Tabs 打开，且 `entry_url` 必须通过 `allowed_entry_origins` 白名单校验，拒绝 `javascript:`/`data:`/`http:`/`..` 路径穿越）；
+     - 即使某 L2 槽位显式声明支持 `"mobile"`，也禁止授予其宿主 Token 访问权，仅允许隔离的零特权视图承载。
+6. **全栈错误人话边界（Error-to-Human Boundary）**：
+   - 移动端 HTTP 层统一解析 RFC 9457 `application/problem+json`（含 `code`、`status`、`detail` 与 Huma 422 字段级 `errors[]`），通过中央 `HumanErrorPresenter` 映射为本地化 L0 人话与可恢复动作；
+   - **绝对红线**：严禁将原始 `Throwable.message`、`NSError.localizedDescription`、`HTTP 500` 或 Go 原文错误直出到 Toast / Alert / 页面正文；原始诊断信息仅收纳于可折叠的 L2「查看技术详情 / 复制诊断信息」披露区。
+
+---
+
+## 4. 与上游 `fdbase/fdbase` 的契约同步与 CI/CD 流水线
+
+为确保 `fdbase/mobile` 独立高频发版且永远不与 `fdbase/fdbase` 发生协议或设计漂移，CI 设立 4 条硬门禁：
+
+1. **上游 OpenAPI 契约漂移检测（`ci/contract-parity`）**：
+   - 锁定上游 `fdbase/fdbase:docs/openapi.json` 的 Release Tag 与 SHA-256；每周及每次 PR 自动校验移动端引用的全部 Endpoint、HTTP Method、关键请求/响应字段及 RFC 9457 错误码在上游 OpenAPI 中存在且类型兼容。
+2. **Tone IR 跨语言黄金向量测试（`shared/contracts/tone-ir-golden.json`）**：
+   - Android（JUnit 5）与 iOS（Swift Testing）在每次 PR 上必须用同一份 `tone-ir-golden.json` 跑绿：
+     - 14 种合法积木 + 9 种合法图表全量解析通过；
+     - 全部 9 类安全负样本（XSS / 非 `fld_*` / 非法 `ontology://` / 非法 `action://` / 非法 `chart_type` / 非法 `paper_size`）100% 拒绝；
+     - 3 类 `ui-manifest` 移动端 `platforms` 降级用例行为完全一致。
+3. **Tone UI v1.3 Token Codegen & 静态设计门禁（`TONE-MOBILE-001..012`）**：
+   - 从 `shared/tokens/tone-tokens.json` 生成 `ToneTokens.kt` 与 `ToneTokens.swift` 并执行 `git diff --exit-code` 漂移检查（禁止手改生成文件）；
+   - 运行静态规则扫描（详见 [TONE_UI_MOBILE_SPEC.md §6](TONE_UI_MOBILE_SPEC.md)）：拦截硬编码颜色、`< 12sp/pt` 字号、静息无限动画、非媒体玻璃效果、L0 黑话与原始报错直透。
+4. **双端独立构建与分发**：
+   - **Android**：Gradle Release 构建（R8 + ShrinkResources）+ Detekt / Compose Compiler Metrics + 单元测试 + Instrumented Smoke → 签名 `.aab` / `.apk`（GitHub Releases + Google Play Internal）；
+   - **iOS**：Xcode / SwiftPM Strict Concurrency（Swift 6）构建 + SwiftLint + XCTest / Swift Testing → 签名 `.ipa`（TestFlight + App Store / 企业内网 MDM 分发）。

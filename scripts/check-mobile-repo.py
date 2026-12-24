@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""FDBase Mobile repository hygiene, Tone UI contract & CI gate (stdlib only).
+
+Enforces:
+  1. Governance docs: AGENTS.md budget (<= 75 lines / <= 8192 bytes), required core
+     documents present, and valid relative Markdown links across README.md, AGENTS.md,
+     and docs/**.
+  2. Shared Tone UI v1.3 SSOT & L1 Tone IR golden fixtures:
+     - Valid JSON in shared/tokens/tone-tokens.json (colors light+dark, spacing, radii,
+       typography, motion/springs).
+     - Valid JSON in shared/contracts/tone-ir-golden.json covering all 14 canonical L1
+       Tone IR block kinds and all 9 canonical chart kinds.
+  3. Deterministic token codegen parity: runs scripts/generate-tone-tokens.py --check
+     against shared/generated/android/ToneTokens.kt and shared/generated/ios/ToneTokens.swift.
+  4. Workflow & supply-chain security: 100% 40-char lowercase SHA-pinned GitHub Actions
+     in .github/workflows/*.yml and valid YAML (enforced when --require-yaml is passed).
+  5. Public-repo sanitization: zero workstation home paths and zero private keys /
+     high-confidence secret tokens across all tracked/untracked non-ignored text files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+MAX_AGENTS_LINES = 75
+MAX_AGENTS_BYTES = 8192
+
+REQUIRED_DOCS = (
+    "README.md",
+    "AGENTS.md",
+    "VERSION",
+    "LICENSE",
+    "NOTICE",
+    "docs/MOBILE_ARCHITECTURE.md",
+    "docs/TONE_UI_MOBILE_SPEC.md",
+    "docs/ANDROID_CONSTITUTION.md",
+    "docs/IOS_CONSTITUTION.md",
+    "shared/tokens/tone-tokens.json",
+    "shared/contracts/tone-ir-golden.json",
+    "shared/generated/android/ToneTokens.kt",
+    "shared/generated/ios/ToneTokens.swift",
+)
+
+CANONICAL_TONE_BLOCK_KINDS = frozenset({
+    "AppPage",
+    "SplitMasterDetail",
+    "TabsContainer",
+    "PropertyDrawer",
+    "MetricStrip",
+    "ChartBlock",
+    "DataGridBlock",
+    "KanbanBlock",
+    "FilterBarBlock",
+    "FormBlock",
+    "DiffReviewBlock",
+    "ApprovalActionCard",
+    "ExportDocButton",
+    "RunAgentButton",
+})
+
+CANONICAL_TONE_CHART_KINDS = frozenset({
+    "LineArea",
+    "Bar",
+    "Combo",
+    "Donut",
+    "Funnel",
+    "Heatmap",
+    "MatrixHeatmap",
+    "RadialGauge",
+    "BreakdownBar",
+})
+
+# Dynamically built patterns so this script does not match its own source code.
+LOCAL_HOME_PATH_RE = re.compile(
+    r"(?:"
+    + r"/Users"
+    + r"/[A-Za-z0-9._-]{2,}/"
+    + r"|(?<![A-Za-z0-9_])"
+    + r"C:\\Users"
+    + r"\\[A-Za-z0-9._-]{2,}\\"
+    + r")"
+)
+PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN " + r"(?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"
+)
+SECRET_TOKEN_RE = re.compile(
+    r"\b(?:"
+    + r"ghp" + r"_[A-Za-z0-9]{20,}"
+    + r"|" + r"github_pat" + r"_[A-Za-z0-9_]{20,}"
+    + r"|" + r"gho" + r"_[A-Za-z0-9]{20,}"
+    + r"|" + r"AKIA" + r"[0-9A-Z]{16}"
+    + r"|" + r"sk" + r"-(?!ant-xxx|proj-xxx|live-xxx|test-xxx)[A-Za-z0-9]{28,}"
+    + r")\b"
+)
+
+BINARY_SUFFIXES = {
+    ".png", ".icns", ".ico", ".jpg", ".jpeg", ".gif", ".webp",
+    ".woff", ".woff2", ".ttf", ".otf", ".zip", ".gz", ".tar",
+    ".apk", ".aab", ".ipa", ".jar", ".dex", ".so", ".dylib", ".bin",
+}
+
+USES_LINE_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*([^\s#]+)")
+SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+[\"'][^\"']*[\"'])?\s*\)")
+
+
+def check_required_files_and_agents(repo_root: Path, errors: list[str]) -> None:
+    missing = [rel for rel in REQUIRED_DOCS if not (repo_root / rel).is_file()]
+    if missing:
+        for rel in missing:
+            errors.append(f"Missing required repository file: {rel}")
+    else:
+        print(f"PASS: all {len(REQUIRED_DOCS)} required core files present")
+
+    agents = repo_root / "AGENTS.md"
+    if agents.is_file():
+        raw = agents.read_bytes()
+        lines = raw.decode("utf-8").splitlines()
+        if len(lines) > MAX_AGENTS_LINES:
+            errors.append(f"AGENTS.md exceeds line budget: {len(lines)} > {MAX_AGENTS_LINES}")
+        if len(raw) > MAX_AGENTS_BYTES:
+            errors.append(f"AGENTS.md exceeds byte budget: {len(raw)} > {MAX_AGENTS_BYTES}")
+        if len(lines) <= MAX_AGENTS_LINES and len(raw) <= MAX_AGENTS_BYTES:
+            print(f"PASS: AGENTS.md budget ({len(lines)}/{MAX_AGENTS_LINES} lines, {len(raw)}/{MAX_AGENTS_BYTES} bytes)")
+
+
+def check_markdown_links(repo_root: Path, errors: list[str]) -> None:
+    md_files: list[Path] = []
+    for root_name in ("README.md", "AGENTS.md"):
+        p = repo_root / root_name
+        if p.is_file():
+            md_files.append(p)
+    docs_dir = repo_root / "docs"
+    if docs_dir.is_dir():
+        md_files.extend(sorted(docs_dir.rglob("*.md")))
+
+    checked_links = 0
+    for md_path in md_files:
+        rel_doc = md_path.relative_to(repo_root).as_posix()
+        in_fence = False
+        fence_char = ""
+        for lineno, line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), 1):
+            fm = FENCE_RE.match(line)
+            if fm:
+                token = fm.group(1)
+                if not in_fence:
+                    in_fence = True
+                    fence_char = token[0]
+                elif token[0] == fence_char:
+                    in_fence = False
+                continue
+            if in_fence:
+                continue
+            scrubbed = INLINE_CODE_RE.sub("", line)
+            for lm in MD_LINK_RE.finditer(scrubbed):
+                target = (lm.group(1) or lm.group(2) or "").strip()
+                if not target or target.startswith("#"):
+                    continue
+                parsed = urlsplit(target)
+                if parsed.scheme in {"http", "https", "mailto", "fdb", "ontology", "action"}:
+                    continue
+                rel_target = unquote(parsed.path)
+                if not rel_target:
+                    continue
+                checked_links += 1
+                resolved = (md_path.parent / rel_target).resolve()
+                if not resolved.exists():
+                    errors.append(f"Broken relative link in {rel_doc}:{lineno} -> {target}")
+
+    print(f"PASS: validated {checked_links} relative Markdown link(s) across {len(md_files)} doc(s)")
+
+
+def _collect_tone_ir_kinds(obj: Any, found_blocks: set[str], found_charts: set[str]) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str):
+                if v in CANONICAL_TONE_BLOCK_KINDS:
+                    found_blocks.add(v)
+                if v in CANONICAL_TONE_CHART_KINDS:
+                    found_charts.add(v)
+            else:
+                _collect_tone_ir_kinds(v, found_blocks, found_charts)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, str):
+                if item in CANONICAL_TONE_BLOCK_KINDS:
+                    found_blocks.add(item)
+                if item in CANONICAL_TONE_CHART_KINDS:
+                    found_charts.add(item)
+            else:
+                _collect_tone_ir_kinds(item, found_blocks, found_charts)
+
+
+def check_shared_contracts_and_tokens(repo_root: Path, errors: list[str]) -> None:
+    tokens_path = repo_root / "shared" / "tokens" / "tone-tokens.json"
+    if tokens_path.is_file():
+        try:
+            tokens_data = json.loads(tokens_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid JSON in shared/tokens/tone-tokens.json: {exc}")
+            tokens_data = None
+
+        if isinstance(tokens_data, dict):
+            missing_sections: list[str] = []
+            if not isinstance(tokens_data.get("colors"), dict) or not tokens_data["colors"]:
+                missing_sections.append("colors")
+            if not isinstance(tokens_data.get("spacing"), dict) or not tokens_data["spacing"]:
+                missing_sections.append("spacing")
+            if not (isinstance(tokens_data.get("radii"), dict) or isinstance(tokens_data.get("radius"), dict)):
+                missing_sections.append("radii")
+            if not isinstance(tokens_data.get("typography"), dict) or not tokens_data["typography"]:
+                missing_sections.append("typography")
+            if not (isinstance(tokens_data.get("motion"), dict) or isinstance(tokens_data.get("springs"), dict)):
+                missing_sections.append("motion/springs")
+            if missing_sections:
+                errors.append(
+                    f"shared/tokens/tone-tokens.json missing required section(s): {', '.join(missing_sections)}"
+                )
+            else:
+                print("PASS: shared/tokens/tone-tokens.json schema valid")
+        elif tokens_data is not None:
+            errors.append("shared/tokens/tone-tokens.json root must be a JSON object")
+
+    golden_path = repo_root / "shared" / "contracts" / "tone-ir-golden.json"
+    if golden_path.is_file():
+        try:
+            golden_data = json.loads(golden_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid JSON in shared/contracts/tone-ir-golden.json: {exc}")
+            golden_data = None
+
+        if golden_data is not None:
+            found_blocks: set[str] = set()
+            found_charts: set[str] = set()
+            _collect_tone_ir_kinds(golden_data, found_blocks, found_charts)
+            missing_blocks = sorted(CANONICAL_TONE_BLOCK_KINDS - found_blocks)
+            missing_charts = sorted(CANONICAL_TONE_CHART_KINDS - found_charts)
+            if missing_blocks:
+                errors.append(
+                    "shared/contracts/tone-ir-golden.json missing L1 Tone IR block kind(s): "
+                    + ", ".join(missing_blocks)
+                )
+            if missing_charts:
+                errors.append(
+                    "shared/contracts/tone-ir-golden.json missing L1 Tone IR chart kind(s): "
+                    + ", ".join(missing_charts)
+                )
+            if not missing_blocks and not missing_charts:
+                print(
+                    f"PASS: shared/contracts/tone-ir-golden.json covers all "
+                    f"{len(CANONICAL_TONE_BLOCK_KINDS)} L1 Tone IR blocks & "
+                    f"{len(CANONICAL_TONE_CHART_KINDS)} chart kinds"
+                )
+
+    gen_script = repo_root / "scripts" / "generate-tone-tokens.py"
+    if gen_script.is_file() and tokens_path.is_file():
+        proc = subprocess.run(
+            [sys.executable, str(gen_script), "--check"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            msg = (proc.stderr or proc.stdout).strip()
+            errors.append(f"Tone token drift check failed: {msg}")
+        else:
+            print(proc.stdout.strip() or "PASS: Tone UI generated Kotlin & Swift tokens in sync")
+
+
+def list_repo_files(repo_root: Path) -> list[Path]:
+    tracked = subprocess.check_output(
+        ["git", "-C", str(repo_root), "-c", "core.quotePath=false", "ls-files", "-z"]
+    ).decode("utf-8")
+    untracked = subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ]
+    ).decode("utf-8")
+    rels = sorted({p for p in (tracked + untracked).split("\0") if p})
+    return [repo_root / rel for rel in rels if (repo_root / rel).is_file()]
+
+
+def check_sanitization(repo_root: Path, errors: list[str]) -> None:
+    checked = 0
+    for path in list_repo_files(repo_root):
+        if path.suffix.lower() in BINARY_SUFFIXES:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        checked += 1
+        rel = path.relative_to(repo_root).as_posix()
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if LOCAL_HOME_PATH_RE.search(line):
+                errors.append(f"Local workstation home path leaked in {rel}:{lineno}")
+            if PRIVATE_KEY_RE.search(line):
+                errors.append(f"Private key material detected in {rel}:{lineno}")
+            if SECRET_TOKEN_RE.search(line):
+                errors.append(f"High-confidence secret token detected in {rel}:{lineno}")
+    print(f"PASS: sanitization scan checked {checked} text file(s)")
+
+
+def check_workflows_and_yaml(repo_root: Path, require_yaml: bool, errors: list[str]) -> None:
+    workflows_dir = repo_root / ".github" / "workflows"
+    workflow_files = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
+    if not workflow_files:
+        errors.append("No workflow files found in .github/workflows/")
+        return
+
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        yaml = None
+        if require_yaml:
+            errors.append("PyYAML is required (--require-yaml) to validate workflow YAML")
+            return
+
+    for ypath in workflow_files:
+        rel = ypath.relative_to(repo_root).as_posix()
+        text = ypath.read_text(encoding="utf-8")
+        if yaml is not None:
+            try:
+                parsed = yaml.safe_load(text)
+                if parsed is None:
+                    errors.append(f"Empty YAML document: {rel}")
+            except Exception as exc:
+                errors.append(f"Invalid YAML in {rel}: {exc}")
+
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            m = USES_LINE_RE.match(line)
+            if not m:
+                continue
+            ref = m.group(1).strip().strip("'\"")
+            if ref.startswith("./") or ref.startswith("docker://"):
+                continue
+            if not SHA_PIN_RE.match(ref):
+                errors.append(
+                    f"Unpinned GitHub Action in {rel}:{lineno}: {ref!r} "
+                    "(must pin to full 40-char lowercase commit SHA)"
+                )
+
+    print(
+        f"PASS: verified {len(workflow_files)} workflow(s) (100% 40-char SHA-pinned"
+        + (", YAML parsed)" if yaml is not None else ", PyYAML not installed)")
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="FDBase Mobile repo hygiene & contract gate")
+    parser.add_argument(
+        "--require-yaml",
+        action="store_true",
+        help="Fail if PyYAML is unavailable instead of skipping YAML parsing",
+    )
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    errors: list[str] = []
+
+    check_required_files_and_agents(repo_root, errors)
+    check_markdown_links(repo_root, errors)
+    check_shared_contracts_and_tokens(repo_root, errors)
+    check_workflows_and_yaml(repo_root, args.require_yaml, errors)
+    check_sanitization(repo_root, errors)
+
+    if errors:
+        print("\nFAILED mobile repository hygiene checks:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print("\nALL mobile repository hygiene, contract & CI gates PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

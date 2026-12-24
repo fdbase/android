@@ -1,0 +1,493 @@
+package com.fdbase.mobile.core.network
+
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorLocale
+import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.model.ApprovalDecision
+import com.fdbase.mobile.core.model.ApprovalDecisionAction
+import com.fdbase.mobile.core.model.ApprovalStatus
+import com.fdbase.mobile.core.model.FileTreeNodeKind
+import com.fdbase.mobile.core.model.ServerCapabilities
+import com.fdbase.mobile.core.model.VersionSkewState
+import com.fdbase.mobile.core.security.CredentialVault
+import com.fdbase.mobile.core.security.ServerCredentials
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.test.runTest
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import okhttp3.Headers.Companion.headersOf
+import okhttp3.OkHttpClient
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+class OkHttpFdbaseApiClientTest {
+    private lateinit var server: MockWebServer
+    private lateinit var vault: InMemoryCredentialVault
+    private lateinit var client: OkHttpFdbaseApiClient
+    private lateinit var baseUrl: String
+    private lateinit var endpoint: ServerEndpoint
+
+    @BeforeEach
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        baseUrl = server.url("/").toString().trimEnd('/')
+        endpoint = ServerEndpoint(serverId = "srv-1", baseUrl = baseUrl)
+        vault = InMemoryCredentialVault()
+        client = OkHttpFdbaseApiClient(
+            httpClient = OkHttpClient(),
+            credentialVault = vault,
+            errorLocale = ErrorLocale.EN,
+        )
+    }
+
+    @AfterEach
+    fun tearDown() {
+        server.close()
+    }
+
+    @Test
+    fun `capabilities supports ETag 304 and version skew evaluation`() = runTest {
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json", "ETag", "\"cap-v1\""),
+                body = """
+                    {
+                      "server_version": "0.5.0",
+                      "api_version": "v1",
+                      "ws_protocol_version": 2,
+                      "min_desktop_version": "0.4.0",
+                      "hard_block_below": "0.2.0",
+                      "password_login_enabled": true,
+                      "oidc_enabled": true,
+                      "features": ["capabilities", "pair_codes", "sessions"]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse(
+                code = 304,
+                headers = headersOf("ETag", "\"cap-v1\""),
+                body = "",
+            ),
+        )
+
+        val first = client.fetchCapabilitiesWithEtag(baseUrl)
+        assertTrue(first is AppResult.Success)
+        val cached = (first as AppResult.Success).value
+        assertFalse(cached.notModified)
+        assertEquals("\"cap-v1\"", cached.etag)
+        val caps = cached.value
+        assertNotNull(caps)
+        assertEquals("0.5.0", caps?.serverVersion)
+        assertTrue(caps?.oidcEnabled == true)
+
+        assertEquals(VersionSkewState.Compatible, client.evaluateVersionSkew("0.5.0", caps ?: ServerCapabilities()))
+        assertTrue(client.evaluateVersionSkew("0.3.1", caps ?: ServerCapabilities()) is VersionSkewState.Warn)
+        assertTrue(client.evaluateVersionSkew("0.1.9", caps ?: ServerCapabilities()) is VersionSkewState.HardBlock)
+
+        val second = client.fetchCapabilitiesWithEtag(baseUrl, ifNoneMatch = "\"cap-v1\"")
+        assertTrue(second is AppResult.Success)
+        val notModified = (second as AppResult.Success).value
+        assertTrue(notModified.notModified)
+        assertNull(notModified.value)
+
+        val req1 = server.takeRequest()
+        val req2 = server.takeRequest()
+        assertEquals("/api/v1/capabilities", req1.target)
+        assertEquals("\"cap-v1\"", req2.headers["If-None-Match"])
+    }
+
+    @Test
+    fun `shell bootstrap falls back cleanly to parallel endpoints on 404`() = runTest {
+        vault.saveBearerToken("srv-1", "fdb_boot_token")
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.target) {
+                    "/api/v1/shell/bootstrap" -> MockResponse(code = 404, body = """{"status":404}""")
+                    "/api/v1/brand" -> MockResponse(
+                        code = 200,
+                        headers = headersOf("Content-Type", "application/json"),
+                        body = """{"brandName":"Acme Workspace"}""",
+                    )
+                    "/api/v1/auth/me" -> MockResponse(
+                        code = 200,
+                        headers = headersOf("Content-Type", "application/json"),
+                        body = """{"user":{"id":"u1","username":"alice","display_name":"Alice"},"auth_method":"bearer"}""",
+                    )
+                    "/api/v1/spaces" -> MockResponse(
+                        code = 200,
+                        headers = headersOf("Content-Type", "application/json"),
+                        body = """{"items":[{"id":"sp1","slug":"eng","name":"Engineering"}]}""",
+                    )
+                    "/api/v1/approvals/count?status=pending" -> MockResponse(
+                        code = 200,
+                        headers = headersOf("Content-Type", "application/json"),
+                        body = """{"count":3,"pending":3}""",
+                    )
+                    "/api/v1/extensions/ui-manifest" -> MockResponse(
+                        code = 200,
+                        headers = headersOf("Content-Type", "application/json"),
+                        body = """{"slots":[],"allowed_entry_origins":["https://acme.example"]}""",
+                    )
+                    else -> MockResponse(code = 404)
+                }
+            }
+        }
+
+        val res = client.fetchShellBootstrap(endpoint)
+        assertTrue(res is AppResult.Success)
+        val bootstrap = (res as AppResult.Success).value.value
+        assertNotNull(bootstrap)
+        assertEquals("Acme Workspace", bootstrap?.brand?.brandName)
+        assertEquals("alice", bootstrap?.me?.user?.username)
+        assertEquals(1, bootstrap?.spaces?.size)
+        assertEquals(3, bootstrap?.pendingApprovalsCount)
+        assertEquals(listOf("https://acme.example"), bootstrap?.uiManifest?.allowedEntryOrigins)
+    }
+
+    @Test
+    fun `login captures Set-Cookie and authenticated calls prefer Bearer over Cookie`() = runTest {
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf(
+                    "Content-Type",
+                    "application/json",
+                    "Set-Cookie",
+                    "fdbase_session=sess_cookie_abc; Path=/; HttpOnly; SameSite=Lax",
+                ),
+                body = """
+                    {
+                      "session_id": "sid_99",
+                      "desktop_token": "fdb_tok_login_1",
+                      "user": {"id": "u1", "username": "alice", "display_name": "Alice"}
+                    }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"user":{"id":"u1","username":"alice"},"auth_method":"cookie"}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"user":{"id":"u1","username":"alice"},"auth_method":"bearer"}""",
+            ),
+        )
+
+        val loginRes = client.login(endpoint, LoginRequest(username = "alice", password = "secret"))
+        assertTrue(loginRes is AppResult.Success)
+        val loginBody = (loginRes as AppResult.Success).value
+        assertEquals("sess_cookie_abc", loginBody.sessionCookie)
+        assertEquals("fdb_tok_login_1", loginBody.desktopToken)
+        assertFalse(loginBody.toString().contains("sess_cookie_abc"))
+        assertFalse(loginBody.toString().contains("fdb_tok_login_1"))
+
+        // Cookie only in vault -> sends Cookie + Origin
+        vault.saveCredentials("srv-1", ServerCredentials(sessionCookie = "sess_cookie_abc"))
+        assertTrue(client.fetchAuthMe(endpoint) is AppResult.Success)
+
+        // Both Bearer and Cookie -> prefers Bearer
+        vault.saveCredentials(
+            "srv-1",
+            ServerCredentials(bearerToken = "fdb_tok_login_1", sessionCookie = "sess_cookie_abc"),
+        )
+        assertTrue(client.fetchAuthMe(endpoint) is AppResult.Success)
+
+        server.takeRequest() // login
+        val cookieReq = server.takeRequest()
+        assertNull(cookieReq.headers["Authorization"])
+        assertEquals("fdbase_session=sess_cookie_abc", cookieReq.headers["Cookie"])
+        assertEquals(baseUrl, cookieReq.headers["Origin"])
+
+        val bearerReq = server.takeRequest()
+        assertEquals("Bearer fdb_tok_login_1", bearerReq.headers["Authorization"])
+        assertNull(bearerReq.headers["Cookie"])
+    }
+
+    @Test
+    fun `pair code preview is non-consuming and redeem defaults enroll_node to false`() = runTest {
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "org_name": "Acme Corp",
+                      "origin": "https://fdbase.acme.example",
+                      "username": "bob",
+                      "display_name": "Bob",
+                      "expires_at": "2026-12-25T00:02:00Z"
+                    }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf(
+                    "Content-Type",
+                    "application/json",
+                    "Set-Cookie",
+                    "fdbase_session=pair_sess_777; HttpOnly",
+                ),
+                body = """
+                    {
+                      "desktop_token": "fdb_paired_token_42",
+                      "desktop_token_id": "tok_42",
+                      "session_id": "sess_42",
+                      "user": {"id": "u2", "username": "bob", "display_name": "Bob"},
+                      "org": {"id": "o1", "name": "Acme Corp", "slug": "acme"}
+                    }
+                """.trimIndent(),
+            ),
+        )
+
+        val previewRes = client.previewPairCode(baseUrl, "PAIR_123456")
+        assertTrue(previewRes is AppResult.Success)
+        assertEquals("Acme Corp", (previewRes as AppResult.Success).value.orgName)
+
+        val redeemRes = client.redeemPairCode(
+            baseUrl,
+            PairCodeRedeemRequest(
+                code = "PAIR_123456",
+                deviceId = "dev-android-1",
+                deviceName = "Pixel 9",
+            ),
+        )
+        assertTrue(redeemRes is AppResult.Success)
+        val redeemed = (redeemRes as AppResult.Success).value
+        assertEquals("fdb_paired_token_42", redeemed.result.desktopToken)
+        assertEquals("pair_sess_777", redeemed.sessionCookie)
+
+        val previewReq = server.takeRequest()
+        assertEquals("/api/v1/auth/pair-codes/preview", previewReq.target)
+        assertTrue(previewReq.body?.utf8().orEmpty().contains("\"code\":\"PAIR_123456\""))
+
+        val redeemReq = server.takeRequest()
+        assertEquals("/api/v1/auth/pair-codes/redeem", redeemReq.target)
+        val redeemBody = redeemReq.body?.utf8().orEmpty()
+        assertTrue(redeemBody.contains("\"enroll_node\":false"))
+        assertTrue(redeemBody.contains("\"device_id\":\"dev-android-1\""))
+    }
+
+    @Test
+    fun `parses RFC 9457 and Huma 422 problem+json into safe HumanError without leaking raw detail`() = runTest {
+        server.enqueue(
+            MockResponse(
+                code = 422,
+                headers = headersOf("Content-Type", "application/problem+json"),
+                body = """
+                    {
+                      "type": "about:blank",
+                      "title": "Unprocessable Entity",
+                      "status": 422,
+                      "code": "validation_failed",
+                      "detail": "sqlstate 23505 internal stack trace leak",
+                      "errors": [
+                        {"location": "body.email", "message": "must be a valid email address"},
+                        {"location": "body.title", "message": "field is required"}
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+
+        val res = client.createConversation(endpoint, CreateConversationRequest(title = ""))
+        assertTrue(res is AppResult.Failure)
+        val human = (res as AppResult.Failure).error
+        assertEquals(ErrorRecoveryAction.FIX_INPUT, human.recoveryAction)
+        assertFalse(human.title.contains("sqlstate"))
+        assertFalse(human.message.contains("sqlstate"))
+        assertEquals(2, human.fieldErrors.size)
+        assertEquals("email", human.fieldErrors[0].field)
+        assertEquals("title", human.fieldErrors[1].field)
+        assertTrue(human.diagnostic.orEmpty().contains("validation_failed"))
+    }
+
+    @Test
+    fun `single-flight 401 handler triggers once for concurrent requests and retries cleanly`() = runTest {
+        val refreshCalls = AtomicInteger(0)
+        vault.saveBearerToken("srv-1", "fdb_expired_token")
+
+        val singleFlightClient = OkHttpFdbaseApiClient(
+            httpClient = OkHttpClient(),
+            credentialVault = vault,
+            errorLocale = ErrorLocale.EN,
+            unauthorizedHandler = UnauthorizedHandler { serverId ->
+                refreshCalls.incrementAndGet()
+                vault.saveBearerToken(serverId, "fdb_fresh_token")
+                true
+            },
+        )
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (request.headers["Authorization"] == "Bearer fdb_fresh_token") {
+                    MockResponse(
+                        code = 200,
+                        headers = headersOf("Content-Type", "application/json"),
+                        body = """{"items":[]}""",
+                    )
+                } else {
+                    MockResponse(
+                        code = 401,
+                        headers = headersOf("Content-Type", "application/problem+json"),
+                        body = """{"status":401,"code":"auth.token_expired"}""",
+                    )
+                }
+            }
+        }
+
+        val results = listOf(
+            async { singleFlightClient.listSpaces(endpoint) },
+            async { singleFlightClient.listSpaces(endpoint) },
+            async { singleFlightClient.listSpaces(endpoint) },
+        ).awaitAll()
+
+        assertTrue(results.all { it is AppResult.Success })
+        assertEquals(1, refreshCalls.get())
+    }
+
+    @Test
+    fun `spaces, tree, search, conversations, and approval decide with Idempotency-Key work end-to-end`() = runTest {
+        vault.saveBearerToken("srv-1", "fdb_work_token")
+
+        // 1. Space tree with real OpenAPI TreeListing shape
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "space_slug": "eng",
+                      "path": "",
+                      "entries": [
+                        {"name": "docs", "rel_path": "docs", "is_dir": true},
+                        {"name": "readme.md", "rel_path": "readme.md", "is_dir": false, "size_bytes": 512}
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 2. Search
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"items":[{"id":"h1","space_slug":"eng","title":"Architecture","snippet":"Tone UI"}]}""",
+            ),
+        )
+        // 3. Send conversation message (202 Accepted)
+        server.enqueue(
+            MockResponse(
+                code = 202,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "run": {"id": "run_1", "status": "running"},
+                      "user_message": {"id": 101, "conversation_id": "conv_1", "role": "user", "content_md": "Hello"}
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 4. Decide approval with Idempotency-Key
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"id":"appr_7","status":"approved"}""",
+            ),
+        )
+
+        val treeRes = client.fetchSpaceTree(endpoint, "eng")
+        assertTrue(treeRes is AppResult.Success)
+        val nodes = (treeRes as AppResult.Success).value
+        assertEquals(2, nodes.size)
+        assertEquals(FileTreeNodeKind.DIRECTORY, nodes[0].kind)
+        assertEquals("readme.md", nodes[1].path)
+
+        val searchRes = client.search(endpoint, query = "Tone", spaceSlug = "eng", limit = 10)
+        assertTrue(searchRes is AppResult.Success)
+        assertEquals("Architecture", (searchRes as AppResult.Success).value.first().title)
+
+        val sendRes = client.sendMessage(endpoint, "conv_1", SendMessageRequest(content = "Hello"))
+        assertTrue(sendRes is AppResult.Success)
+        val sent = (sendRes as AppResult.Success).value
+        assertEquals("run_1", sent.run?.id)
+        assertEquals("Hello", sent.userMessage?.content)
+
+        val decideRes = client.decideApproval(
+            endpoint = endpoint,
+            approvalId = "appr_7",
+            decision = ApprovalDecision(decision = ApprovalDecisionAction.APPROVE, note = "Looks good"),
+            idempotencyKey = "idem-uuidv7-001",
+        )
+        assertTrue(decideRes is AppResult.Success)
+        assertEquals(ApprovalStatus.APPROVED, (decideRes as AppResult.Success).value.status)
+
+        server.takeRequest() // tree
+        val searchReq = server.takeRequest()
+        assertEquals("/api/v1/search?q=Tone&space=eng&limit=10", searchReq.target)
+        val sendReq = server.takeRequest()
+        assertEquals("/api/v1/conversations/conv_1/messages", sendReq.target)
+        val decideReq = server.takeRequest()
+        assertEquals("/api/v1/approvals/appr_7/decide", decideReq.target)
+        assertEquals("idem-uuidv7-001", decideReq.headers["Idempotency-Key"])
+    }
+}
+
+internal class InMemoryCredentialVault : CredentialVault {
+    private val store = ConcurrentHashMap<String, ServerCredentials>()
+
+    override suspend fun saveCredentials(serverId: String, credentials: ServerCredentials) {
+        store[serverId] = credentials
+    }
+
+    override suspend fun readCredentials(serverId: String): ServerCredentials? = store[serverId]
+
+    override suspend fun saveBearerToken(serverId: String, token: String) {
+        val current = store[serverId] ?: ServerCredentials()
+        store[serverId] = current.copy(bearerToken = token)
+    }
+
+    override suspend fun readBearerToken(serverId: String): String? = store[serverId]?.bearerToken
+
+    override suspend fun saveSessionCookie(serverId: String, cookie: String) {
+        val current = store[serverId] ?: ServerCredentials()
+        store[serverId] = current.copy(sessionCookie = cookie)
+    }
+
+    override suspend fun readSessionCookie(serverId: String): String? = store[serverId]?.sessionCookie
+
+    override suspend fun saveSpkiPins(serverId: String, pins: Set<String>) {
+        val current = store[serverId] ?: ServerCredentials()
+        store[serverId] = current.copy(spkiPins = pins)
+    }
+
+    override suspend fun readSpkiPins(serverId: String): Set<String> = store[serverId]?.spkiPins.orEmpty()
+
+    override suspend fun clearServer(serverId: String) {
+        store.remove(serverId)
+    }
+}

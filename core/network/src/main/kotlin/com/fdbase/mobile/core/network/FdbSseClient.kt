@@ -1,0 +1,421 @@
+package com.fdbase.mobile.core.network
+
+import com.fdbase.mobile.core.common.AppDispatchers
+import com.fdbase.mobile.core.common.FdbLogger
+import com.fdbase.mobile.core.model.SseFrame
+import com.fdbase.mobile.core.security.CredentialVault
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.BufferedReader
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.random.Random
+
+/**
+ * Exposes application foreground/background state so [FdbSseClient] can suspend
+ * streaming after a grace period in background and resume with `Last-Event-ID`.
+ */
+interface AppForegroundState {
+    val isForeground: StateFlow<Boolean>
+}
+
+class MutableAppForegroundState(initialForeground: Boolean = true) : AppForegroundState {
+    private val _isForeground = MutableStateFlow(initialForeground)
+    override val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
+
+    fun setForeground(foreground: Boolean) {
+        _isForeground.value = foreground
+    }
+}
+
+/**
+ * Computes reconnect delay (in milliseconds) for a 0-based retry [attempt].
+ */
+fun interface SseReconnectBackoff {
+    fun nextDelayMs(attempt: Int): Long
+}
+
+/**
+ * Full-jitter exponential backoff (`1s -> 2s -> 4s -> 8s -> max 30s`).
+ */
+class FullJitterExponentialBackoff(
+    private val initialDelayMs: Long = 1_000L,
+    private val maxDelayMs: Long = 30_000L,
+    private val jitterProvider: () -> Double = { Random.nextDouble(0.5, 1.0) },
+) : SseReconnectBackoff {
+    override fun nextDelayMs(attempt: Int): Long {
+        val safeAttempt = attempt.coerceIn(0, 10)
+        val raw = initialDelayMs * 2.0.pow(safeAttempt.toDouble())
+        val capped = min(maxDelayMs.toDouble(), raw)
+        val factor = jitterProvider().coerceIn(0.0, 1.0)
+        return (capped * factor).toLong().coerceAtLeast(1L)
+    }
+}
+
+/**
+ * Lifecycle-aware HTTP SSE engine for FDBase real-time event streams
+ * (`/api/v1/conversations/{id}/events` and `/api/v1/auth/events`).
+ *
+ * Guarantees:
+ * - Tracks `Last-Event-ID` and `after_seq` across reconnects.
+ * - Full-jitter exponential backoff (`1s -> 2s -> 4s -> 8s -> max 30s`).
+ * - Immediately terminates without retry on HTTP 401/403 or `auth_revoked` / `kill_switch` events.
+ * - Disconnects after [backgroundGracePeriodMs] (default 15s) in background and resumes
+ *   immediately on foreground return with `Last-Event-ID`.
+ */
+class FdbSseClient(
+    baseHttpClient: OkHttpClient,
+    private val credentialVault: CredentialVault,
+    private val foregroundState: AppForegroundState = MutableAppForegroundState(true),
+    private val backoff: SseReconnectBackoff = FullJitterExponentialBackoff(),
+    private val backgroundGracePeriodMs: Long = DEFAULT_BACKGROUND_GRACE_MS,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val json: Json = FdbNetworkJson.instance,
+) {
+    constructor(
+        baseHttpClient: OkHttpClient,
+        credentialVault: CredentialVault,
+        dispatchers: AppDispatchers,
+        foregroundState: AppForegroundState = MutableAppForegroundState(true),
+        backoff: SseReconnectBackoff = FullJitterExponentialBackoff(),
+        backgroundGracePeriodMs: Long = DEFAULT_BACKGROUND_GRACE_MS,
+        json: Json = FdbNetworkJson.instance,
+    ) : this(
+        baseHttpClient = baseHttpClient,
+        credentialVault = credentialVault,
+        foregroundState = foregroundState,
+        backoff = backoff,
+        backgroundGracePeriodMs = backgroundGracePeriodMs,
+        ioDispatcher = dispatchers.io,
+        json = json,
+    )
+    private val sseHttpClient: OkHttpClient = baseHttpClient.newBuilder()
+        .readTimeout(0L, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    fun streamConversationEvents(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        initialAfterSeq: Long? = null,
+        runId: String? = null,
+    ): Flow<SseFrame> = stream(
+        endpoint = endpoint,
+        pathSegments = listOf("api", "v1", "conversations", conversationId, "events"),
+        initialLastEventId = initialAfterSeq?.toString(),
+        initialAfterSeq = initialAfterSeq,
+        queryParams = buildMap {
+            if (!runId.isNullOrBlank()) put("run_id", runId)
+        },
+    )
+
+    fun streamAuthEvents(
+        endpoint: ServerEndpoint,
+        initialLastEventId: String? = null,
+    ): Flow<SseFrame> = stream(
+        endpoint = endpoint,
+        pathSegments = listOf("api", "v1", "auth", "events"),
+        initialLastEventId = initialLastEventId,
+        initialAfterSeq = initialLastEventId?.toLongOrNull(),
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun stream(
+        endpoint: ServerEndpoint,
+        pathSegments: List<String>,
+        initialLastEventId: String? = null,
+        initialAfterSeq: Long? = null,
+        queryParams: Map<String, String> = emptyMap(),
+    ): Flow<SseFrame> = channelFlow {
+        var lastEventId: String? = initialLastEventId
+        var lastSeq: Long? = initialAfterSeq
+        var retryAttempt = 0
+        var serverRetryMs: Long? = null
+
+        while (currentCoroutineContext().isActive) {
+            if (!foregroundState.isForeground.value) {
+                foregroundState.isForeground.filter { it }.first()
+                retryAttempt = 0
+            }
+
+            val activeCallRef = AtomicReference<Call?>(null)
+            var suspendedForBackground = false
+
+            val outcome = coroutineScope {
+                val bgWatcher = launch {
+                    while (isActive) {
+                        foregroundState.isForeground.filter { !it }.first()
+                        delay(backgroundGracePeriodMs)
+                        if (!foregroundState.isForeground.value) {
+                            suspendedForBackground = true
+                            activeCallRef.get()?.cancel()
+                            break
+                        }
+                    }
+                }
+
+                try {
+                    withContext(ioDispatcher) {
+                        connectOnce(
+                            endpoint = endpoint,
+                            pathSegments = pathSegments,
+                            queryParams = queryParams,
+                            lastEventId = lastEventId,
+                            lastSeq = lastSeq,
+                            activeCallRef = activeCallRef,
+                            onFrame = { frame ->
+                                if (!frame.id.isNullOrBlank()) {
+                                    lastEventId = frame.id
+                                }
+                                val seq = frame.seq ?: frame.id?.toLongOrNull() ?: extractSeqFromData(frame.data)
+                                if (seq != null) {
+                                    lastSeq = seq
+                                    if (lastEventId == null) {
+                                        lastEventId = seq.toString()
+                                    }
+                                }
+                                val frameRetry = frame.retryMs
+                                if (frameRetry != null && frameRetry > 0L) {
+                                    serverRetryMs = frameRetry
+                                }
+                                retryAttempt = 0
+                                send(frame)
+                            },
+                        )
+                    }
+                } finally {
+                    bgWatcher.cancel()
+                    activeCallRef.getAndSet(null)?.cancel()
+                }
+            }
+
+            when (outcome) {
+                is StreamAttemptOutcome.TerminalEvent -> break
+                is StreamAttemptOutcome.AuthTerminated -> {
+                    send(
+                        SseFrame(
+                            id = lastEventId,
+                            event = EVENT_AUTH_REVOKED,
+                            data = """{"status":${outcome.status}}""",
+                            seq = lastSeq,
+                        ),
+                    )
+                    break
+                }
+                is StreamAttemptOutcome.Disconnected -> {
+                    if (suspendedForBackground || !foregroundState.isForeground.value) {
+                        // Wait silently for foreground return; reconnect immediately when back
+                        continue
+                    }
+                    val waitMs = serverRetryMs ?: backoff.nextDelayMs(retryAttempt)
+                    serverRetryMs = null
+                    retryAttempt++
+                    delay(waitMs)
+                }
+            }
+        }
+    }
+
+    private sealed interface StreamAttemptOutcome {
+        data object TerminalEvent : StreamAttemptOutcome
+        data class AuthTerminated(val status: Int) : StreamAttemptOutcome
+        data class Disconnected(val reason: String?) : StreamAttemptOutcome
+    }
+
+    private suspend fun connectOnce(
+        endpoint: ServerEndpoint,
+        pathSegments: List<String>,
+        queryParams: Map<String, String>,
+        lastEventId: String?,
+        lastSeq: Long?,
+        activeCallRef: AtomicReference<Call?>,
+        onFrame: suspend (SseFrame) -> Unit,
+    ): StreamAttemptOutcome {
+        val base = endpoint.baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
+            ?: return StreamAttemptOutcome.Disconnected("Invalid URL")
+        val urlBuilder = base.newBuilder()
+        for (segment in pathSegments) {
+            urlBuilder.addPathSegment(segment)
+        }
+        for ((k, v) in queryParams) {
+            urlBuilder.addQueryParameter(k, v)
+        }
+        if (lastSeq != null) {
+            urlBuilder.addQueryParameter("after_seq", lastSeq.toString())
+        }
+        val url = urlBuilder.build()
+
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache")
+
+        if (!lastEventId.isNullOrBlank()) {
+            reqBuilder.header("Last-Event-ID", lastEventId)
+        }
+
+        val credentials = credentialVault.readCredentials(endpoint.serverId)
+        val bearer = credentials?.bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val cookie = credentials?.sessionCookie?.trim()?.takeIf { it.isNotEmpty() }
+        when {
+            bearer != null -> reqBuilder.header("Authorization", "Bearer $bearer")
+            cookie != null -> {
+                val cookieHeader = if (cookie.contains("=")) {
+                    cookie
+                } else {
+                    "${OkHttpFdbaseApiClient.SESSION_COOKIE_NAME}=$cookie"
+                }
+                reqBuilder.header("Cookie", cookieHeader)
+            }
+        }
+
+        val call = sseHttpClient.newCall(reqBuilder.build())
+        activeCallRef.set(call)
+
+        return try {
+            call.execute().use { response ->
+                val code = response.code
+                if (code == 401 || code == 403) {
+                    return StreamAttemptOutcome.AuthTerminated(code)
+                }
+                if (!response.isSuccessful) {
+                    return StreamAttemptOutcome.Disconnected("HTTP $code")
+                }
+
+                val reader = BufferedReader(response.body.charStream())
+                readFrames(reader) { frame ->
+                    onFrame(frame)
+                    frame.event !in TERMINAL_EVENTS
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (io: IOException) {
+            FdbLogger.d(TAG, "SSE stream disconnected; will evaluate reconnect")
+            StreamAttemptOutcome.Disconnected(io.message)
+        }
+    }
+
+    private suspend fun readFrames(
+        reader: BufferedReader,
+        onEmitAndContinue: suspend (SseFrame) -> Boolean,
+    ): StreamAttemptOutcome {
+        var eventName = DEFAULT_EVENT_TYPE
+        var eventId: String? = null
+        var retryMs: Long? = null
+        val dataLines = mutableListOf<String>()
+
+        while (currentCoroutineContext().isActive) {
+            val line = reader.readLine() ?: break
+            if (line.isEmpty()) {
+                if (dataLines.isNotEmpty() || eventName != DEFAULT_EVENT_TYPE || eventId != null) {
+                    val data = dataLines.joinToString("\n")
+                    val seq = eventId?.toLongOrNull() ?: extractSeqFromData(data)
+                    val frame = SseFrame(
+                        id = eventId,
+                        event = eventName,
+                        data = data,
+                        retryMs = retryMs,
+                        seq = seq,
+                    )
+                    val shouldContinue = onEmitAndContinue(frame)
+                    eventName = DEFAULT_EVENT_TYPE
+                    eventId = null
+                    retryMs = null
+                    dataLines.clear()
+                    if (!shouldContinue) {
+                        return StreamAttemptOutcome.TerminalEvent
+                    }
+                }
+                continue
+            }
+
+            if (line.startsWith(":")) {
+                // SSE comment / heartbeat ping
+                continue
+            }
+
+            val colonIdx = line.indexOf(':')
+            val field: String
+            val rawValue: String
+            if (colonIdx == -1) {
+                field = line
+                rawValue = ""
+            } else {
+                field = line.substring(0, colonIdx)
+                val afterColon = line.substring(colonIdx + 1)
+                rawValue = if (afterColon.startsWith(" ")) afterColon.substring(1) else afterColon
+            }
+
+            when (field) {
+                "event" -> if (rawValue.isNotEmpty()) eventName = rawValue
+                "data" -> dataLines.add(rawValue)
+                "id" -> if (!rawValue.contains('\u0000')) eventId = rawValue
+                "retry" -> rawValue.toLongOrNull()?.let { retryMs = it }
+            }
+        }
+
+        // Flush trailing frame if stream closed right after data without trailing blank line
+        if (dataLines.isNotEmpty()) {
+            val data = dataLines.joinToString("\n")
+            val seq = eventId?.toLongOrNull() ?: extractSeqFromData(data)
+            val frame = SseFrame(
+                id = eventId,
+                event = eventName,
+                data = data,
+                retryMs = retryMs,
+                seq = seq,
+            )
+            val shouldContinue = onEmitAndContinue(frame)
+            if (!shouldContinue) {
+                return StreamAttemptOutcome.TerminalEvent
+            }
+        }
+
+        return StreamAttemptOutcome.Disconnected("EOF")
+    }
+
+    private fun extractSeqFromData(data: String): Long? {
+        val trimmed = data.trim()
+        if (!trimmed.startsWith("{")) return null
+        val obj = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+            ?: return null
+        return (obj["seq"] as? JsonPrimitive)?.longOrNull
+    }
+
+    companion object {
+        private const val TAG = "FdbSseClient"
+        const val DEFAULT_EVENT_TYPE = "message"
+        const val DEFAULT_BACKGROUND_GRACE_MS = 15_000L
+        const val EVENT_AUTH_REVOKED = "auth_revoked"
+        const val EVENT_SESSION_REVOKED = "session_revoked"
+        const val EVENT_KILL_SWITCH = "kill_switch"
+        val TERMINAL_EVENTS = setOf(EVENT_AUTH_REVOKED, EVENT_SESSION_REVOKED, EVENT_KILL_SWITCH)
+    }
+}

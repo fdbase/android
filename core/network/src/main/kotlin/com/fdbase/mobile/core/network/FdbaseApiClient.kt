@@ -1,0 +1,186 @@
+package com.fdbase.mobile.core.network
+
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.model.ApprovalDecision
+import com.fdbase.mobile.core.model.ApprovalItem
+import com.fdbase.mobile.core.model.ApprovalTimelineEntry
+import com.fdbase.mobile.core.model.BrandConfig
+import com.fdbase.mobile.core.model.ChatMessage
+import com.fdbase.mobile.core.model.ConversationSummary
+import com.fdbase.mobile.core.model.DashboardOverview
+import com.fdbase.mobile.core.model.FileTreeNode
+import com.fdbase.mobile.core.model.OidcProvider
+import com.fdbase.mobile.core.model.PairCodePreview
+import com.fdbase.mobile.core.model.SearchHit
+import com.fdbase.mobile.core.model.ServerCapabilities
+import com.fdbase.mobile.core.model.ShellAuthMe
+import com.fdbase.mobile.core.model.ShellBootstrap
+import com.fdbase.mobile.core.model.SpaceSummary
+import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.model.VersionSkewEvaluator
+import com.fdbase.mobile.core.model.VersionSkewState
+
+/**
+ * Full FDBase L2 HTTP API client covering multi-server discovery, authentication,
+ * spaces/search, AI conversations, HITL approvals, dashboard, and UI manifest.
+ */
+interface FdbaseApiClient : CapabilitiesApi {
+    fun evaluateVersionSkew(
+        clientVersion: String,
+        capabilities: ServerCapabilities,
+    ): VersionSkewState = VersionSkewEvaluator.evaluate(clientVersion, capabilities)
+
+    // --- Discovery & Shell ---
+    suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse>
+
+    suspend fun fetchCapabilitiesWithEtag(
+        baseUrl: String,
+        ifNoneMatch: String? = null,
+    ): AppResult<CachedResponse<ServerCapabilities>>
+
+    suspend fun fetchShellBootstrap(
+        endpoint: ServerEndpoint,
+        ifNoneMatch: String? = null,
+    ): AppResult<CachedResponse<ShellBootstrap>>
+
+    suspend fun fetchBrand(endpoint: ServerEndpoint): AppResult<BrandConfig>
+
+    // --- Authentication & Sessions ---
+    suspend fun login(
+        endpoint: ServerEndpoint,
+        request: LoginRequest,
+    ): AppResult<LoginResponse>
+
+    suspend fun fetchAuthMe(endpoint: ServerEndpoint): AppResult<ShellAuthMe>
+
+    suspend fun listAuthSessions(endpoint: ServerEndpoint): AppResult<List<ActiveAuthSession>>
+
+    suspend fun revokeAuthSession(
+        endpoint: ServerEndpoint,
+        sessionId: String,
+    ): AppResult<Boolean>
+
+    suspend fun logout(endpoint: ServerEndpoint): AppResult<Boolean>
+
+    suspend fun previewPairCode(
+        baseUrl: String,
+        code: String,
+    ): AppResult<PairCodePreview>
+
+    suspend fun redeemPairCode(
+        baseUrl: String,
+        request: PairCodeRedeemRequest,
+    ): AppResult<PairCodeRedeemResponse>
+
+    suspend fun listOidcProviders(baseUrl: String): AppResult<List<OidcProvider>>
+
+    suspend fun exchangeDesktopOidcCode(
+        baseUrl: String,
+        request: DesktopExchangeRequest,
+    ): AppResult<LoginResponse>
+
+    // --- Spaces, Files & Search ---
+    suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>>
+
+    suspend fun fetchSpaceTree(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String? = null,
+    ): AppResult<List<FileTreeNode>>
+
+    suspend fun fetchSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+    ): AppResult<SpaceFileContent>
+
+    suspend fun search(
+        endpoint: ServerEndpoint,
+        query: String,
+        spaceSlug: String? = null,
+        limit: Int? = null,
+    ): AppResult<List<SearchHit>>
+
+    // --- Conversations ---
+    suspend fun listConversations(
+        endpoint: ServerEndpoint,
+        spaceSlug: String? = null,
+        limit: Int? = null,
+        offset: Int? = null,
+    ): AppResult<List<ConversationSummary>>
+
+    suspend fun createConversation(
+        endpoint: ServerEndpoint,
+        request: CreateConversationRequest,
+    ): AppResult<ConversationSummary>
+
+    suspend fun fetchUnreadSummary(
+        endpoint: ServerEndpoint,
+        spaceSlug: String? = null,
+    ): AppResult<ConversationUnreadSummary>
+
+    suspend fun listMessages(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        afterSeq: Long? = null,
+        limit: Int? = null,
+    ): AppResult<List<ChatMessage>>
+
+    suspend fun sendMessage(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: SendMessageRequest,
+    ): AppResult<SendMessageResult>
+
+    suspend fun stopConversation(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+    ): AppResult<Boolean>
+
+    suspend fun markConversationRead(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        lastReadSeq: Long,
+    ): AppResult<Boolean>
+
+    // --- HITL Approvals ---
+    suspend fun listApprovals(
+        endpoint: ServerEndpoint,
+        status: String? = null,
+        spaceSlug: String? = null,
+        limit: Int? = null,
+        offset: Int? = null,
+    ): AppResult<List<ApprovalItem>>
+
+    suspend fun fetchApprovalCount(
+        endpoint: ServerEndpoint,
+        status: String? = null,
+        spaceSlug: String? = null,
+    ): AppResult<ApprovalCountSummary>
+
+    suspend fun fetchApproval(
+        endpoint: ServerEndpoint,
+        approvalId: String,
+    ): AppResult<ApprovalItem>
+
+    suspend fun fetchApprovalTimeline(
+        endpoint: ServerEndpoint,
+        approvalId: String,
+    ): AppResult<List<ApprovalTimelineEntry>>
+
+    suspend fun decideApproval(
+        endpoint: ServerEndpoint,
+        approvalId: String,
+        decision: ApprovalDecision,
+        idempotencyKey: String,
+    ): AppResult<DecideApprovalResponse>
+
+    // --- Dashboard & Extensions ---
+    suspend fun fetchDashboardOverview(
+        endpoint: ServerEndpoint,
+        days: Int? = null,
+        spaceSlug: String? = null,
+    ): AppResult<DashboardOverview>
+
+    suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest>
+}

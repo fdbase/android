@@ -1,0 +1,1059 @@
+package com.fdbase.mobile.core.network
+
+import com.fdbase.mobile.core.common.AppDispatchers
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorLocale
+import com.fdbase.mobile.core.common.FdbLogger
+import com.fdbase.mobile.core.model.ApprovalDecision
+import com.fdbase.mobile.core.model.ApprovalItem
+import com.fdbase.mobile.core.model.ApprovalTimelineEntry
+import com.fdbase.mobile.core.model.BrandConfig
+import com.fdbase.mobile.core.model.ChatMessage
+import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.ConversationSummary
+import com.fdbase.mobile.core.model.DashboardOverview
+import com.fdbase.mobile.core.model.FileTreeNode
+import com.fdbase.mobile.core.model.FileTreeNodeKind
+import com.fdbase.mobile.core.model.OidcProvider
+import com.fdbase.mobile.core.model.PairCodePreview
+import com.fdbase.mobile.core.model.PairCodeRedeemResult
+import com.fdbase.mobile.core.model.SearchHit
+import com.fdbase.mobile.core.model.ServerCapabilities
+import com.fdbase.mobile.core.model.ShellAuthMe
+import com.fdbase.mobile.core.model.ShellBootstrap
+import com.fdbase.mobile.core.model.SpaceSummary
+import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.security.CredentialVault
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Callback invoked single-flight when an authenticated request receives HTTP 401.
+ *
+ * Returning `true` indicates credentials were refreshed in [CredentialVault] and the
+ * failed request should be retried once; returning `false` surfaces the 401 failure.
+ */
+fun interface UnauthorizedHandler {
+    suspend fun onUnauthorized(serverId: String): Boolean
+}
+
+/**
+ * OkHttp 5 + Kotlinx Serialization implementation of [FdbaseApiClient].
+ */
+class OkHttpFdbaseApiClient(
+    private val httpClient: OkHttpClient,
+    private val credentialVault: CredentialVault,
+    private val json: Json = FdbNetworkJson.instance,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val errorLocale: ErrorLocale = ErrorLocale.ZH,
+    private val unauthorizedHandler: UnauthorizedHandler = UnauthorizedHandler { false },
+) : FdbaseApiClient {
+
+    constructor(
+        httpClient: OkHttpClient,
+        credentialVault: CredentialVault,
+        dispatchers: AppDispatchers,
+        json: Json = FdbNetworkJson.instance,
+        errorLocale: ErrorLocale = ErrorLocale.ZH,
+        unauthorizedHandler: UnauthorizedHandler = UnauthorizedHandler { false },
+    ) : this(
+        httpClient = httpClient,
+        credentialVault = credentialVault,
+        json = json,
+        ioDispatcher = dispatchers.io,
+        errorLocale = errorLocale,
+        unauthorizedHandler = unauthorizedHandler,
+    )
+
+    private val authLocks = ConcurrentHashMap<String, SingleFlightAuthGate>()
+
+    // --- Discovery & Shell ---
+
+    override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> =
+        executeUnauthenticated(
+            baseUrl = baseUrl,
+            pathSegments = listOf("api", "v1", "health"),
+            method = "GET",
+            parser = { body, _ -> decodeJson(ServerHealthResponse.serializer(), body) },
+        )
+
+    override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> =
+        when (val res = fetchCapabilitiesWithEtag(baseUrl, ifNoneMatch = null)) {
+            is AppResult.Success -> {
+                val value = res.value.value
+                if (value != null) {
+                    AppResult.Success(value)
+                } else {
+                    AppResult.Failure(
+                        NetworkErrorMapper.toHumanError(
+                            UnexpectedHttpStatusException(304, null),
+                            errorLocale,
+                        ),
+                    )
+                }
+            }
+            is AppResult.Failure -> res
+        }
+
+    override suspend fun fetchCapabilitiesWithEtag(
+        baseUrl: String,
+        ifNoneMatch: String?,
+    ): AppResult<CachedResponse<ServerCapabilities>> =
+        executeConditional(
+            endpoint = null,
+            baseUrl = baseUrl,
+            pathSegments = listOf("api", "v1", "capabilities"),
+            ifNoneMatch = ifNoneMatch,
+            serializer = ServerCapabilities.serializer(),
+        )
+
+    override suspend fun fetchShellBootstrap(
+        endpoint: ServerEndpoint,
+        ifNoneMatch: String?,
+    ): AppResult<CachedResponse<ShellBootstrap>> {
+        val primary = executeConditional(
+            endpoint = endpoint,
+            baseUrl = endpoint.baseUrl,
+            pathSegments = listOf("api", "v1", "shell", "bootstrap"),
+            ifNoneMatch = ifNoneMatch,
+            serializer = ShellBootstrap.serializer(),
+            returnRawStatusOnError = true,
+        )
+        return when (primary) {
+            is RawConditionalOutcome.Success -> AppResult.Success(primary.cached)
+            is RawConditionalOutcome.HttpError -> {
+                if (primary.status == 404 || primary.status == 405) {
+                    FdbLogger.i(TAG, "shell/bootstrap returned ${primary.status}; falling back to parallel endpoints")
+                    fallbackShellBootstrap(endpoint)
+                } else {
+                    AppResult.Failure(NetworkErrorMapper.toHumanError(primary.exception, errorLocale))
+                }
+            }
+            is RawConditionalOutcome.Failure -> AppResult.Failure(primary.error)
+        }
+    }
+
+    private suspend fun fallbackShellBootstrap(
+        endpoint: ServerEndpoint,
+    ): AppResult<CachedResponse<ShellBootstrap>> = coroutineScope {
+        val brandDeferred = async { fetchBrand(endpoint) }
+        val meDeferred = async { fetchAuthMe(endpoint) }
+        val spacesDeferred = async { listSpaces(endpoint) }
+        val approvalCountDeferred = async { fetchApprovalCount(endpoint, status = "pending") }
+        val manifestDeferred = async { fetchUiManifest(endpoint) }
+
+        val meResult = meDeferred.await()
+        if (meResult is AppResult.Failure) {
+            return@coroutineScope AppResult.Failure(meResult.error)
+        }
+
+        val brand = brandDeferred.await().getOrNull() ?: BrandConfig()
+        val me = meResult.getOrNull()
+        val spaces = spacesDeferred.await().getOrNull().orEmpty()
+        val approvals = approvalCountDeferred.await().getOrNull()
+        val pendingCount = approvals?.let { if (it.pending > 0) it.pending else it.count } ?: 0
+        val uiManifest = manifestDeferred.await().getOrNull() ?: UiManifest()
+
+        AppResult.Success(
+            CachedResponse(
+                value = ShellBootstrap(
+                    brand = brand,
+                    me = me,
+                    spaces = spaces,
+                    pendingApprovalsCount = pendingCount,
+                    uiManifest = uiManifest,
+                ),
+                etag = null,
+                notModified = false,
+            ),
+        )
+    }
+
+    override suspend fun fetchBrand(endpoint: ServerEndpoint): AppResult<BrandConfig> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "brand"),
+            method = "GET",
+            parser = { body, _ -> decodeJson(BrandConfig.serializer(), body) },
+        )
+
+    // --- Authentication & Sessions ---
+
+    override suspend fun login(
+        endpoint: ServerEndpoint,
+        request: LoginRequest,
+    ): AppResult<LoginResponse> =
+        executeUnauthenticated(
+            baseUrl = endpoint.baseUrl,
+            pathSegments = listOf("api", "v1", "auth", "login"),
+            method = "POST",
+            bodyJson = json.encodeToString(LoginRequest.serializer(), request),
+            includeOriginHeader = true,
+            parser = { body, response ->
+                val parsed = decodeJson(LoginResponse.serializer(), body)
+                val cookie = extractSessionCookie(response)
+                parsed.copy(sessionCookie = cookie)
+            },
+        )
+
+    override suspend fun fetchAuthMe(endpoint: ServerEndpoint): AppResult<ShellAuthMe> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "auth", "me"),
+            method = "GET",
+            parser = { body, _ -> decodeJson(ShellAuthMe.serializer(), body) },
+        )
+
+    override suspend fun listAuthSessions(endpoint: ServerEndpoint): AppResult<List<ActiveAuthSession>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "auth", "sessions"),
+            method = "GET",
+            parser = { body, _ -> decodeItemsList(ActiveAuthSession.serializer(), body) },
+        )
+
+    override suspend fun revokeAuthSession(
+        endpoint: ServerEndpoint,
+        sessionId: String,
+    ): AppResult<Boolean> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "auth", "sessions", sessionId),
+            method = "DELETE",
+            parser = { body, _ -> parseBooleanFlag(body, key = "deleted", default = true) },
+        )
+
+    override suspend fun logout(endpoint: ServerEndpoint): AppResult<Boolean> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "auth", "logout"),
+            method = "POST",
+            bodyJson = "{}",
+            parser = { body, _ -> parseBooleanFlag(body, key = "ok", default = true) },
+        )
+
+    override suspend fun previewPairCode(
+        baseUrl: String,
+        code: String,
+    ): AppResult<PairCodePreview> =
+        executeUnauthenticated(
+            baseUrl = baseUrl,
+            pathSegments = listOf("api", "v1", "auth", "pair-codes", "preview"),
+            method = "POST",
+            bodyJson = json.encodeToString(PairCodePreviewRequest.serializer(), PairCodePreviewRequest(code)),
+            includeOriginHeader = true,
+            parser = { body, _ -> decodeJson(PairCodePreview.serializer(), body) },
+        )
+
+    override suspend fun redeemPairCode(
+        baseUrl: String,
+        request: PairCodeRedeemRequest,
+    ): AppResult<PairCodeRedeemResponse> =
+        executeUnauthenticated(
+            baseUrl = baseUrl,
+            pathSegments = listOf("api", "v1", "auth", "pair-codes", "redeem"),
+            method = "POST",
+            bodyJson = json.encodeToString(PairCodeRedeemRequest.serializer(), request),
+            includeOriginHeader = true,
+            parser = { body, response ->
+                val result = decodeJson(PairCodeRedeemResult.serializer(), body)
+                val cookie = extractSessionCookie(response)
+                PairCodeRedeemResponse(result = result, sessionCookie = cookie)
+            },
+        )
+
+    override suspend fun listOidcProviders(baseUrl: String): AppResult<List<OidcProvider>> =
+        executeUnauthenticated(
+            baseUrl = baseUrl,
+            pathSegments = listOf("api", "v1", "auth", "oidc", "providers"),
+            method = "GET",
+            parser = { body, _ -> decodeOidcProviders(body) },
+        )
+
+    override suspend fun exchangeDesktopOidcCode(
+        baseUrl: String,
+        request: DesktopExchangeRequest,
+    ): AppResult<LoginResponse> =
+        executeUnauthenticated(
+            baseUrl = baseUrl,
+            pathSegments = listOf("api", "v1", "auth", "desktop", "exchange"),
+            method = "POST",
+            bodyJson = json.encodeToString(DesktopExchangeRequest.serializer(), request),
+            includeOriginHeader = true,
+            parser = { body, response ->
+                val parsed = decodeJson(LoginResponse.serializer(), body)
+                val cookie = extractSessionCookie(response)
+                parsed.copy(sessionCookie = cookie)
+            },
+        )
+
+    // --- Spaces, Files & Search ---
+
+    override suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "spaces"),
+            method = "GET",
+            parser = { body, _ -> decodeItemsList(SpaceSummary.serializer(), body) },
+        )
+
+    override suspend fun fetchSpaceTree(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String?,
+    ): AppResult<List<FileTreeNode>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "spaces", spaceSlug, "tree"),
+            queryParams = buildMap {
+                if (!path.isNullOrBlank()) put("path", path)
+            },
+            method = "GET",
+            parser = { body, _ -> decodeTreeNodes(body) },
+        )
+
+    override suspend fun fetchSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+    ): AppResult<SpaceFileContent> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "spaces", spaceSlug, "file"),
+            queryParams = mapOf("path" to path),
+            method = "GET",
+            parser = { body, response ->
+                val ct = response.header("Content-Type").orEmpty()
+                if (ct.contains("json", ignoreCase = true) || body.trimStart().startsWith("{")) {
+                    decodeJson(SpaceFileContent.serializer(), body)
+                } else {
+                    SpaceFileContent(
+                        path = path,
+                        content = body,
+                        mimeType = ct.substringBefore(";").ifBlank { "text/plain" },
+                        sizeBytes = body.toByteArray().size.toLong(),
+                        etag = response.header("ETag"),
+                    )
+                }
+            },
+        )
+
+    override suspend fun search(
+        endpoint: ServerEndpoint,
+        query: String,
+        spaceSlug: String?,
+        limit: Int?,
+    ): AppResult<List<SearchHit>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "search"),
+            queryParams = buildMap {
+                put("q", query)
+                if (!spaceSlug.isNullOrBlank()) put("space", spaceSlug)
+                if (limit != null) put("limit", limit.toString())
+            },
+            method = "GET",
+            parser = { body, _ -> decodeItemsList(SearchHit.serializer(), body) },
+        )
+
+    // --- Conversations ---
+
+    override suspend fun listConversations(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        limit: Int?,
+        offset: Int?,
+    ): AppResult<List<ConversationSummary>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "conversations"),
+            queryParams = buildMap {
+                if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
+                if (limit != null) put("limit", limit.toString())
+                if (offset != null) put("offset", offset.toString())
+            },
+            method = "GET",
+            parser = { body, _ -> decodeItemsList(ConversationSummary.serializer(), body) },
+        )
+
+    override suspend fun createConversation(
+        endpoint: ServerEndpoint,
+        request: CreateConversationRequest,
+    ): AppResult<ConversationSummary> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "conversations"),
+            method = "POST",
+            bodyJson = json.encodeToString(CreateConversationRequest.serializer(), request),
+            parser = { body, _ -> decodeJson(ConversationSummary.serializer(), body) },
+        )
+
+    override suspend fun fetchUnreadSummary(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+    ): AppResult<ConversationUnreadSummary> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "conversations", "unread-summary"),
+            queryParams = buildMap {
+                if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
+            },
+            method = "GET",
+            parser = { body, _ -> decodeJson(ConversationUnreadSummary.serializer(), body) },
+        )
+
+    override suspend fun listMessages(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        afterSeq: Long?,
+        limit: Int?,
+    ): AppResult<List<ChatMessage>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "conversations", conversationId, "messages"),
+            queryParams = buildMap {
+                if (afterSeq != null) put("after_seq", afterSeq.toString())
+                if (limit != null) put("limit", limit.toString())
+            },
+            method = "GET",
+            parser = { body, _ -> decodeMessages(body, conversationId) },
+        )
+
+    override suspend fun sendMessage(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: SendMessageRequest,
+    ): AppResult<SendMessageResult> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "conversations", conversationId, "messages"),
+            method = "POST",
+            bodyJson = json.encodeToString(SendMessageRequest.serializer(), request),
+            parser = { body, _ -> decodeSendMessageResult(body, conversationId) },
+        )
+
+    override suspend fun stopConversation(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+    ): AppResult<Boolean> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "conversations", conversationId, "stop"),
+            method = "POST",
+            bodyJson = "{}",
+            parser = { body, _ -> parseBooleanFlag(body, key = "aborted", default = true) },
+        )
+
+    override suspend fun markConversationRead(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        lastReadSeq: Long,
+    ): AppResult<Boolean> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "conversations", conversationId, "read"),
+            method = "POST",
+            bodyJson = json.encodeToString(
+                MarkReadRequest.serializer(),
+                MarkReadRequest(lastReadSeq = lastReadSeq, seq = lastReadSeq),
+            ),
+            parser = { _, _ -> true },
+        )
+
+    // --- HITL Approvals ---
+
+    override suspend fun listApprovals(
+        endpoint: ServerEndpoint,
+        status: String?,
+        spaceSlug: String?,
+        limit: Int?,
+        offset: Int?,
+    ): AppResult<List<ApprovalItem>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "approvals"),
+            queryParams = buildMap {
+                if (!status.isNullOrBlank()) put("status", status)
+                if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
+                if (limit != null) put("limit", limit.toString())
+                if (offset != null) put("offset", offset.toString())
+            },
+            method = "GET",
+            parser = { body, _ -> decodeItemsList(ApprovalItem.serializer(), body) },
+        )
+
+    override suspend fun fetchApprovalCount(
+        endpoint: ServerEndpoint,
+        status: String?,
+        spaceSlug: String?,
+    ): AppResult<ApprovalCountSummary> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "approvals", "count"),
+            queryParams = buildMap {
+                if (!status.isNullOrBlank()) put("status", status)
+                if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
+            },
+            method = "GET",
+            parser = { body, _ -> decodeJson(ApprovalCountSummary.serializer(), body) },
+        )
+
+    override suspend fun fetchApproval(
+        endpoint: ServerEndpoint,
+        approvalId: String,
+    ): AppResult<ApprovalItem> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "approvals", approvalId),
+            method = "GET",
+            parser = { body, _ -> decodeJson(ApprovalItem.serializer(), body) },
+        )
+
+    override suspend fun fetchApprovalTimeline(
+        endpoint: ServerEndpoint,
+        approvalId: String,
+    ): AppResult<List<ApprovalTimelineEntry>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "approvals", approvalId, "timeline"),
+            method = "GET",
+            parser = { body, _ -> decodeItemsList(ApprovalTimelineEntry.serializer(), body) },
+        )
+
+    override suspend fun decideApproval(
+        endpoint: ServerEndpoint,
+        approvalId: String,
+        decision: ApprovalDecision,
+        idempotencyKey: String,
+    ): AppResult<DecideApprovalResponse> {
+        require(idempotencyKey.isNotBlank()) { "Idempotency-Key must not be blank for approval decisions" }
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "approvals", approvalId, "decide"),
+            method = "POST",
+            bodyJson = json.encodeToString(ApprovalDecision.serializer(), decision),
+            extraHeaders = mapOf("Idempotency-Key" to idempotencyKey.trim()),
+            parser = { body, _ -> decodeJson(DecideApprovalResponse.serializer(), body) },
+        )
+    }
+
+    // --- Dashboard & Extensions ---
+
+    override suspend fun fetchDashboardOverview(
+        endpoint: ServerEndpoint,
+        days: Int?,
+        spaceSlug: String?,
+    ): AppResult<DashboardOverview> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "dashboard", "overview"),
+            queryParams = buildMap {
+                if (days != null) put("days", days.toString())
+                if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
+            },
+            method = "GET",
+            parser = { body, _ -> decodeJson(DashboardOverview.serializer(), body) },
+        )
+
+    override suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "extensions", "ui-manifest"),
+            method = "GET",
+            parser = { body, _ -> decodeJson(UiManifest.serializer(), body) },
+        )
+
+    // --- Execution Core ---
+
+    private sealed interface RawConditionalOutcome<out T> {
+        data class Success<T>(val cached: CachedResponse<T>) : RawConditionalOutcome<T>
+        data class HttpError(val status: Int, val exception: IOException) : RawConditionalOutcome<Nothing>
+        data class Failure(val error: com.fdbase.mobile.core.common.HumanError) : RawConditionalOutcome<Nothing>
+    }
+
+    private suspend fun <T> executeConditional(
+        endpoint: ServerEndpoint?,
+        baseUrl: String,
+        pathSegments: List<String>,
+        ifNoneMatch: String?,
+        serializer: KSerializer<T>,
+    ): AppResult<CachedResponse<T>> =
+        when (val outcome = executeConditional(endpoint, baseUrl, pathSegments, ifNoneMatch, serializer, returnRawStatusOnError = false)) {
+            is RawConditionalOutcome.Success -> AppResult.Success(outcome.cached)
+            is RawConditionalOutcome.HttpError -> AppResult.Failure(
+                NetworkErrorMapper.toHumanError(outcome.exception, errorLocale),
+            )
+            is RawConditionalOutcome.Failure -> AppResult.Failure(outcome.error)
+        }
+
+    private suspend fun <T> executeConditional(
+        endpoint: ServerEndpoint?,
+        baseUrl: String,
+        pathSegments: List<String>,
+        ifNoneMatch: String?,
+        serializer: KSerializer<T>,
+        @Suppress("UNUSED_PARAMETER") returnRawStatusOnError: Boolean,
+    ): RawConditionalOutcome<T> = withContext(ioDispatcher) {
+        val extraHeaders = buildMap {
+            if (!ifNoneMatch.isNullOrBlank()) {
+                put("If-None-Match", ifNoneMatch.trim())
+            }
+        }
+        try {
+            val url = buildUrl(baseUrl, pathSegments, emptyMap())
+            var attempt = 0
+            while (true) {
+                val gate = endpoint?.let { authGateFor(it.serverId) }
+                val generation = gate?.generation?.get() ?: 0L
+                val request = buildRequest(
+                    url = url,
+                    method = "GET",
+                    bodyJson = null,
+                    endpoint = endpoint,
+                    includeOriginHeader = endpoint != null,
+                    extraHeaders = extraHeaders,
+                )
+                httpClient.newCall(request).execute().use { response ->
+                    val status = response.code
+                    val etag = response.header("ETag")
+                    if (status == 304) {
+                        return@withContext RawConditionalOutcome.Success(
+                            CachedResponse(value = null, etag = etag ?: ifNoneMatch, notModified = true),
+                        )
+                    }
+                    if (status == 401 && endpoint != null && gate != null && attempt == 0) {
+                        val recovered = gate.handleUnauthorized(generation) {
+                            unauthorizedHandler.onUnauthorized(endpoint.serverId)
+                        }
+                        if (recovered) {
+                            attempt++
+                            continue
+                        }
+                    }
+                    val bodyText = response.body.string()
+                    if (response.isSuccessful) {
+                        val parsed = decodeJson(serializer, bodyText)
+                        return@withContext RawConditionalOutcome.Success(
+                            CachedResponse(value = parsed, etag = etag, notModified = false),
+                        )
+                    }
+                    val problemEx = NetworkErrorMapper.parseHttpFailure(
+                        status = status,
+                        contentType = response.header("Content-Type"),
+                        body = bodyText,
+                        json = json,
+                    )
+                    return@withContext RawConditionalOutcome.HttpError(status, problemEx)
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            RawConditionalOutcome.Failure(
+                NetworkErrorMapper.toHumanError(IllegalStateException("Unreachable"), errorLocale),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            RawConditionalOutcome.Failure(NetworkErrorMapper.toHumanError(t, errorLocale))
+        }
+    }
+
+    private suspend fun <T> executeUnauthenticated(
+        baseUrl: String,
+        pathSegments: List<String>,
+        method: String,
+        queryParams: Map<String, String> = emptyMap(),
+        bodyJson: String? = null,
+        includeOriginHeader: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap(),
+        parser: (String, Response) -> T,
+    ): AppResult<T> = withContext(ioDispatcher) {
+        try {
+            val url = buildUrl(baseUrl, pathSegments, queryParams)
+            val request = buildRequest(
+                url = url,
+                method = method,
+                bodyJson = bodyJson,
+                endpoint = null,
+                includeOriginHeader = includeOriginHeader,
+                extraHeaders = extraHeaders,
+            )
+            httpClient.newCall(request).execute().use { response ->
+                val bodyText = response.body.string()
+                if (response.isSuccessful) {
+                    AppResult.Success(parser(bodyText, response))
+                } else {
+                    val failure = NetworkErrorMapper.parseHttpFailure(
+                        status = response.code,
+                        contentType = response.header("Content-Type"),
+                        body = bodyText,
+                        json = json,
+                    )
+                    AppResult.Failure(NetworkErrorMapper.toHumanError(failure, errorLocale))
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppResult.Failure(NetworkErrorMapper.toHumanError(t, errorLocale))
+        }
+    }
+
+    private suspend fun <T> executeAuthenticated(
+        endpoint: ServerEndpoint,
+        pathSegments: List<String>,
+        method: String,
+        queryParams: Map<String, String> = emptyMap(),
+        bodyJson: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        parser: (String, Response) -> T,
+    ): AppResult<T> = withContext(ioDispatcher) {
+        try {
+            val url = buildUrl(endpoint.baseUrl, pathSegments, queryParams)
+            val gate = authGateFor(endpoint.serverId)
+            var attempt = 0
+            while (true) {
+                val generation = gate.generation.get()
+                val request = buildRequest(
+                    url = url,
+                    method = method,
+                    bodyJson = bodyJson,
+                    endpoint = endpoint,
+                    includeOriginHeader = true,
+                    extraHeaders = extraHeaders,
+                )
+                httpClient.newCall(request).execute().use { response ->
+                    val status = response.code
+                    if (status == 401 && attempt == 0) {
+                        val recovered = gate.handleUnauthorized(generation) {
+                            unauthorizedHandler.onUnauthorized(endpoint.serverId)
+                        }
+                        if (recovered) {
+                            attempt++
+                            continue
+                        }
+                    }
+                    val bodyText = response.body.string()
+                    if (response.isSuccessful) {
+                        return@withContext AppResult.Success(parser(bodyText, response))
+                    }
+                    val failure = NetworkErrorMapper.parseHttpFailure(
+                        status = status,
+                        contentType = response.header("Content-Type"),
+                        body = bodyText,
+                        json = json,
+                    )
+                    return@withContext AppResult.Failure(NetworkErrorMapper.toHumanError(failure, errorLocale))
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            AppResult.Failure(NetworkErrorMapper.toHumanError(IllegalStateException("Unreachable"), errorLocale))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppResult.Failure(NetworkErrorMapper.toHumanError(t, errorLocale))
+        }
+    }
+
+    private suspend fun buildRequest(
+        url: HttpUrl,
+        method: String,
+        bodyJson: String?,
+        endpoint: ServerEndpoint?,
+        includeOriginHeader: Boolean,
+        extraHeaders: Map<String, String>,
+    ): Request {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json, application/problem+json")
+
+        if (includeOriginHeader) {
+            builder.header("Origin", extractOrigin(url))
+        }
+
+        if (endpoint != null) {
+            val credentials = credentialVault.readCredentials(endpoint.serverId)
+            val bearer = credentials?.bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+            val cookie = credentials?.sessionCookie?.trim()?.takeIf { it.isNotEmpty() }
+            when {
+                bearer != null -> builder.header("Authorization", "Bearer $bearer")
+                cookie != null -> builder.header("Cookie", formatSessionCookieHeader(cookie))
+            }
+        }
+
+        for ((k, v) in extraHeaders) {
+            builder.header(k, v)
+        }
+
+        val requestBody = bodyJson?.toRequestBody(JSON_MEDIA_TYPE)
+        when (method) {
+            "GET" -> builder.get()
+            "DELETE" -> if (requestBody != null) builder.delete(requestBody) else builder.delete()
+            "POST" -> builder.post(requestBody ?: "".toRequestBody(JSON_MEDIA_TYPE))
+            "PUT" -> builder.put(requestBody ?: "".toRequestBody(JSON_MEDIA_TYPE))
+            "PATCH" -> builder.patch(requestBody ?: "".toRequestBody(JSON_MEDIA_TYPE))
+            else -> builder.method(method, requestBody)
+        }
+        return builder.build()
+    }
+
+    private fun buildUrl(
+        baseUrl: String,
+        pathSegments: List<String>,
+        queryParams: Map<String, String>,
+    ): HttpUrl {
+        val parsed = baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("Invalid base URL")
+        val builder = parsed.newBuilder()
+        for (segment in pathSegments) {
+            builder.addPathSegment(segment)
+        }
+        for ((key, value) in queryParams) {
+            builder.addQueryParameter(key, value)
+        }
+        return builder.build()
+    }
+
+    private fun extractOrigin(url: HttpUrl): String {
+        val defaultPort = (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80)
+        return if (defaultPort) {
+            "${url.scheme}://${url.host}"
+        } else {
+            "${url.scheme}://${url.host}:${url.port}"
+        }
+    }
+
+    private fun formatSessionCookieHeader(raw: String): String =
+        if (raw.contains("=")) raw else "$SESSION_COOKIE_NAME=$raw"
+
+    private fun extractSessionCookie(response: Response): String? {
+        for (header in response.headers("Set-Cookie")) {
+            val cookiePair = header.substringBefore(";").trim()
+            if (cookiePair.startsWith("$SESSION_COOKIE_NAME=", ignoreCase = true)) {
+                return cookiePair.substringAfter("=").trim().takeIf { it.isNotEmpty() }
+            }
+        }
+        return null
+    }
+
+    private fun authGateFor(serverId: String): SingleFlightAuthGate =
+        authLocks.computeIfAbsent(serverId) { SingleFlightAuthGate() }
+
+    private fun <T> decodeJson(serializer: KSerializer<T>, raw: String): T =
+        json.decodeFromString(serializer, raw)
+
+    private fun <T> decodeItemsList(serializer: KSerializer<T>, raw: String): List<T> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        return when (element) {
+            is JsonArray -> json.decodeFromJsonElement(ListSerializer(serializer), element)
+            is JsonObject -> {
+                val items = element["items"] ?: element["entries"] ?: return emptyList()
+                if (items is JsonArray) {
+                    json.decodeFromJsonElement(ListSerializer(serializer), items)
+                } else {
+                    emptyList()
+                }
+            }
+            else -> emptyList()
+        }
+    }
+
+    private fun decodeOidcProviders(raw: String): List<OidcProvider> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> element["items"] as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val slug = obj["slug"]?.asStringOrNull() ?: return@mapNotNull null
+            val displayName = obj["display_name"]?.asStringOrNull() ?: slug
+            val issuer = obj["issuer"]?.asStringOrNull() ?: obj["issuer_url"]?.asStringOrNull()
+            val iconUrl = obj["icon_url"]?.asStringOrNull()
+            OidcProvider(
+                slug = slug,
+                displayName = displayName,
+                issuer = issuer,
+                iconUrl = iconUrl,
+            )
+        }
+    }
+
+    private fun decodeTreeNodes(raw: String): List<FileTreeNode> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["entries"] ?: element["items"]) as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull { parseTreeNodeElement(it) }
+    }
+
+    private fun parseTreeNodeElement(element: JsonElement): FileTreeNode? {
+        val obj = element as? JsonObject ?: return null
+        val path = obj["path"]?.asStringOrNull() ?: obj["rel_path"]?.asStringOrNull() ?: return null
+        val name = obj["name"]?.asStringOrNull() ?: path.substringAfterLast('/')
+        val isDir = obj["is_dir"]?.asBooleanOrNull()
+        val kindStr = obj["kind"]?.asStringOrNull()?.lowercase()
+        val kind = when {
+            isDir == true || kindStr == "directory" || kindStr == "dir" || kindStr == "folder" ->
+                FileTreeNodeKind.DIRECTORY
+            else -> FileTreeNodeKind.FILE
+        }
+        val children = (obj["children"] as? JsonArray)?.mapNotNull { parseTreeNodeElement(it) }.orEmpty()
+        return FileTreeNode(
+            path = path,
+            name = name,
+            kind = kind,
+            sizeBytes = obj["size_bytes"]?.asLongOrNull() ?: 0L,
+            mimeType = obj["mime_type"]?.asStringOrNull(),
+            updatedAt = obj["updated_at"]?.asStringOrNull(),
+            children = children,
+        )
+    }
+
+    private fun decodeMessages(raw: String, fallbackConversationId: String): List<ChatMessage> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> element["items"] as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull { parseChatMessageElement(it, fallbackConversationId) }
+    }
+
+    private fun decodeSendMessageResult(raw: String, fallbackConversationId: String): SendMessageResult {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return SendMessageResult()
+        val obj = json.parseToJsonElement(trimmed) as? JsonObject ?: return SendMessageResult()
+        val conversation = obj["conversation"]?.let {
+            runCatching { json.decodeFromJsonElement(ConversationSummary.serializer(), it) }.getOrNull()
+        }
+        val run = obj["run"]?.let {
+            runCatching { json.decodeFromJsonElement(AgentRunSummary.serializer(), it) }.getOrNull()
+        }
+        val userMsg = obj["user_message"]?.let { parseChatMessageElement(it, fallbackConversationId) }
+        return SendMessageResult(
+            conversation = conversation,
+            run = run,
+            userMessage = userMsg,
+        )
+    }
+
+    private fun parseChatMessageElement(
+        element: JsonElement,
+        fallbackConversationId: String,
+    ): ChatMessage? {
+        val obj = element as? JsonObject ?: return null
+        // Try direct model decode first if content is present and id is string/primitive
+        val direct = runCatching {
+            if (obj.containsKey("content") && obj["id"] is JsonPrimitive) {
+                json.decodeFromJsonElement(ChatMessage.serializer(), obj)
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (direct != null) return direct
+
+        val id = obj["id"]?.asStringOrNull() ?: return null
+        val convId = obj["conversation_id"]?.asStringOrNull() ?: fallbackConversationId
+        val roleStr = obj["role"]?.asStringOrNull()?.lowercase()
+        val role = when (roleStr) {
+            "assistant" -> ChatMessageRole.ASSISTANT
+            "system" -> ChatMessageRole.SYSTEM
+            "tool" -> ChatMessageRole.TOOL
+            else -> ChatMessageRole.USER
+        }
+        val content = obj["content"]?.asStringOrNull()
+            ?: obj["content_md"]?.asStringOrNull()
+            ?: ""
+        return ChatMessage(
+            id = id,
+            conversationId = convId,
+            role = role,
+            content = content,
+            thinking = obj["thinking"]?.asStringOrNull(),
+            createdAt = obj["created_at"]?.asStringOrNull(),
+            runId = obj["run_id"]?.asStringOrNull(),
+        )
+    }
+
+    private fun parseBooleanFlag(raw: String, key: String, default: Boolean): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return default
+        val obj = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+            ?: return default
+        return obj[key]?.asBooleanOrNull() ?: default
+    }
+
+    private fun JsonElement.asStringOrNull(): String? =
+        (this as? JsonPrimitive)?.contentOrNull
+
+    private fun JsonElement.asBooleanOrNull(): Boolean? =
+        (this as? JsonPrimitive)?.booleanOrNull
+
+    private fun JsonElement.asLongOrNull(): Long? =
+        (this as? JsonPrimitive)?.longOrNull
+
+    private class SingleFlightAuthGate {
+        private val mutex = Mutex()
+        val generation = AtomicLong(0L)
+        @Volatile
+        private var lastResult: Boolean = false
+
+        suspend fun handleUnauthorized(
+            seenGeneration: Long,
+            action: suspend () -> Boolean,
+        ): Boolean = mutex.withLock {
+            if (generation.get() != seenGeneration) {
+                return@withLock lastResult
+            }
+            val result = action()
+            lastResult = result
+            generation.incrementAndGet()
+            result
+        }
+    }
+
+    companion object {
+        private const val TAG = "OkHttpFdbaseApiClient"
+        const val SESSION_COOKIE_NAME = "fdbase_session"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}

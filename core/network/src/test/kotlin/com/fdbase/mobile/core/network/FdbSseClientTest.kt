@@ -1,0 +1,210 @@
+package com.fdbase.mobile.core.network
+
+import app.cash.turbine.test
+import kotlinx.coroutines.test.runTest
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.Headers.Companion.headersOf
+import okhttp3.OkHttpClient
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+
+class FdbSseClientTest {
+    private lateinit var server: MockWebServer
+    private lateinit var vault: InMemoryCredentialVault
+    private lateinit var endpoint: ServerEndpoint
+
+    @BeforeEach
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        endpoint = ServerEndpoint(serverId = "srv-sse", baseUrl = baseUrl)
+        vault = InMemoryCredentialVault()
+    }
+
+    @AfterEach
+    fun tearDown() {
+        server.close()
+    }
+
+    @Test
+    fun `streams frames and reconnects with Last-Event-ID and after_seq after mid-stream drop`() = runTest {
+        vault.saveBearerToken("srv-sse", "fdb_sse_token")
+
+        // First stream drops cleanly after seq 10 & 11
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = buildString {
+                    append(": ping\n\n")
+                    append("id: 10\n")
+                    append("event: text_delta\n")
+                    append("data: {\"delta\":\"Hello\"}\n\n")
+                    append("id: 11\n")
+                    append("event: text_delta\n")
+                    append("data: {\"delta\":\" world\"}\n\n")
+                },
+            ),
+        )
+        // Reconnected stream resumes at seq 12 and terminates cleanly via kill_switch
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = buildString {
+                    append("id: 12\n")
+                    append("event: run.completed\n")
+                    append("data: {\"ok\":true}\n\n")
+                    append("id: 13\n")
+                    append("event: kill_switch\n")
+                    append("data: {\"reason\":\"done\"}\n\n")
+                },
+            ),
+        )
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+        )
+
+        sseClient.streamConversationEvents(endpoint, conversationId = "conv-42").test {
+            val f1 = awaitItem()
+            assertEquals("10", f1.id)
+            assertEquals("text_delta", f1.event)
+            assertEquals(10L, f1.seq)
+
+            val f2 = awaitItem()
+            assertEquals("11", f2.id)
+            assertEquals("{\"delta\":\" world\"}", f2.data)
+
+            val f3 = awaitItem()
+            assertEquals("12", f3.id)
+            assertEquals("run.completed", f3.event)
+
+            val f4 = awaitItem()
+            assertEquals("kill_switch", f4.event)
+
+            awaitComplete()
+        }
+
+        val req1 = server.takeRequest()
+        assertEquals("/api/v1/conversations/conv-42/events", req1.target)
+        assertEquals("Bearer fdb_sse_token", req1.headers["Authorization"])
+
+        val req2 = server.takeRequest()
+        assertEquals("/api/v1/conversations/conv-42/events?after_seq=11", req2.target)
+        assertEquals("11", req2.headers["Last-Event-ID"])
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `stops immediately without reconnecting on HTTP 401`() = runTest {
+        vault.saveBearerToken("srv-sse", "fdb_revoked_token")
+        server.enqueue(MockResponse(code = 401, body = """{"status":401,"code":"auth.revoked"}"""))
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+        )
+
+        sseClient.streamAuthEvents(endpoint).test {
+            val terminal = awaitItem()
+            assertEquals(FdbSseClient.EVENT_AUTH_REVOKED, terminal.event)
+            assertTrue(terminal.data.contains("401"))
+            awaitComplete()
+        }
+
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `stops immediately on auth_revoked SSE event without reconnecting`() = runTest {
+        vault.saveBearerToken("srv-sse", "fdb_live_token")
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = "id: 99\nevent: auth_revoked\ndata: {\"session_id\":\"s1\"}\n\n",
+            ),
+        )
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+        )
+
+        sseClient.streamAuthEvents(endpoint).test {
+            val frame = awaitItem()
+            assertEquals("auth_revoked", frame.event)
+            assertEquals("99", frame.id)
+            awaitComplete()
+        }
+
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `full-jitter exponential backoff follows 1s to 30s ceiling`() {
+        val backoff = FullJitterExponentialBackoff(
+            initialDelayMs = 1_000L,
+            maxDelayMs = 30_000L,
+            jitterProvider = { 1.0 },
+        )
+        assertEquals(1_000L, backoff.nextDelayMs(0))
+        assertEquals(2_000L, backoff.nextDelayMs(1))
+        assertEquals(4_000L, backoff.nextDelayMs(2))
+        assertEquals(8_000L, backoff.nextDelayMs(3))
+        assertEquals(16_000L, backoff.nextDelayMs(4))
+        assertEquals(30_000L, backoff.nextDelayMs(5))
+        assertEquals(30_000L, backoff.nextDelayMs(9))
+
+        val halfJitter = FullJitterExponentialBackoff(
+            initialDelayMs = 1_000L,
+            maxDelayMs = 30_000L,
+            jitterProvider = { 0.5 },
+        )
+        assertEquals(500L, halfJitter.nextDelayMs(0))
+        assertEquals(15_000L, halfJitter.nextDelayMs(6))
+    }
+
+    @Test
+    fun `waits for foreground state before connecting and streams once resumed`() = runTest {
+        val fg = MutableAppForegroundState(initialForeground = false)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = "id: 5\nevent: kill_switch\ndata: {}\n\n",
+            ),
+        )
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            foregroundState = fg,
+            backoff = SseReconnectBackoff { 1L },
+            backgroundGracePeriodMs = 10L,
+        )
+
+        sseClient.streamConversationEvents(endpoint, conversationId = "c-bg", initialAfterSeq = 4L).test {
+            assertEquals(0, server.requestCount)
+            fg.setForeground(true)
+            val item = awaitItem()
+            assertEquals("5", item.id)
+            assertEquals("kill_switch", item.event)
+            awaitComplete()
+        }
+
+        val req = server.takeRequest()
+        assertEquals("/api/v1/conversations/c-bg/events?after_seq=4", req.target)
+        assertEquals("4", req.headers["Last-Event-ID"])
+    }
+}

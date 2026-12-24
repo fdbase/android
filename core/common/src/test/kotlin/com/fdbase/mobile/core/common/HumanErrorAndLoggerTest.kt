@@ -1,0 +1,123 @@
+package com.fdbase.mobile.core.common
+
+import com.fdbase.mobile.core.model.FieldError
+import com.fdbase.mobile.core.model.ProblemError
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class HumanErrorAndLoggerTest {
+    @AfterEach
+    fun tearDown() {
+        FdbLogger.resetSink()
+    }
+
+    @Test
+    fun `FdbLogger redacts bearer tokens, fdb tokens, cookies, passwords, and PEM keys`() {
+        val pemStart = "-----BEGIN " + "PRIVATE KEY-----"
+        val pemEnd = "-----END " + "PRIVATE KEY-----"
+        val sample = """
+            Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature12345
+            token=fdb_live_9876543210abcdef password=SuperSecret!123
+            Cookie: fdbase_session=sess_abcdef123456; theme=dark
+            $pemStart
+            MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw
+            $pemEnd
+        """.trimIndent()
+
+        val redacted = FdbLogger.redact(sample)
+        assertFalse(redacted.contains("signature12345"))
+        assertFalse(redacted.contains("9876543210abcdef"))
+        assertFalse(redacted.contains("SuperSecret!123"))
+        assertFalse(redacted.contains("sess_abcdef123456"))
+        assertFalse(redacted.contains("MIIEvQIBADAN"))
+        assertTrue(redacted.contains("[REDACTED]"))
+        assertTrue(redacted.contains("[REDACTED_PRIVATE_KEY]"))
+
+        val recorded = mutableListOf<String>()
+        FdbLogger.installSink { _, _, msg -> recorded.add(msg) }
+        FdbLogger.w("Auth", "Failed with Bearer secret_token_xyz and code=PAIR999")
+        assertEquals(1, recorded.size)
+        assertFalse(recorded.first().contains("secret_token_xyz"))
+        assertFalse(recorded.first().contains("PAIR999"))
+    }
+
+    @Test
+    fun `HumanErrorPresenter hides raw Throwable message from L0 UI and stores redacted detail in L2 diagnostic`() {
+        val rawException = IllegalStateException(
+            "PG17 connection refused at 127.0.0.1:5432 with Bearer fdb_topsecret_123456",
+        )
+        val human = HumanErrorPresenter.present(ErrorCause.Unexpected(rawException), ErrorLocale.ZH)
+
+        assertFalse(human.title.contains("PG17"))
+        assertFalse(human.message.contains("127.0.0.1"))
+        assertFalse(human.message.contains("IllegalStateException"))
+        assertFalse(human.message.contains("fdb_topsecret_123456"))
+        assertEquals(ErrorRecoveryAction.RETRY, human.recoveryAction)
+
+        val diagnostic = human.diagnostic
+        assertNotNull(diagnostic)
+        assertTrue(diagnostic!!.contains("IllegalStateException"))
+        assertFalse(diagnostic.contains("fdb_topsecret_123456"))
+    }
+
+    @Test
+    fun `HumanErrorPresenter maps Huma 422 ProblemError to calm field errors without raw jargon`() {
+        val problem = ProblemError(
+            code = "validation_failed",
+            status = 422,
+            title = "Unprocessable Entity",
+            detail = "json schema validation error at body.discount_pct",
+            errors = listOf(
+                FieldError(location = "body.discount_pct", message = "expected value <= 15"),
+                FieldError(location = "body.email", message = "invalid email format"),
+            ),
+        )
+
+        val zh = HumanErrorPresenter.present(ErrorCause.Problem(problem), ErrorLocale.ZH)
+        assertEquals(ErrorRecoveryAction.FIX_INPUT, zh.recoveryAction)
+        assertEquals(2, zh.fieldErrors.size)
+        assertEquals("discount_pct", zh.fieldErrors[0].field)
+        assertFalse(zh.fieldErrors[0].message.contains("expected value"))
+        assertEquals("email", zh.fieldErrors[1].field)
+        assertFalse(zh.message.contains("422"))
+
+        val en = HumanErrorPresenter.present(ErrorCause.Problem(problem), ErrorLocale.EN)
+        assertEquals(ErrorRecoveryAction.FIX_INPUT, en.recoveryAction)
+        assertFalse(en.message.contains("422"))
+        assertEquals("Enter a valid email address", en.fieldErrors[1].message)
+    }
+
+    @Test
+    fun `HumanErrorPresenter maps SPKI pin mismatch and HTTP 401 without exposing jargon in L0`() {
+        val pinMismatch = HumanErrorPresenter.present(
+            ErrorCause.SpkiPinMismatch(expectedFingerprint = "sha256/AAA", actualFingerprint = "sha256/BBB"),
+            ErrorLocale.ZH,
+        )
+        assertEquals(ErrorRecoveryAction.TRUST_CERTIFICATE, pinMismatch.recoveryAction)
+        assertFalse(pinMismatch.title.contains("SPKI"))
+        assertFalse(pinMismatch.message.contains("SPKI"))
+        assertFalse(pinMismatch.message.contains("sha256/AAA"))
+        assertTrue(pinMismatch.diagnostic?.contains("sha256/AAA") == true)
+
+        val unauthorized = HumanErrorPresenter.present(ErrorCause.HttpStatus(401), ErrorLocale.EN)
+        assertEquals(ErrorRecoveryAction.SIGN_IN_AGAIN, unauthorized.recoveryAction)
+        assertFalse(unauthorized.title.contains("401"))
+        assertFalse(unauthorized.message.contains("HTTP"))
+    }
+
+    @Test
+    fun `AppResult map and flatMap preserve success and failure semantics`() {
+        val ok: AppResult<Int> = AppResult.Success(21)
+        val doubled = ok.map { it * 2 }
+        assertEquals(42, doubled.getOrNull())
+
+        val err = HumanErrorPresenter.present(ErrorCause.NetworkUnavailable(), ErrorLocale.EN)
+        val failed: AppResult<Int> = AppResult.Failure(err)
+        assertTrue(failed.map { it * 2 }.isFailure)
+        assertEquals(err, failed.errorOrNull())
+    }
+}

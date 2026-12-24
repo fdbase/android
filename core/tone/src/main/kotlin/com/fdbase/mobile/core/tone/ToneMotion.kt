@@ -1,0 +1,147 @@
+package com.fdbase.mobile.core.tone
+
+import android.provider.Settings
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.foundation.IndicationNodeFactory
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.LocalContext
+import com.fdbase.mobile.core.tone.tokens.ToneSpringPreset
+import com.fdbase.mobile.core.tone.tokens.ToneTokens
+import kotlinx.coroutines.launch
+
+/**
+ * Single-source physics motion wrapper over [ToneTokens.Motion].
+ *
+ * Automatically degrades every spring to [snap] when [reducedMotion] is enabled
+ * (including when system `ANIMATOR_DURATION_SCALE == 0f`).
+ */
+@Immutable
+data class ToneMotion(
+    val reducedMotion: Boolean = false,
+    val snappy: ToneSpringPreset = ToneTokens.Motion.snappy,
+    val pressRelease: ToneSpringPreset = ToneTokens.Motion.pressRelease,
+    val fluid: ToneSpringPreset = ToneTokens.Motion.fluid,
+    val tactile: ToneSpringPreset = ToneTokens.Motion.tactile,
+    val gentle: ToneSpringPreset = ToneTokens.Motion.gentle,
+    val pressScaleButton: Float = 0.98f,
+    val pressScaleIcon: Float = 0.95f,
+    val pressScaleCard: Float = 0.99f,
+) {
+    fun <T> snappySpec(): FiniteAnimationSpec<T> =
+        if (reducedMotion) snap() else snappy.toComposeSpring()
+
+    fun <T> pressReleaseSpec(): FiniteAnimationSpec<T> =
+        if (reducedMotion) snap() else pressRelease.toComposeSpring()
+
+    fun <T> fluidSpec(): FiniteAnimationSpec<T> =
+        if (reducedMotion) snap() else fluid.toComposeSpring()
+
+    fun <T> tactileSpec(): FiniteAnimationSpec<T> =
+        if (reducedMotion) snap() else tactile.toComposeSpring()
+
+    fun <T> gentleSpec(): FiniteAnimationSpec<T> =
+        if (reducedMotion) snap() else gentle.toComposeSpring()
+
+    companion object {
+        val Default: ToneMotion = ToneMotion(reducedMotion = false)
+        val Reduced: ToneMotion = ToneMotion(reducedMotion = true)
+    }
+}
+
+@Composable
+fun rememberSystemReducedMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+}
+
+/**
+ * Subtle neutral press overlay replacing Material 3 circular ripples.
+ */
+object TonePressIndication : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        TonePressIndicationNode(interactionSource)
+
+    override fun equals(other: Any?): Boolean = other === this
+
+    override fun hashCode(): Int = 111_013
+}
+
+private class TonePressIndicationNode(
+    private val interactionSource: InteractionSource,
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+    private var isPressed: Boolean = false
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var pressCount = 0
+            interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is PressInteraction.Press -> pressCount++
+                    is PressInteraction.Release, is PressInteraction.Cancel -> {
+                        if (pressCount > 0) pressCount--
+                    }
+                }
+                val pressed = pressCount > 0
+                if (pressed != isPressed) {
+                    isPressed = pressed
+                    invalidateDraw()
+                }
+            }
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        drawContent()
+        if (isPressed) {
+            val colors = currentValueOf(LocalToneColors)
+            drawRect(color = colors.bgActive)
+        }
+    }
+}
+
+/**
+ * Tactile press scale modifier using Tone UI's single-source `pressRelease` spring.
+ */
+fun Modifier.tonePressScale(
+    interactionSource: InteractionSource,
+    pressedScale: Float = 0.98f,
+    enabled: Boolean = true,
+): Modifier = composed {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val motion = ToneTheme.motion
+    val targetScale = if (enabled && pressed && !motion.reducedMotion) pressedScale else 1f
+    val scale by animateFloatAsState(
+        targetValue = targetScale,
+        animationSpec = motion.pressReleaseSpec(),
+        label = "tonePressScale",
+    )
+    graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+}

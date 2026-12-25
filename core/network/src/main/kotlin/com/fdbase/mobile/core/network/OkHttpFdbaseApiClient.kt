@@ -28,6 +28,7 @@ import com.fdbase.mobile.core.model.ShellAuthMe
 import com.fdbase.mobile.core.model.ShellBootstrap
 import com.fdbase.mobile.core.model.SpaceSummary
 import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.model.WorkspaceCapabilityDiscovery
 import com.fdbase.mobile.core.security.CredentialVault
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -49,6 +50,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -392,7 +394,7 @@ class OkHttpFdbaseApiClient(
             parser = { body, _ -> decodeSearchHits(body) },
         )
 
-    // --- Conversations ---
+    // --- Workspace Hub Chat Plugin Proxy (`/api/v1/ext/routes/workspace-hub-chat/*`) ---
 
     override suspend fun listConversations(
         endpoint: ServerEndpoint,
@@ -402,14 +404,14 @@ class OkHttpFdbaseApiClient(
     ): AppResult<List<ConversationSummary>> =
         executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "conversations"),
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations"),
             queryParams = buildMap {
                 if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
                 if (limit != null) put("limit", limit.toString())
                 if (offset != null) put("offset", offset.toString())
             },
             method = "GET",
-            parser = { body, _ -> decodeItemsList(ConversationSummary.serializer(), body) },
+            parser = { body, _ -> decodeConversations(body) },
         )
 
     override suspend fun createConversation(
@@ -418,10 +420,10 @@ class OkHttpFdbaseApiClient(
     ): AppResult<ConversationSummary> =
         executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "conversations"),
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations"),
             method = "POST",
             bodyJson = json.encodeToString(CreateConversationRequest.serializer(), request),
-            parser = { body, _ -> decodeJson(ConversationSummary.serializer(), body) },
+            parser = { body, _ -> decodeConversation(body) },
         )
 
     override suspend fun fetchUnreadSummary(
@@ -430,12 +432,12 @@ class OkHttpFdbaseApiClient(
     ): AppResult<ConversationUnreadSummary> =
         executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "conversations", "unread-summary"),
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/unread-summary"),
             queryParams = buildMap {
                 if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
             },
             method = "GET",
-            parser = { body, _ -> decodeJson(ConversationUnreadSummary.serializer(), body) },
+            parser = { body, _ -> decodeUnreadSummary(body) },
         )
 
     override suspend fun listMessages(
@@ -443,58 +445,182 @@ class OkHttpFdbaseApiClient(
         conversationId: String,
         afterSeq: Long?,
         limit: Int?,
-    ): AppResult<List<ChatMessage>> =
-        executeAuthenticated(
+    ): AppResult<List<ChatMessage>> {
+        val cleanId = try {
+            sanitizePathSegment(conversationId, "conversation_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid conversation_id", ex.message)
+        }
+        return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "conversations", conversationId, "messages"),
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/$cleanId/messages"),
             queryParams = buildMap {
                 if (afterSeq != null) put("after_seq", afterSeq.toString())
                 if (limit != null) put("limit", limit.toString())
             },
             method = "GET",
-            parser = { body, _ -> decodeMessages(body, conversationId) },
+            parser = { body, _ -> decodeMessages(body, cleanId) },
         )
+    }
 
     override suspend fun sendMessage(
         endpoint: ServerEndpoint,
         conversationId: String,
         request: SendMessageRequest,
-    ): AppResult<SendMessageResult> =
-        executeAuthenticated(
-            endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "conversations", conversationId, "messages"),
-            method = "POST",
-            bodyJson = json.encodeToString(SendMessageRequest.serializer(), request),
-            parser = { body, _ -> decodeSendMessageResult(body, conversationId) },
+    ): AppResult<SendMessageResult> {
+        val cleanId = try {
+            sanitizePathSegment(conversationId, "conversation_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid conversation_id", ex.message)
+        }
+        val contentMd = request.contentMd?.takeIf { it.isNotBlank() } ?: request.content
+        val wirePayload = HubChatPostMessagePayload(
+            contentMd = contentMd,
+            messageKind = request.messageKind,
+            parentMessageId = request.parentMessageId,
+            broadcastToChannel = request.broadcastToChannel,
+            mentions = request.mentions.takeIf { it.isNotEmpty() },
         )
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/$cleanId/messages"),
+            method = "POST",
+            bodyJson = json.encodeToString(HubChatPostMessagePayload.serializer(), wirePayload),
+            parser = { body, _ -> decodeSendMessageResult(body, cleanId) },
+        )
+    }
+
+    override suspend fun triggerConversationRun(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: TriggerConversationRunRequest,
+    ): AppResult<TriggerConversationRunResult> {
+        val cleanId = try {
+            sanitizePathSegment(conversationId, "conversation_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid conversation_id", ex.message)
+        }
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/$cleanId/trigger-run"),
+            method = "POST",
+            bodyJson = json.encodeToString(TriggerConversationRunRequest.serializer(), request),
+            parser = { body, _ -> decodeTriggerConversationRunResult(body, cleanId) },
+        )
+    }
 
     override suspend fun stopConversation(
         endpoint: ServerEndpoint,
         conversationId: String,
-    ): AppResult<Boolean> =
-        executeAuthenticated(
+    ): AppResult<Boolean> {
+        val cleanId = try {
+            sanitizePathSegment(conversationId, "conversation_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid conversation_id", ex.message)
+        }
+        return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "conversations", conversationId, "stop"),
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/$cleanId/stop"),
             method = "POST",
             bodyJson = "{}",
-            parser = { body, _ -> parseBooleanFlag(body, key = "aborted", default = true) },
+            parser = { body, _ -> parseStopConversationFlag(body) },
         )
+    }
 
     override suspend fun markConversationRead(
         endpoint: ServerEndpoint,
         conversationId: String,
         lastReadSeq: Long,
-    ): AppResult<Boolean> =
-        executeAuthenticated(
+    ): AppResult<Boolean> {
+        val cleanId = try {
+            sanitizePathSegment(conversationId, "conversation_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid conversation_id", ex.message)
+        }
+        return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "conversations", conversationId, "read"),
+            pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/$cleanId/read"),
             method = "POST",
             bodyJson = json.encodeToString(
                 MarkReadRequest.serializer(),
-                MarkReadRequest(lastReadSeq = lastReadSeq, seq = lastReadSeq),
+                MarkReadRequest(lastReadSeq = lastReadSeq),
             ),
             parser = { _, _ -> true },
         )
+    }
+
+    // --- Host Headless Agent Run API (`/api/v1/agent/runs`) ---
+
+    override suspend fun createAgentRun(
+        endpoint: ServerEndpoint,
+        request: CreateAgentRunRequest,
+    ): AppResult<StartAgentRunResult> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "agent", "runs"),
+            method = "POST",
+            bodyJson = json.encodeToString(CreateAgentRunRequest.serializer(), request),
+            parser = { body, _ -> decodeJson(StartAgentRunResult.serializer(), body) },
+        )
+
+    override suspend fun listAgentRuns(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        conversationId: String?,
+        status: String?,
+        limit: Int?,
+        offset: Int?,
+    ): AppResult<List<HeadlessAgentRun>> =
+        executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "agent", "runs"),
+            queryParams = buildMap {
+                if (!spaceSlug.isNullOrBlank()) put("space_slug", spaceSlug)
+                if (!conversationId.isNullOrBlank()) put("conversation_id", conversationId)
+                if (!status.isNullOrBlank()) put("status", status)
+                if (limit != null) put("limit", limit.toString())
+                if (offset != null) put("offset", offset.toString())
+            },
+            method = "GET",
+            parser = { body, _ -> decodeItemsList(HeadlessAgentRun.serializer(), body) },
+        )
+
+    override suspend fun getAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+    ): AppResult<GetAgentRunResult> {
+        val cleanRunId = try {
+            sanitizePathSegment(runId, "run_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid run_id", ex.message)
+        }
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "agent", "runs", cleanRunId),
+            method = "GET",
+            parser = { body, _ -> decodeJson(GetAgentRunResult.serializer(), body) },
+        )
+    }
+
+    override suspend fun cancelAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+        reason: String?,
+    ): AppResult<CancelAgentRunResult> {
+        val cleanRunId = try {
+            sanitizePathSegment(runId, "run_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid run_id", ex.message)
+        }
+        val reqBody = CancelAgentRunRequest(reason = reason?.takeIf { it.isNotBlank() } ?: "user_canceled")
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "agent", "runs", cleanRunId, "cancel"),
+            method = "POST",
+            bodyJson = json.encodeToString(CancelAgentRunRequest.serializer(), reqBody),
+            parser = { body, _ -> decodeJson(CancelAgentRunResult.serializer(), body) },
+        )
+    }
 
     // --- HITL Approvals ---
 
@@ -606,15 +732,15 @@ class OkHttpFdbaseApiClient(
      * forwarding hardware-stored Bearer or Session Cookie credentials, `Origin`, and optional
      * `Idempotency-Key` headers while blocking caller spoofing of auth or `X-Fdbase-*` identity headers.
      */
-    suspend fun invokeExtensionRoute(
+    override suspend fun invokeExtensionRoute(
         endpoint: ServerEndpoint,
         slug: String,
         path: String,
-        method: String = "GET",
-        queryParams: Map<String, String> = emptyMap(),
-        bodyJson: String? = null,
-        idempotencyKey: String? = null,
-        extraHeaders: Map<String, String> = emptyMap(),
+        method: String,
+        queryParams: Map<String, String>,
+        bodyJson: String?,
+        idempotencyKey: String?,
+        extraHeaders: Map<String, String>,
     ): AppResult<String> {
         val normalizedMethod = method.trim().uppercase()
         if (normalizedMethod !in ALLOWED_EXTENSION_METHODS) {
@@ -1282,13 +1408,82 @@ class OkHttpFdbaseApiClient(
         }
     }
 
+    private fun validationFailure(title: String, detail: String?): AppResult.Failure =
+        AppResult.Failure(
+            NetworkErrorMapper.toHumanError(
+                ApiProblemException(
+                    ProblemError(
+                        code = "validation_failed",
+                        status = 422,
+                        title = title,
+                        detail = detail,
+                    ),
+                ),
+                errorLocale,
+            ),
+        )
+
+    private fun decodeConversations(raw: String): List<ConversationSummary> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["conversations"] ?: element["items"] ?: element["entries"]) as? JsonArray
+                ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull(::parseConversationElement)
+    }
+
+    private fun decodeConversation(raw: String): ConversationSummary {
+        val element = json.parseToJsonElement(raw.trim())
+        val target = (element as? JsonObject)?.get("conversation") ?: element
+        return parseConversationElement(target)
+            ?: throw IllegalStateException("Invalid conversation payload")
+    }
+
+    private fun parseConversationElement(element: JsonElement): ConversationSummary? {
+        val obj = element as? JsonObject ?: return null
+        val id = obj["id"]?.asStringOrNull() ?: return null
+        val title = obj["title"]?.asStringOrNull() ?: ""
+        return ConversationSummary(
+            id = id,
+            title = title,
+            spaceSlug = obj["space_slug"]?.asStringOrNull(),
+            lastMessagePreview = obj["last_message_preview"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: obj["topic"]?.asStringOrNull()?.takeIf { it.isNotBlank() },
+            unreadCount = obj["unread_count"]?.asIntOrNull() ?: 0,
+            updatedAt = obj["updated_at"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: obj["last_message_at"]?.asStringOrNull()?.takeIf { it.isNotBlank() },
+            isPinned = obj["is_pinned"]?.asBooleanOrNull()
+                ?: obj["pinned"]?.asBooleanOrNull()
+                ?: false,
+        )
+    }
+
+    private fun decodeUnreadSummary(raw: String): ConversationUnreadSummary {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ConversationUnreadSummary()
+        val obj = json.parseToJsonElement(trimmed) as? JsonObject ?: return ConversationUnreadSummary()
+        val arr = (obj["conversations"] ?: obj["items"]) as? JsonArray
+        val items = arr?.mapNotNull { item ->
+            runCatching { json.decodeFromJsonElement(ConversationUnreadItem.serializer(), item) }.getOrNull()
+        }.orEmpty()
+        return ConversationUnreadSummary(
+            totalUnread = obj["total_unread"]?.asIntOrNull() ?: items.sumOf { it.unreadCount },
+            totalUnreadMentions = obj["total_unread_mentions"]?.asIntOrNull() ?: items.sumOf { it.unreadMentionsCount },
+            items = items,
+        )
+    }
+
     private fun decodeMessages(raw: String, fallbackConversationId: String): List<ChatMessage> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
         val element = json.parseToJsonElement(trimmed)
         val array = when (element) {
             is JsonArray -> element
-            is JsonObject -> element["items"] as? JsonArray ?: return emptyList()
+            is JsonObject -> (element["messages"] ?: element["items"]) as? JsonArray ?: return emptyList()
             else -> return emptyList()
         }
         return array.mapNotNull { parseChatMessageElement(it, fallbackConversationId) }
@@ -1299,22 +1494,68 @@ class OkHttpFdbaseApiClient(
         if (trimmed.isEmpty()) return SendMessageResult()
         val obj = json.parseToJsonElement(trimmed) as? JsonObject ?: return SendMessageResult()
         val convObj = obj["conversation"] as? JsonObject
-        val conversation = convObj?.let {
-            runCatching { json.decodeFromJsonElement(ConversationSummary.serializer(), it) }.getOrNull()
-        }
-        val run = obj["run"]?.let {
-            runCatching { json.decodeFromJsonElement(AgentRunSummary.serializer(), it) }.getOrNull()
-        }
+        val conversation = convObj?.let(::parseConversationElement)
+        val run = (obj["run"] as? JsonObject)?.let(::parseAgentRunSummary)
         val userMsg = obj["user_message"]?.let { parseChatMessageElement(it, fallbackConversationId) }
+            ?: obj["message"]?.let { parseChatMessageElement(it, fallbackConversationId) }
+            ?: if (obj.containsKey("content_md") || obj.containsKey("sender_type")) {
+                parseChatMessageElement(obj, fallbackConversationId)
+            } else {
+                null
+            }
         val lastSeq = userMsg?.seq
             ?: convObj?.get("last_seq")?.asLongOrNull()
             ?: obj["last_seq"]?.asLongOrNull()
+            ?: obj["seq"]?.asLongOrNull()
         return SendMessageResult(
             conversation = conversation,
             run = run,
             userMessage = userMsg,
             lastSeq = lastSeq,
         )
+    }
+
+    private fun decodeTriggerConversationRunResult(
+        raw: String,
+        fallbackConversationId: String,
+    ): TriggerConversationRunResult {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return TriggerConversationRunResult()
+        val obj = json.parseToJsonElement(trimmed) as? JsonObject ?: return TriggerConversationRunResult()
+        val run = (obj["run"] as? JsonObject)?.let(::parseAgentRunSummary)
+        val scope = obj["visibility_scope"]?.let {
+            runCatching { json.decodeFromJsonElement(VisibilityScopeDto.serializer(), it) }.getOrNull()
+        }
+        val message = obj["message"]?.let { parseChatMessageElement(it, fallbackConversationId) }
+        return TriggerConversationRunResult(
+            run = run,
+            visibilityScope = scope,
+            message = message,
+        )
+    }
+
+    private fun parseAgentRunSummary(obj: JsonObject): AgentRunSummary? {
+        val id = obj["id"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: obj["run_id"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: return null
+        return AgentRunSummary(
+            id = id,
+            status = obj["status"]?.asStringOrNull()?.takeIf { it.isNotBlank() } ?: "running",
+            startedAt = obj["started_at"]?.asStringOrNull(),
+            summary = obj["summary"]?.asStringOrNull(),
+            output = obj["output"]?.asStringOrNull(),
+        )
+    }
+
+    private fun parseStopConversationFlag(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return true
+        val obj = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+            ?: return true
+        return obj["all_stopped"]?.asBooleanOrNull()
+            ?: obj["aborted"]?.asBooleanOrNull()
+            ?: obj["canceled"]?.asBooleanOrNull()
+            ?: true
     }
 
     private fun parseChatMessageElement(
@@ -1344,6 +1585,8 @@ class OkHttpFdbaseApiClient(
         val content = obj["content"]?.asStringOrNull()
             ?: obj["content_md"]?.asStringOrNull()
             ?: ""
+        val isStreaming = obj["is_streaming"]?.asBooleanOrNull()
+            ?: (obj["status"]?.asStringOrNull()?.equals("streaming", ignoreCase = true) == true)
         val toolSteps = parseToolSteps(obj)
         return ChatMessage(
             id = id,
@@ -1352,8 +1595,9 @@ class OkHttpFdbaseApiClient(
             content = content,
             thinking = obj["thinking"]?.asStringOrNull(),
             toolSteps = toolSteps,
-            createdAt = obj["created_at"]?.asStringOrNull(),
+            createdAt = obj["created_at"]?.asStringOrNull() ?: obj["sent_at"]?.asStringOrNull(),
             runId = obj["run_id"]?.asStringOrNull(),
+            isStreaming = isStreaming,
             seq = obj["seq"]?.asLongOrNull(),
         )
     }
@@ -1403,6 +1647,9 @@ class OkHttpFdbaseApiClient(
     private fun JsonElement.asBooleanOrNull(): Boolean? =
         (this as? JsonPrimitive)?.booleanOrNull
 
+    private fun JsonElement.asIntOrNull(): Int? =
+        (this as? JsonPrimitive)?.intOrNull
+
     private fun JsonElement.asLongOrNull(): Long? =
         (this as? JsonPrimitive)?.longOrNull
 
@@ -1429,12 +1676,70 @@ class OkHttpFdbaseApiClient(
         }
     }
 
+    @Serializable
+    private data class HubChatPostMessagePayload(
+        @SerialName("content_md")
+        val contentMd: String,
+        @SerialName("message_kind")
+        val messageKind: String? = null,
+        @SerialName("parent_message_id")
+        val parentMessageId: Long? = null,
+        @SerialName("broadcast_to_channel")
+        val broadcastToChannel: Boolean? = null,
+        val mentions: List<String>? = null,
+    )
+
     companion object {
         private const val TAG = "OkHttpFdbaseApiClient"
         const val SESSION_COOKIE_NAME = "fdbase_session"
+        const val HUB_CHAT_PLUGIN_SLUG = WorkspaceCapabilityDiscovery.HUB_CHAT_PLUGIN_SLUG
+        private const val MAX_PATH_SEGMENT_LEN = 128
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val EXTENSION_SLUG_REGEX = Regex("^[a-z][a-z0-9-]{0,63}$")
         private val ALLOWED_EXTENSION_METHODS = setOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+
+        /**
+         * Validates and normalizes a single untrusted path segment (e.g., `conversation_id`, `run_id`),
+         * rejecting empty values, slashes, backslashes, dot traversal (`..`, `%2e%2e`, `%252e%252e`),
+         * query/fragment delimiters, control characters, and malformed percent-encoding.
+         */
+        fun sanitizePathSegment(raw: String, label: String = "path segment"): String {
+            val trimmed = raw.trim()
+            require(trimmed.isNotEmpty() && trimmed.length <= MAX_PATH_SEGMENT_LEN) {
+                "$label must be 1..$MAX_PATH_SEGMENT_LEN characters"
+            }
+            require(!trimmed.contains('?') && !trimmed.contains('#') && !trimmed.contains('%')) {
+                "$label must not contain query, fragment, or percent-encoded sequences"
+            }
+
+            val variants = mutableListOf(trimmed)
+            var current = trimmed
+            repeat(3) {
+                val decoded = strictPercentDecode(current)
+                    ?: throw IllegalArgumentException("$label contains malformed percent-encoding or control characters")
+                if (decoded == current) return@repeat
+                variants.add(decoded)
+                current = decoded
+            }
+            val extra = strictPercentDecode(current)
+            require(extra != null && extra == current) {
+                "$label contains excessive nested percent-encoding"
+            }
+
+            for (candidate in variants) {
+                require(
+                    candidate.isNotEmpty() &&
+                        candidate != "." &&
+                        !candidate.contains("..") &&
+                        !candidate.contains('/') &&
+                        !candidate.contains('\\') &&
+                        candidate.none { it.code < 0x20 || it.code == 0x7F },
+                ) {
+                    "$label contains an unsafe path segment"
+                }
+            }
+            return current
+        }
 
         /**
          * Resolves and validates a canonical control-plane extension proxy route:

@@ -139,7 +139,18 @@ fun ChatScreen(
             },
         )
 
-        if (state.isOffline) {
+        if (state.isChatUnavailable) {
+            ToneInlineBanner(
+                title = "协作对话未在此工作区启用",
+                message = "当前服务器尚未安装或启用协作对话组件，请联系管理员启用后再试。",
+                tone = ToneSemanticTone.Neutral,
+                actionLabel = "返回",
+                onAction = onNavigateBack,
+                modifier = Modifier
+                    .padding(horizontal = spacing.space4, vertical = spacing.space2)
+                    .semantics { testTag = "chat_unavailable_banner" },
+            )
+        } else if (state.isOffline) {
             ToneInlineBanner(
                 title = "当前处于离线模式",
                 message = "可浏览已缓存的历史消息，恢复联网后可继续发送对话。",
@@ -208,7 +219,7 @@ fun ChatScreen(
                 placeholder = "输入消息…",
                 singleLine = false,
                 maxLines = 4,
-                enabled = !state.isOffline && !state.sessionRevoked,
+                enabled = !state.isOffline && !state.sessionRevoked && !state.isChatUnavailable,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 onSubmit = {
                     if (state.canSend) onSendMessage()

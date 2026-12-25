@@ -94,11 +94,11 @@ class FdbSseClientTest {
         }
 
         val req1 = server.takeRequest()
-        assertEquals("/api/v1/conversations/conv-42/events", req1.target)
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-42/events", req1.target)
         assertEquals("Bearer fdb_sse_token", req1.headers["Authorization"])
 
         val req2 = server.takeRequest()
-        assertEquals("/api/v1/conversations/conv-42/events?after_seq=11", req2.target)
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-42/events?after_seq=11", req2.target)
         assertEquals("11", req2.headers["Last-Event-ID"])
         assertEquals(2, server.requestCount)
     }
@@ -204,7 +204,90 @@ class FdbSseClientTest {
         }
 
         val req = server.takeRequest()
-        assertEquals("/api/v1/conversations/c-bg/events?after_seq=4", req.target)
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/c-bg/events?after_seq=4", req.target)
         assertEquals("4", req.headers["Last-Event-ID"])
+    }
+
+    @Test
+    fun `terminates immediately with plugin_unavailable on HTTP 404 when hub-chat plugin is not installed`() = runTest {
+        vault.saveBearerToken("srv-sse", "fdb_sse_token")
+        server.enqueue(MockResponse(code = 404, body = """{"code":"not_found","message":"plugin not mounted"}"""))
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+        )
+
+        sseClient.streamConversationEvents(endpoint, conversationId = "conv-missing").test {
+            val frame = awaitItem()
+            assertEquals(FdbSseClient.EVENT_PLUGIN_UNAVAILABLE, frame.event)
+            assertTrue(frame.data.contains("404"))
+            awaitComplete()
+        }
+
+        assertEquals(1, server.requestCount)
+        assertEquals(
+            "/api/v1/ext/routes/workspace-hub-chat/conversations/conv-missing/events",
+            server.takeRequest().target,
+        )
+    }
+
+    @Test
+    fun `tracks X-Last-Event-ID header across keepalive responses and clamps wait_ms`() = runTest {
+        vault.saveBearerToken("srv-sse", "fdb_sse_token")
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream", "X-Last-Event-ID", "77"),
+                body = ": keepalive\n\n",
+            ),
+        )
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = "id: 78\nevent: kill_switch\ndata: {}\n\n",
+            ),
+        )
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+        )
+
+        sseClient.streamConversationEvents(endpoint, conversationId = "conv-hdr", waitMs = 99_999).test {
+            val frame = awaitItem()
+            assertEquals("78", frame.id)
+            assertEquals("kill_switch", frame.event)
+            awaitComplete()
+        }
+
+        val req1 = server.takeRequest()
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-hdr/events?wait_ms=5000", req1.target)
+        val req2 = server.takeRequest()
+        assertEquals("77", req2.headers["Last-Event-ID"])
+    }
+
+    @Test
+    fun `rejects traversal conversationId or invalid pluginSlug fail-closed with zero HTTP requests`() = runTest {
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+        )
+
+        sseClient.streamConversationEvents(endpoint, conversationId = "../admin").test {
+            awaitComplete()
+        }
+        sseClient.streamConversationEvents(endpoint, conversationId = "c%2e%2e").test {
+            awaitComplete()
+        }
+        sseClient.streamConversationEvents(endpoint, conversationId = "conv-1", pluginSlug = "BAD_SLUG").test {
+            awaitComplete()
+        }
+
+        assertEquals(0, server.requestCount)
     }
 }

@@ -30,11 +30,15 @@ import com.fdbase.mobile.core.model.UiManifest
 import com.fdbase.mobile.core.network.ActiveAuthSession
 import com.fdbase.mobile.core.network.ApprovalCountSummary
 import com.fdbase.mobile.core.network.CachedResponse
+import com.fdbase.mobile.core.network.CancelAgentRunResult
 import com.fdbase.mobile.core.network.ConversationUnreadSummary
+import com.fdbase.mobile.core.network.CreateAgentRunRequest
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.DecideApprovalResponse
 import com.fdbase.mobile.core.network.DesktopExchangeRequest
 import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.GetAgentRunResult
+import com.fdbase.mobile.core.network.HeadlessAgentRun
 import com.fdbase.mobile.core.network.LoginRequest
 import com.fdbase.mobile.core.network.LoginResponse
 import com.fdbase.mobile.core.network.PairCodeRedeemRequest
@@ -44,6 +48,9 @@ import com.fdbase.mobile.core.network.SendMessageResult
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.ServerHealthResponse
 import com.fdbase.mobile.core.network.SpaceFileContent
+import com.fdbase.mobile.core.network.StartAgentRunResult
+import com.fdbase.mobile.core.network.TriggerConversationRunRequest
+import com.fdbase.mobile.core.network.TriggerConversationRunResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -298,9 +305,19 @@ private class FakeApprovalsApiClient : FdbaseApiClient {
         AppResult.Success(emptyList())
     override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> =
         AppResult.Success(SendMessageResult())
+    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest): AppResult<TriggerConversationRunResult> =
+        AppResult.Success(TriggerConversationRunResult())
     override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> = AppResult.Success(true)
     override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> =
         AppResult.Success(true)
+    override suspend fun createAgentRun(endpoint: ServerEndpoint, request: CreateAgentRunRequest): AppResult<StartAgentRunResult> =
+        AppResult.Success(StartAgentRunResult(run = HeadlessAgentRun(id = "run_1", status = "queued")))
+    override suspend fun listAgentRuns(endpoint: ServerEndpoint, spaceSlug: String?, conversationId: String?, status: String?, limit: Int?, offset: Int?): AppResult<List<HeadlessAgentRun>> =
+        AppResult.Success(emptyList())
+    override suspend fun getAgentRun(endpoint: ServerEndpoint, runId: String): AppResult<GetAgentRunResult> =
+        AppResult.Success(GetAgentRunResult(run = HeadlessAgentRun(id = runId, status = "completed")))
+    override suspend fun cancelAgentRun(endpoint: ServerEndpoint, runId: String, reason: String?): AppResult<CancelAgentRunResult> =
+        AppResult.Success(CancelAgentRunResult(canceled = true))
     override suspend fun listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ApprovalItem>> =
         AppResult.Success(approvalsList)
     override suspend fun fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?): AppResult<ApprovalCountSummary> =
@@ -324,4 +341,6 @@ private class FakeApprovalsApiClient : FdbaseApiClient {
     override suspend fun fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?): AppResult<DashboardOverview> =
         AppResult.Success(DashboardOverview())
     override suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest> = AppResult.Success(UiManifest())
+    override suspend fun invokeExtensionRoute(endpoint: ServerEndpoint, slug: String, path: String, method: String, queryParams: Map<String, String>, bodyJson: String?, idempotencyKey: String?, extraHeaders: Map<String, String>): AppResult<String> =
+        AppResult.Success("{}")
 }

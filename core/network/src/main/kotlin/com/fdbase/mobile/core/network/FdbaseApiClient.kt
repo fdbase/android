@@ -101,7 +101,7 @@ interface FdbaseApiClient : CapabilitiesApi {
         limit: Int? = null,
     ): AppResult<List<SearchHit>>
 
-    // --- Conversations ---
+    // --- Workspace Hub Chat Plugin Proxy (`/api/v1/ext/routes/workspace-hub-chat/*`) ---
     suspend fun listConversations(
         endpoint: ServerEndpoint,
         spaceSlug: String? = null,
@@ -132,6 +132,12 @@ interface FdbaseApiClient : CapabilitiesApi {
         request: SendMessageRequest,
     ): AppResult<SendMessageResult>
 
+    suspend fun triggerConversationRun(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: TriggerConversationRunRequest,
+    ): AppResult<TriggerConversationRunResult>
+
     suspend fun stopConversation(
         endpoint: ServerEndpoint,
         conversationId: String,
@@ -142,6 +148,32 @@ interface FdbaseApiClient : CapabilitiesApi {
         conversationId: String,
         lastReadSeq: Long,
     ): AppResult<Boolean>
+
+    // --- Host Headless Agent Run API (`/api/v1/agent/runs`) ---
+    suspend fun createAgentRun(
+        endpoint: ServerEndpoint,
+        request: CreateAgentRunRequest,
+    ): AppResult<StartAgentRunResult>
+
+    suspend fun listAgentRuns(
+        endpoint: ServerEndpoint,
+        spaceSlug: String? = null,
+        conversationId: String? = null,
+        status: String? = null,
+        limit: Int? = null,
+        offset: Int? = null,
+    ): AppResult<List<HeadlessAgentRun>>
+
+    suspend fun getAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+    ): AppResult<GetAgentRunResult>
+
+    suspend fun cancelAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+        reason: String? = null,
+    ): AppResult<CancelAgentRunResult>
 
     // --- HITL Approvals ---
     suspend fun listApprovals(
@@ -183,4 +215,15 @@ interface FdbaseApiClient : CapabilitiesApi {
     ): AppResult<DashboardOverview>
 
     suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest>
+
+    suspend fun invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String = "GET",
+        queryParams: Map<String, String> = emptyMap(),
+        bodyJson: String? = null,
+        idempotencyKey: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): AppResult<String>
 }

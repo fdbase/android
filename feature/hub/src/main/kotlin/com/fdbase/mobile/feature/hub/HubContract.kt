@@ -24,11 +24,18 @@ data class HubFallbackCardItem(
     val safeEntryUrl: String?,
 )
 
+enum class HubChatAvailability {
+    UNKNOWN,
+    AVAILABLE,
+    UNAVAILABLE,
+}
+
 @Immutable
 data class HubUiState(
     val workspaceName: String = "",
     val userDisplayName: String = "",
     val pendingApprovalsCount: Int = 0,
+    val chatAvailability: HubChatAvailability = HubChatAvailability.UNKNOWN,
     val conversations: ImmutableList<ConversationSummary> = persistentListOf(),
     val spaces: ImmutableList<SpaceSummary> = persistentListOf(),
     val nativeWidgets: ImmutableList<HubNativeWidgetItem> = persistentListOf(),
@@ -37,7 +44,10 @@ data class HubUiState(
     val isCreatingConversation: Boolean = false,
     val isOffline: Boolean = false,
     val error: HumanError? = null,
-)
+) {
+    val isChatAvailable: Boolean
+        get() = chatAvailability != HubChatAvailability.UNAVAILABLE
+}
 
 sealed interface HubEffect {
     data class OpenConversation(val conversationId: String) : HubEffect

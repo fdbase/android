@@ -29,17 +29,22 @@ import com.fdbase.mobile.core.model.ToneIrDocument
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.model.UiManifestExtension
 import com.fdbase.mobile.core.model.UiManifestSlot
 import com.fdbase.mobile.core.model.UiManifestSlotMeta
 import com.fdbase.mobile.core.model.UserProfile
 import com.fdbase.mobile.core.network.ActiveAuthSession
 import com.fdbase.mobile.core.network.ApprovalCountSummary
 import com.fdbase.mobile.core.network.CachedResponse
+import com.fdbase.mobile.core.network.CancelAgentRunResult
 import com.fdbase.mobile.core.network.ConversationUnreadSummary
+import com.fdbase.mobile.core.network.CreateAgentRunRequest
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.DecideApprovalResponse
 import com.fdbase.mobile.core.network.DesktopExchangeRequest
 import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.GetAgentRunResult
+import com.fdbase.mobile.core.network.HeadlessAgentRun
 import com.fdbase.mobile.core.network.LoginRequest
 import com.fdbase.mobile.core.network.LoginResponse
 import com.fdbase.mobile.core.network.PairCodeRedeemRequest
@@ -49,6 +54,9 @@ import com.fdbase.mobile.core.network.SendMessageResult
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.ServerHealthResponse
 import com.fdbase.mobile.core.network.SpaceFileContent
+import com.fdbase.mobile.core.network.StartAgentRunResult
+import com.fdbase.mobile.core.network.TriggerConversationRunRequest
+import com.fdbase.mobile.core.network.TriggerConversationRunResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -111,6 +119,14 @@ class HubViewModelTest {
                         spaces = listOf(SpaceSummary(id = "s1", slug = "ops", name = "运营空间")),
                         pendingApprovalsCount = 3,
                         uiManifest = UiManifest(
+                            extensions = listOf(
+                                UiManifestExtension(
+                                    slug = "workspace-hub-chat",
+                                    enabled = true,
+                                    status = "ready",
+                                    capabilities = listOf("cap.workspace.hub-chat/v1"),
+                                ),
+                            ),
                             slots = listOf(
                                 UiManifestSlot(
                                     id = "w1",
@@ -142,6 +158,8 @@ class HubViewModelTest {
 
         val state = vm.uiState.value
         assertFalse(state.isOffline)
+        assertTrue(state.isChatAvailable)
+        assertEquals(HubChatAvailability.AVAILABLE, state.chatAvailability)
         assertEquals("星核团队", state.workspaceName)
         assertEquals("大黄", state.userDisplayName)
         assertEquals(3, state.pendingApprovalsCount)
@@ -202,6 +220,77 @@ class HubViewModelTest {
             assertEquals("conv_new_99", vm.uiState.value.conversations.first().id)
         }
     }
+
+    @Test
+    fun `gracefully hides and degrades Chat without calling conversations endpoint when workspace-hub-chat is not installed`() = runTest {
+        val api = FakeHubApiClient().apply {
+            bootstrapResult = AppResult.Success(
+                CachedResponse(
+                    value = ShellBootstrap(
+                        brand = BrandConfig(brandName = "FDBase", brandNameZh = "极简数据底座"),
+                        spaces = listOf(SpaceSummary(id = "s1", slug = "ops", name = "运营空间")),
+                        pendingApprovalsCount = 2,
+                        capabilities = mapOf("fts" to true, "native_tools" to true),
+                        uiManifest = UiManifest(
+                            profile = "fde",
+                            extensions = emptyList(),
+                            slots = emptyList(),
+                        ),
+                    ),
+                    etag = "\"fde-v1\"",
+                    notModified = false,
+                ),
+            )
+        }
+        val cache = FakeHubCacheStore()
+        val vm = HubViewModel(endpoint, api, cache)
+
+        vm.load()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertFalse(state.isChatAvailable)
+        assertEquals(HubChatAvailability.UNAVAILABLE, state.chatAvailability)
+        assertTrue(state.conversations.isEmpty())
+        assertNull(state.error)
+        assertEquals(2, state.pendingApprovalsCount)
+        assertEquals(1, state.spaces.size)
+        assertEquals(0, api.listConversationsCalls, "Must NOT call listConversations when hub-chat plugin is absent")
+
+        // Creating a conversation while chat is unavailable must be a no-op
+        vm.createNewConversation("Ignored")
+        advanceUntilIdle()
+        assertEquals(0, api.createConversationCalls)
+    }
+
+    @Test
+    fun `degrades Chat to unavailable when hub-chat proxy returns 404 despite stale manifest`() = runTest {
+        val api = FakeHubApiClient().apply {
+            bootstrapResult = AppResult.Success(
+                CachedResponse(
+                    value = ShellBootstrap(
+                        uiManifest = UiManifest(
+                            extensions = listOf(UiManifestExtension(slug = "workspace-hub-chat", enabled = true)),
+                        ),
+                    ),
+                    etag = null,
+                    notModified = false,
+                ),
+            )
+            conversationsResult = AppResult.Failure(
+                HumanErrorPresenter.present(ErrorCause.HttpStatus(404)),
+            )
+        }
+        val vm = HubViewModel(endpoint, api, FakeHubCacheStore())
+
+        vm.load()
+        advanceUntilIdle()
+
+        assertEquals(1, api.listConversationsCalls)
+        assertEquals(HubChatAvailability.UNAVAILABLE, vm.uiState.value.chatAvailability)
+        assertFalse(vm.uiState.value.isChatAvailable)
+        assertNull(vm.uiState.value.error)
+    }
 }
 
 private class FakeHubCacheStore : OfflineCacheStore {
@@ -241,6 +330,8 @@ private class FakeHubApiClient : FdbaseApiClient {
         AppResult.Success(CachedResponse(ShellBootstrap(), null, false))
     var conversationsResult: AppResult<List<ConversationSummary>> = AppResult.Success(emptyList())
     var createdConversation: ConversationSummary = ConversationSummary(id = "c1", title = "新对话")
+    var listConversationsCalls: Int = 0
+    var createConversationCalls: Int = 0
 
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
     override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
@@ -269,19 +360,33 @@ private class FakeHubApiClient : FdbaseApiClient {
         AppResult.Success(SpaceFileContent())
     override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> =
         AppResult.Success(emptyList())
-    override suspend fun listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ConversationSummary>> =
-        conversationsResult
-    override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> =
-        AppResult.Success(createdConversation)
+    override suspend fun listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ConversationSummary>> {
+        listConversationsCalls++
+        return conversationsResult
+    }
+    override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> {
+        createConversationCalls++
+        return AppResult.Success(createdConversation)
+    }
     override suspend fun fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?): AppResult<ConversationUnreadSummary> =
         AppResult.Success(ConversationUnreadSummary())
     override suspend fun listMessages(endpoint: ServerEndpoint, conversationId: String, afterSeq: Long?, limit: Int?): AppResult<List<ChatMessage>> =
         AppResult.Success(emptyList())
     override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> =
         AppResult.Success(SendMessageResult())
+    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest): AppResult<TriggerConversationRunResult> =
+        AppResult.Success(TriggerConversationRunResult())
     override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> = AppResult.Success(true)
     override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> =
         AppResult.Success(true)
+    override suspend fun createAgentRun(endpoint: ServerEndpoint, request: CreateAgentRunRequest): AppResult<StartAgentRunResult> =
+        AppResult.Success(StartAgentRunResult(run = HeadlessAgentRun(id = "run_1", status = "queued")))
+    override suspend fun listAgentRuns(endpoint: ServerEndpoint, spaceSlug: String?, conversationId: String?, status: String?, limit: Int?, offset: Int?): AppResult<List<HeadlessAgentRun>> =
+        AppResult.Success(emptyList())
+    override suspend fun getAgentRun(endpoint: ServerEndpoint, runId: String): AppResult<GetAgentRunResult> =
+        AppResult.Success(GetAgentRunResult(run = HeadlessAgentRun(id = runId, status = "completed")))
+    override suspend fun cancelAgentRun(endpoint: ServerEndpoint, runId: String, reason: String?): AppResult<CancelAgentRunResult> =
+        AppResult.Success(CancelAgentRunResult(canceled = true))
     override suspend fun listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ApprovalItem>> =
         AppResult.Success(emptyList())
     override suspend fun fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?): AppResult<ApprovalCountSummary> =
@@ -295,4 +400,6 @@ private class FakeHubApiClient : FdbaseApiClient {
     override suspend fun fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?): AppResult<DashboardOverview> =
         AppResult.Success(DashboardOverview())
     override suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest> = AppResult.Success(UiManifest())
+    override suspend fun invokeExtensionRoute(endpoint: ServerEndpoint, slug: String, path: String, method: String, queryParams: Map<String, String>, bodyJson: String?, idempotencyKey: String?, extraHeaders: Map<String, String>): AppResult<String> =
+        AppResult.Success("{}")
 }

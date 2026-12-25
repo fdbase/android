@@ -164,18 +164,29 @@ fun HubScreen(
                 }
             }
 
-            // Single Primary CTA for AI Command Center
-            item(key = "new_chat_cta", contentType = "primary_cta") {
-                ToneButton(
-                    label = "新建对话",
-                    onClick = onCreateConversation,
-                    variant = ToneButtonVariant.Primary,
-                    enabled = !state.isOffline && !state.isCreatingConversation,
-                    loading = state.isCreatingConversation,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics { testTag = "hub_new_chat_btn" },
-                )
+            // Single Primary CTA for AI Command Center (hidden when hub-chat plugin is not installed)
+            if (state.isChatAvailable) {
+                item(key = "new_chat_cta", contentType = "primary_cta") {
+                    ToneButton(
+                        label = "新建对话",
+                        onClick = onCreateConversation,
+                        variant = ToneButtonVariant.Primary,
+                        enabled = !state.isOffline && !state.isCreatingConversation,
+                        loading = state.isCreatingConversation,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { testTag = "hub_new_chat_btn" },
+                    )
+                }
+            } else {
+                item(key = "chat_unavailable_banner", contentType = "banner") {
+                    ToneInlineBanner(
+                        title = "协作对话未在此工作区启用",
+                        message = "当前工作区未安装协作对话组件，您仍可正常处理审批、查阅空间与使用工作台。",
+                        tone = ToneSemanticTone.Neutral,
+                        modifier = Modifier.semantics { testTag = "hub_chat_unavailable_banner" },
+                    )
+                }
             }
 
             // Pending approvals summary card
@@ -258,33 +269,35 @@ fun HubScreen(
                 }
             }
 
-            // Recent conversations header
-            item(key = "conversations_header", contentType = "section_header") {
-                ToneText(
-                    text = "最近对话",
-                    color = colors.inkSecondary,
-                    style = ToneTheme.typography.sm,
-                    modifier = Modifier.padding(top = spacing.space2),
-                )
-            }
-
-            if (state.conversations.isEmpty() && !state.isLoading) {
-                item(key = "conversations_empty", contentType = "empty") {
-                    ToneEmptyState(
-                        title = "还没有对话记录",
-                        description = "点击上方「新建对话」，即可向工作区智能助手提问或发起协作。",
+            // Recent conversations section (gracefully hidden when hub-chat plugin is absent)
+            if (state.isChatAvailable) {
+                item(key = "conversations_header", contentType = "section_header") {
+                    ToneText(
+                        text = "最近对话",
+                        color = colors.inkSecondary,
+                        style = ToneTheme.typography.sm,
+                        modifier = Modifier.padding(top = spacing.space2),
                     )
                 }
-            } else {
-                items(
-                    items = state.conversations,
-                    key = { it.id },
-                    contentType = { "conversation_row" },
-                ) { conv ->
-                    ConversationRowCard(
-                        conversation = conv,
-                        onClick = { onConversationClick(conv.id) },
-                    )
+
+                if (state.conversations.isEmpty() && !state.isLoading) {
+                    item(key = "conversations_empty", contentType = "empty") {
+                        ToneEmptyState(
+                            title = "还没有对话记录",
+                            description = "点击上方「新建对话」，即可向工作区智能助手提问或发起协作。",
+                        )
+                    }
+                } else {
+                    items(
+                        items = state.conversations,
+                        key = { it.id },
+                        contentType = { "conversation_row" },
+                    ) { conv ->
+                        ConversationRowCard(
+                            conversation = conv,
+                            onClick = { onConversationClick(conv.id) },
+                        )
+                    }
                 }
             }
 

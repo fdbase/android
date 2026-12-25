@@ -4,18 +4,19 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
 import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.database.OfflineCacheStore
 import com.fdbase.mobile.core.model.ApprovalStatus
 import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.model.WorkspaceCapabilityDiscovery
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.toneir.UiManifestMobileResolver
 import com.fdbase.mobile.core.toneir.UiManifestSlotDecision
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
-import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,15 +43,7 @@ class HubViewModel(
     fun load() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
-            val (bootstrapResult, conversationsResult) = coroutineScope {
-                val bootstrapDeferred = async {
-                    apiClient.fetchShellBootstrap(endpoint, ifNoneMatch = lastBootstrapEtag)
-                }
-                val conversationsDeferred = async {
-                    apiClient.listConversations(endpoint, limit = 30)
-                }
-                bootstrapDeferred.await() to conversationsDeferred.await()
-            }
+            val bootstrapResult = apiClient.fetchShellBootstrap(endpoint, ifNoneMatch = lastBootstrapEtag)
 
             when (bootstrapResult) {
                 is AppResult.Success -> {
@@ -59,12 +52,6 @@ class HubViewModel(
                         lastBootstrapEtag = cached.etag
                     }
                     val bootstrap = cached.value
-                    val liveConversations = conversationsResult.getOrNull()
-                    if (liveConversations != null) {
-                        offlineCacheStore.cacheConversations(endpoint.serverId, liveConversations)
-                    }
-                    val conversations = liveConversations
-                        ?: offlineCacheStore.readConversations(endpoint.serverId)
 
                     if (bootstrap != null) {
                         offlineCacheStore.cacheSpaces(endpoint.serverId, bootstrap.spaces)
@@ -75,11 +62,22 @@ class HubViewModel(
                             ?: bootstrap.brand.brandName.takeIf { it.isNotBlank() }
                             ?: fallbackWorkspaceName
 
+                        val hubChatCap = WorkspaceCapabilityDiscovery.discoverHubChat(
+                            uiManifest = bootstrap.uiManifest,
+                            bootstrapCapabilities = bootstrap.capabilities,
+                        )
+                        val (chatAvailability, conversations) = if (hubChatCap.installed) {
+                            fetchConversationsIfAvailable()
+                        } else {
+                            HubChatAvailability.UNAVAILABLE to emptyList()
+                        }
+
                         _uiState.update {
                             it.copy(
                                 workspaceName = resolvedWorkspace,
                                 userDisplayName = bootstrap.me?.user?.displayName.orEmpty(),
                                 pendingApprovalsCount = bootstrap.pendingApprovalsCount,
+                                chatAvailability = chatAvailability,
                                 conversations = conversations.toImmutableList(),
                                 spaces = bootstrap.spaces.toImmutableList(),
                                 nativeWidgets = widgets.toImmutableList(),
@@ -92,9 +90,15 @@ class HubViewModel(
                         _effects.send(HubEffect.BrandUpdated(bootstrap.brand))
                         _effects.send(HubEffect.PendingApprovalsCountChanged(bootstrap.pendingApprovalsCount))
                     } else {
-                        // 304 Not Modified: keep current workspace data and refresh conversations
+                        // 304 Not Modified: keep current workspace data and refresh conversations only if Chat is enabled
+                        val (chatAvailability, conversations) = if (_uiState.value.chatAvailability == HubChatAvailability.UNAVAILABLE) {
+                            HubChatAvailability.UNAVAILABLE to emptyList()
+                        } else {
+                            fetchConversationsIfAvailable()
+                        }
                         _uiState.update {
                             it.copy(
+                                chatAvailability = chatAvailability,
                                 conversations = conversations.toImmutableList(),
                                 isLoading = false,
                                 isOffline = false,
@@ -112,6 +116,25 @@ class HubViewModel(
                         return@launch
                     }
                     loadOfflineFallback(err)
+                }
+            }
+        }
+    }
+
+    private suspend fun fetchConversationsIfAvailable(): Pair<HubChatAvailability, List<com.fdbase.mobile.core.model.ConversationSummary>> {
+        return when (val conversationsResult = apiClient.listConversations(endpoint, limit = 30)) {
+            is AppResult.Success -> {
+                val live = conversationsResult.value
+                offlineCacheStore.cacheConversations(endpoint.serverId, live)
+                HubChatAvailability.AVAILABLE to live
+            }
+
+            is AppResult.Failure -> {
+                if (isPluginUnavailableError(conversationsResult.error)) {
+                    HubChatAvailability.UNAVAILABLE to emptyList()
+                } else {
+                    val cached = offlineCacheStore.readConversations(endpoint.serverId)
+                    HubChatAvailability.AVAILABLE to cached
                 }
             }
         }
@@ -144,7 +167,7 @@ class HubViewModel(
     }
 
     fun createNewConversation(title: String? = null) {
-        if (_uiState.value.isCreatingConversation) return
+        if (_uiState.value.isCreatingConversation || !_uiState.value.isChatAvailable) return
         viewModelScope.launch {
             _uiState.update { it.copy(isCreatingConversation = true, error = null) }
             val result = apiClient.createConversation(
@@ -158,6 +181,7 @@ class HubViewModel(
                     offlineCacheStore.cacheConversations(endpoint.serverId, updatedList)
                     _uiState.update {
                         it.copy(
+                            chatAvailability = HubChatAvailability.AVAILABLE,
                             conversations = updatedList.toImmutableList(),
                             isCreatingConversation = false,
                             error = null,
@@ -167,15 +191,35 @@ class HubViewModel(
                 }
 
                 is AppResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isCreatingConversation = false,
-                            error = result.error,
-                        )
+                    if (isPluginUnavailableError(result.error)) {
+                        _uiState.update {
+                            it.copy(
+                                chatAvailability = HubChatAvailability.UNAVAILABLE,
+                                conversations = persistentListOf(),
+                                isCreatingConversation = false,
+                                error = null,
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isCreatingConversation = false,
+                                error = result.error,
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    private fun isPluginUnavailableError(error: HumanError): Boolean {
+        val diag = error.diagnostic?.lowercase().orEmpty()
+        return diag.contains("status_404") ||
+            diag.contains("status=404") ||
+            diag.contains("status_501") ||
+            diag.contains("status=501") ||
+            diag.contains("plugin_offline")
     }
 
     fun onConversationClicked(conversationId: String) {

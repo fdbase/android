@@ -453,7 +453,9 @@ class OkHttpFdbaseApiClientTest {
         val searchReq = server.takeRequest()
         assertEquals("/api/v1/search?q=Tone&space=eng&limit=10", searchReq.target)
         val sendReq = server.takeRequest()
-        assertEquals("/api/v1/conversations/conv_1/messages", sendReq.target)
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv_1/messages", sendReq.target)
+        val sendBody = sendReq.body?.utf8().orEmpty()
+        assertTrue(sendBody.contains("\"content_md\":\"Hello\""), "Expected content_md in hub-chat message body: $sendBody")
         val decideReq = server.takeRequest()
         assertEquals("/api/v1/approvals/appr_7/decide", decideReq.target)
         assertEquals("idem-uuidv7-001", decideReq.headers["Idempotency-Key"])
@@ -577,20 +579,21 @@ class OkHttpFdbaseApiClientTest {
                 """.trimIndent(),
             ),
         )
-        // 6. /conversations/{id}/messages (integer id, sender_type=agent, content_md, tool_meta)
+        // 6. /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/messages (messages array, sent_at, content_md)
         server.enqueue(
             MockResponse(
                 code = 200,
                 headers = headersOf("Content-Type", "application/json"),
                 body = """
                     {
-                      "items": [
+                      "messages": [
                         {
                           "id": 2,
                           "conversation_id": "conv-live",
                           "seq": 2,
                           "sender_type": "agent",
                           "content_md": "Summary ready",
+                          "sent_at": "2026-12-25T10:00:00Z",
                           "tool_meta": {
                             "tool_calls": [
                               {
@@ -647,6 +650,7 @@ class OkHttpFdbaseApiClientTest {
         assertEquals(2L, msg.seq)
         assertEquals(ChatMessageRole.ASSISTANT, msg.role)
         assertEquals("Summary ready", msg.content)
+        assertEquals("2026-12-25T10:00:00Z", msg.createdAt)
         assertEquals(1, msg.toolSteps.size)
         assertEquals(ChatToolStepStatus.COMPLETED, msg.toolSteps.single().status)
 
@@ -738,6 +742,287 @@ class OkHttpFdbaseApiClientTest {
         assertNull(postReq.headers["Authorization"])
         assertEquals("idem-pm-transition-01", postReq.headers["Idempotency-Key"])
         assertEquals(baseUrl, postReq.headers["Origin"])
+    }
+
+    @Test
+    fun `workspace-hub-chat plugin proxy routes match upstream contracts and reject unsafe conversation_id`() = runTest {
+        vault.saveBearerToken("srv-1", "fdb_hub_token")
+
+        // 1. GET /api/v1/ext/routes/workspace-hub-chat/conversations
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "conversations": [
+                        {
+                          "id": "conv-a1",
+                          "space_slug": "eng",
+                          "title": "#architecture",
+                          "topic": "Stage 3 migration",
+                          "pinned": true,
+                          "last_seq": 7,
+                          "last_message_at": "2026-12-25T11:30:00Z"
+                        }
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 2. POST /api/v1/ext/routes/workspace-hub-chat/conversations
+        server.enqueue(
+            MockResponse(
+                code = 201,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"id":"conv-new","space_slug":"eng","title":"Design Review","pinned":false}""",
+            ),
+        )
+        // 3. GET /api/v1/ext/routes/workspace-hub-chat/conversations/unread-summary
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "total_unread": 3,
+                      "conversations": [
+                        {"conversation_id":"conv-a1","space_slug":"eng","title":"#architecture","last_seq":7,"last_read_seq":4,"unread_count":3}
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 4. POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/messages (direct 201 Message DTO)
+        server.enqueue(
+            MockResponse(
+                code = 201,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "id": 44,
+                      "conversation_id": "conv-a1",
+                      "seq": 8,
+                      "sender_type": "user",
+                      "sender_id": "u-1",
+                      "content_md": "Ship it",
+                      "status": "complete",
+                      "sent_at": "2026-12-25T11:31:00Z"
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 5. POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/trigger-run (202 TriggerAgentRunResult)
+        server.enqueue(
+            MockResponse(
+                code = 202,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "run": {"run_id": "run-hc-9", "status": "queued", "summary": ""},
+                      "visibility_scope": {
+                        "conversation_visibility": "space",
+                        "guard_policy": "dec20_public_channel_intersection",
+                        "effective_principals": ["space:sp-eng"],
+                        "stripped_private_acl": true
+                      },
+                      "message": {
+                        "id": 45,
+                        "conversation_id": "conv-a1",
+                        "seq": 9,
+                        "sender_type": "agent",
+                        "content_md": "",
+                        "run_id": "run-hc-9",
+                        "status": "streaming"
+                      }
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 6. POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/stop (StopRoomResult)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"conversation_id":"conv-a1","cancelled_count":1,"runs_cancelled":1,"all_stopped":true}""",
+            ),
+        )
+        // 7. POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/read
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"unread_count":0}""",
+            ),
+        )
+
+        val listRes = client.listConversations(endpoint, spaceSlug = "eng", limit = 20)
+        assertTrue(listRes is AppResult.Success)
+        val conv = (listRes as AppResult.Success).value.single()
+        assertEquals("conv-a1", conv.id)
+        assertEquals("Stage 3 migration", conv.lastMessagePreview)
+        assertTrue(conv.isPinned)
+        assertEquals("2026-12-25T11:30:00Z", conv.updatedAt)
+
+        val createdRes = client.createConversation(
+            endpoint,
+            CreateConversationRequest(title = "Design Review", spaceSlug = "eng", kind = "channel", visibility = "space"),
+        )
+        assertTrue(createdRes is AppResult.Success)
+        assertEquals("conv-new", (createdRes as AppResult.Success).value.id)
+
+        val unreadRes = client.fetchUnreadSummary(endpoint, spaceSlug = "eng")
+        assertTrue(unreadRes is AppResult.Success)
+        assertEquals(3, (unreadRes as AppResult.Success).value.totalUnread)
+        assertEquals("conv-a1", unreadRes.value.items.single().conversationId)
+
+        val sentRes = client.sendMessage(endpoint, "conv-a1", SendMessageRequest(content = "Ship it"))
+        assertTrue(sentRes is AppResult.Success)
+        val sent = (sentRes as AppResult.Success).value
+        assertEquals("44", sent.userMessage?.id)
+        assertEquals(8L, sent.lastSeq)
+        assertNull(sent.run)
+
+        val triggerRes = client.triggerConversationRun(
+            endpoint,
+            "conv-a1",
+            TriggerConversationRunRequest(prompt = "Ship it", agentSlug = "architect"),
+        )
+        assertTrue(triggerRes is AppResult.Success)
+        val triggered = (triggerRes as AppResult.Success).value
+        assertEquals("run-hc-9", triggered.run?.id)
+        assertEquals("dec20_public_channel_intersection", triggered.visibilityScope?.guardPolicy)
+        assertTrue(triggered.message?.isStreaming == true)
+
+        val stopRes = client.stopConversation(endpoint, "conv-a1")
+        assertTrue(stopRes is AppResult.Success && stopRes.value)
+
+        val readRes = client.markConversationRead(endpoint, "conv-a1", lastReadSeq = 9L)
+        assertTrue(readRes is AppResult.Success && readRes.value)
+
+        // Verify exact wire paths & anti-impersonation DTO
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations?space_slug=eng&limit=20", server.takeRequest().target)
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations", server.takeRequest().target)
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/unread-summary?space_slug=eng", server.takeRequest().target)
+        val postMsgReq = server.takeRequest()
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-a1/messages", postMsgReq.target)
+        val postMsgBody = postMsgReq.body?.utf8().orEmpty()
+        assertTrue(postMsgBody.contains("\"content_md\":\"Ship it\""))
+        assertFalse(postMsgBody.contains("sender_type"))
+        assertFalse(postMsgBody.contains("sender_id"))
+        val triggerReq = server.takeRequest()
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-a1/trigger-run", triggerReq.target)
+        assertTrue(triggerReq.body?.utf8().orEmpty().contains("\"agent_slug\":\"architect\""))
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-a1/stop", server.takeRequest().target)
+        val readReq = server.takeRequest()
+        assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-a1/read", readReq.target)
+        assertTrue(readReq.body?.utf8().orEmpty().contains("\"last_read_seq\":9"))
+
+        // Traversal / unsafe conversation_id MUST fail closed with zero network requests
+        val requestCountBefore = server.requestCount
+        for (badId in listOf("", "..", "../admin", "a/b", "c%2e%2e", "%252e%252e", "c?x=1", "c\\x")) {
+            assertTrue(client.listMessages(endpoint, badId) is AppResult.Failure, "Expected failure for $badId")
+            assertTrue(client.sendMessage(endpoint, badId, SendMessageRequest(content = "hi")) is AppResult.Failure)
+            assertTrue(client.triggerConversationRun(endpoint, badId, TriggerConversationRunRequest(prompt = "hi")) is AppResult.Failure)
+            assertTrue(client.stopConversation(endpoint, badId) is AppResult.Failure)
+            assertTrue(client.markConversationRead(endpoint, badId, 1L) is AppResult.Failure)
+        }
+        assertEquals(requestCountBefore, server.requestCount)
+    }
+
+    @Test
+    fun `host Headless Agent Run API routes match server agent routes and sanitize run_id`() = runTest {
+        vault.saveBearerToken("srv-1", "fdb_agent_token")
+
+        // 1. POST /api/v1/agent/runs
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "run": {
+                        "id": "run-headless-101",
+                        "org_id": "org-1",
+                        "space_id": "sp-1",
+                        "conversation_id": "conv-a1",
+                        "engine": "pi",
+                        "model_alias": "balanced",
+                        "mode": "execute",
+                        "status": "completed"
+                      },
+                      "output": "Migration summary complete.",
+                      "timed_out": false
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 2. GET /api/v1/agent/runs
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"items":[{"id":"run-headless-101","space_id":"sp-1","status":"completed"}]}""",
+            ),
+        )
+        // 3. GET /api/v1/agent/runs/{run_id}
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"run":{"id":"run-headless-101","status":"completed"},"output":"Migration summary complete."}""",
+            ),
+        )
+        // 4. POST /api/v1/agent/runs/{run_id}/cancel
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"run":{"id":"run-headless-101","status":"aborted"},"canceled":true}""",
+            ),
+        )
+
+        val createRes = client.createAgentRun(
+            endpoint,
+            CreateAgentRunRequest(
+                spaceSlug = "eng",
+                conversationId = "conv-a1",
+                prompt = "Summarize architecture",
+                mode = "execute",
+                wait = true,
+                timeoutSeconds = 30,
+            ),
+        )
+        assertTrue(createRes is AppResult.Success)
+        assertEquals("run-headless-101", (createRes as AppResult.Success).value.run.id)
+        assertEquals("Migration summary complete.", createRes.value.output)
+
+        val listRes = client.listAgentRuns(endpoint, spaceSlug = "eng", conversationId = "conv-a1", limit = 10)
+        assertTrue(listRes is AppResult.Success)
+        assertEquals("run-headless-101", (listRes as AppResult.Success).value.single().id)
+
+        val getRes = client.getAgentRun(endpoint, "run-headless-101")
+        assertTrue(getRes is AppResult.Success)
+        assertEquals("completed", (getRes as AppResult.Success).value.run.status)
+
+        val cancelRes = client.cancelAgentRun(endpoint, "run-headless-101", reason = "user_stopped")
+        assertTrue(cancelRes is AppResult.Success)
+        assertTrue((cancelRes as AppResult.Success).value.canceled)
+
+        assertEquals("/api/v1/agent/runs", server.takeRequest().target)
+        assertEquals("/api/v1/agent/runs?space_slug=eng&conversation_id=conv-a1&limit=10", server.takeRequest().target)
+        assertEquals("/api/v1/agent/runs/run-headless-101", server.takeRequest().target)
+        val cancelReq = server.takeRequest()
+        assertEquals("/api/v1/agent/runs/run-headless-101/cancel", cancelReq.target)
+        assertTrue(cancelReq.body?.utf8().orEmpty().contains("\"reason\":\"user_stopped\""))
+
+        // Unsafe run_id must be rejected fail-closed with zero HTTP requests
+        val countBefore = server.requestCount
+        for (badRunId in listOf("", "../other", "r/1", "%2e%2e", "r?a=1")) {
+            assertTrue(client.getAgentRun(endpoint, badRunId) is AppResult.Failure)
+            assertTrue(client.cancelAgentRun(endpoint, badRunId) is AppResult.Failure)
+        }
+        assertEquals(countBefore, server.requestCount)
     }
 }
 

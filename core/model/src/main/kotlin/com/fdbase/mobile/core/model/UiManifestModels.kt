@@ -119,6 +119,14 @@ data class UiManifestSlotMeta(
 )
 
 @Serializable
+data class UiManifestExtension(
+    val slug: String,
+    val enabled: Boolean = true,
+    val status: String? = null,
+    val capabilities: List<String> = emptyList(),
+)
+
+@Serializable
 data class UiManifestSlot(
     val id: String,
     val slot: String,
@@ -130,7 +138,10 @@ data class UiManifestSlot(
     val path: String? = null,
     @SerialName("uri_pattern")
     val uriPattern: String? = null,
+    @SerialName("nav_key")
+    val navKey: String? = null,
     val order: Int = 0,
+    val capability: String? = null,
     @SerialName("render_tier")
     val renderTier: String = "l1_block",
     @SerialName("entry_url")
@@ -140,7 +151,82 @@ data class UiManifestSlot(
 
 @Serializable
 data class UiManifest(
+    val version: Long? = null,
+    val profile: String? = null,
+    val etag: String? = null,
+    val capabilities: Map<String, Boolean> = emptyMap(),
+    val extensions: List<UiManifestExtension> = emptyList(),
     val slots: List<UiManifestSlot> = emptyList(),
     @SerialName("allowed_entry_origins")
     val allowedEntryOrigins: List<String> = emptyList(),
 )
+
+data class HubChatCapability(
+    val installed: Boolean,
+    val pluginSlug: String? = null,
+)
+
+/**
+ * Discovers optional workspace plugin capabilities (such as `workspace-hub-chat`)
+ * from `/api/v1/extensions/ui-manifest` and `/api/v1/shell/bootstrap` so mobile clients
+ * route strictly via `/api/v1/ext/routes/<slug>/<subpath>` and gracefully degrade when absent.
+ */
+object WorkspaceCapabilityDiscovery {
+    const val HUB_CHAT_PLUGIN_SLUG = "workspace-hub-chat"
+    const val HUB_CHAT_CAPABILITY_ID = "cap.workspace.hub-chat/v1"
+
+    private val VALID_PLUGIN_SLUG_REGEX = Regex("^[a-z][a-z0-9-]{0,63}$")
+    private val INACTIVE_STATUSES = setOf("disabled", "stopped", "offline", "uninstalled", "error")
+
+    fun discoverHubChat(
+        uiManifest: UiManifest,
+        bootstrapCapabilities: Map<String, Boolean> = emptyMap(),
+    ): HubChatCapability {
+        // 1. Authoritative extension registry entries in ui-manifest
+        val matchedExt = uiManifest.extensions.firstOrNull { ext ->
+            val slug = ext.slug.trim()
+            slug.equals(HUB_CHAT_PLUGIN_SLUG, ignoreCase = true) ||
+                ext.capabilities.any { it.trim().equals(HUB_CHAT_CAPABILITY_ID, ignoreCase = true) }
+        }
+        if (matchedExt != null) {
+            val normalizedStatus = matchedExt.status?.trim()?.lowercase()
+            val normalizedSlug = matchedExt.slug.trim()
+            val isActive = matchedExt.enabled &&
+                (normalizedStatus == null || normalizedStatus !in INACTIVE_STATUSES) &&
+                VALID_PLUGIN_SLUG_REGEX.matches(normalizedSlug)
+            return if (isActive) {
+                HubChatCapability(installed = true, pluginSlug = normalizedSlug)
+            } else {
+                HubChatCapability(installed = false, pluginSlug = null)
+            }
+        }
+
+        // 2. Fallback to slot contributions in ui-manifest (e.g. nav.workspace / view.route)
+        val matchedSlot = uiManifest.slots.firstOrNull { slot ->
+            slot.extension.trim().equals(HUB_CHAT_PLUGIN_SLUG, ignoreCase = true) ||
+                slot.capability?.trim()?.equals(HUB_CHAT_CAPABILITY_ID, ignoreCase = true) == true
+        }
+        if (matchedSlot != null) {
+            val candidateSlug = matchedSlot.extension.trim().ifEmpty { HUB_CHAT_PLUGIN_SLUG }
+            if (VALID_PLUGIN_SLUG_REGEX.matches(candidateSlug)) {
+                return HubChatCapability(installed = true, pluginSlug = candidateSlug)
+            }
+        }
+
+        // 3. Fallback to explicit capability flags on ui-manifest or shell bootstrap
+        val capEnabled = uiManifest.capabilities[HUB_CHAT_PLUGIN_SLUG] == true ||
+            uiManifest.capabilities[HUB_CHAT_CAPABILITY_ID] == true ||
+            bootstrapCapabilities[HUB_CHAT_PLUGIN_SLUG] == true ||
+            bootstrapCapabilities[HUB_CHAT_CAPABILITY_ID] == true
+        if (capEnabled) {
+            return HubChatCapability(installed = true, pluginSlug = HUB_CHAT_PLUGIN_SLUG)
+        }
+
+        return HubChatCapability(installed = false, pluginSlug = null)
+    }
+
+    fun isHubChatInstalled(
+        uiManifest: UiManifest,
+        bootstrapCapabilities: Map<String, Boolean> = emptyMap(),
+    ): Boolean = discoverHubChat(uiManifest, bootstrapCapabilities).installed
+}

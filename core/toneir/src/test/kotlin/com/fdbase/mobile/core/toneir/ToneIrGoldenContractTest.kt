@@ -120,7 +120,7 @@ class ToneIrGoldenContractTest {
     @Test
     fun `all ui-manifest mobile degradation golden cases resolve accurately`() {
         val cases = goldenRoot.getValue("ui_manifest_mobile_degradation_cases").jsonArray
-        assertEquals(3, cases.size, "Expected 3 ui-manifest mobile degradation cases")
+        assertTrue(cases.size >= 4, "Expected at least 4 ui-manifest mobile degradation cases")
 
         for (entry in cases) {
             val obj = entry.jsonObject
@@ -149,7 +149,7 @@ class ToneIrGoldenContractTest {
                     )
                     val card = decision as UiManifestSlotDecision.RenderSummaryCard
                     assertEquals(MobileFallbackMode.SUMMARY_CARD, card.fallback.mode)
-                    assertEquals("/api/v1/ext/plugin-wopi-office/ui/editor.html", card.safeEntryUrl)
+                    assertEquals(slot.entryUrl, card.safeEntryUrl)
                 }
 
                 "hide_slot" -> {
@@ -162,6 +162,108 @@ class ToneIrGoldenContractTest {
                 else -> error("Unexpected expectedMobileBehavior '$expectedBehavior'")
             }
         }
+    }
+
+    @Test
+    fun `pm milestones timeline L1 Tone IR golden contract parses 100 percent natively with zero issues`() {
+        val docs = goldenRoot.getValue("golden_documents").jsonArray
+        val pmEntry = docs
+            .map { it.jsonObject }
+            .firstOrNull { it.getValue("name").jsonPrimitive.content == "pm.milestones.timeline" }
+        assertNotNull(pmEntry, "Expected pm.milestones.timeline in golden_documents")
+
+        val docEl = requireNotNull(pmEntry).getValue("doc")
+        val parsed = DefaultToneIrValidator.parseAndValidate(docEl.toString())
+        assertTrue(parsed is ToneIrParseResult.Valid, "Expected pm.milestones.timeline to parse cleanly, got $parsed")
+        val valid = parsed as ToneIrParseResult.Valid
+        assertEquals(6, valid.validation.blockCount)
+        assertEquals(2, valid.validation.maxDepth)
+
+        val observedBlocks = mutableSetOf<ToneIrBlockKind>()
+        val observedCharts = mutableSetOf<ToneIrChartKind>()
+        val observedOntologyUris = mutableSetOf<String>()
+        val observedActionUris = mutableSetOf<String>()
+
+        fun inspect(block: ToneIrBlock) {
+            val kind = block.kind
+            assertNotNull(kind, "Unexpected unknown Tone IR block type '${block.type}'")
+            observedBlocks.add(requireNotNull(kind))
+            block.chart?.let { spec ->
+                val chartKind = spec.kind
+                assertNotNull(chartKind, "Unexpected unknown Tone IR chart type '${spec.chartType}'")
+                observedCharts.add(requireNotNull(chartKind))
+            }
+            block.binding?.ontologyUri?.let(observedOntologyUris::add)
+            block.action?.actionUri?.let(observedActionUris::add)
+            block.children.forEach(::inspect)
+        }
+        valid.document.topLevelBlocks().forEach(::inspect)
+
+        assertEquals(
+            setOf(
+                ToneIrBlockKind.AppPage,
+                ToneIrBlockKind.MetricStrip,
+                ToneIrBlockKind.ChartBlock,
+                ToneIrBlockKind.DataGridBlock,
+                ToneIrBlockKind.DiffReviewBlock,
+                ToneIrBlockKind.ApprovalActionCard,
+            ),
+            observedBlocks,
+        )
+        assertEquals(setOf(ToneIrChartKind.BreakdownBar), observedCharts)
+        assertEquals(setOf("ontology://pm/pm_milestone"), observedOntologyUris)
+        assertEquals(setOf("action://pm/reschedule_work_item_cycle"), observedActionUris)
+
+        val nativeSlot = UiManifestSlot(
+            id = "pm.milestones.timeline",
+            slot = "view.route",
+            extension = "ext-pm",
+            title = "Project Milestones",
+            titleZh = "项目里程碑与排期风险",
+            renderTier = "l1_block",
+            meta = UiManifestSlotMeta(
+                platforms = listOf("web", "desktop", "mobile"),
+                toneIr = valid.document,
+            ),
+        )
+        val decision = UiManifestMobileResolver.resolve(nativeSlot)
+        assertTrue(decision is UiManifestSlotDecision.RenderNativeL1)
+        assertEquals(valid.document, (decision as UiManifestSlotDecision.RenderNativeL1).document)
+    }
+
+    @Test
+    fun `ext-pm heavy Gantt L2 iframe slot degrades to native summary card for both shorthand and object fallback`() {
+        val shorthandJson = """
+            {
+              "id": "ext-pm-gantt-timeline",
+              "slot": "view.route",
+              "extension": "ext-pm",
+              "title": "Project Gantt Timeline",
+              "title_zh": "项目甘特时间线",
+              "path": "/ext/pm/timeline",
+              "order": 30,
+              "render_tier": "l2_iframe",
+              "entry_url": "/apps/ext-pm/index.html",
+              "meta": {
+                "platforms": ["web", "desktop"],
+                "mobile_fallback": "summary_card"
+              }
+            }
+        """.trimIndent()
+
+        val slot = json.decodeFromString<UiManifestSlot>(shorthandJson)
+        val decision = UiManifestMobileResolver.resolve(slot)
+        assertTrue(
+            decision is UiManifestSlotDecision.RenderSummaryCard,
+            "Expected ext-pm heavy Gantt L2 iframe to degrade to RenderSummaryCard, got $decision",
+        )
+        val card = decision as UiManifestSlotDecision.RenderSummaryCard
+        assertEquals("ext-pm", card.slot.extension)
+        assertEquals(MobileFallbackMode.SUMMARY_CARD, card.fallback.mode)
+        assertEquals("/apps/ext-pm/index.html", card.safeEntryUrl)
+
+        val proxyUrlCheck = UiManifestMobileResolver.validateUiEntryUrl("/api/v1/ext/routes/ext-pm/boards/b-1/timeline")
+        assertTrue(proxyUrlCheck is UiEntryUrlValidationResult.Valid)
     }
 
     @Test

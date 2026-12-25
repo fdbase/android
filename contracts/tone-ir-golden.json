@@ -470,6 +470,99 @@
           }
         ]
       }
+    },
+    {
+      "name": "pm.milestones.timeline",
+      "description": "Mobile-native PM milestone timeline and AI schedule-shift approval workbench (L1 Tone IR, zero WebView) for ext-pm.",
+      "expectedValid": true,
+      "coveredBlockTypes": [
+        "AppPage",
+        "MetricStrip",
+        "ChartBlock",
+        "DataGridBlock",
+        "DiffReviewBlock",
+        "ApprovalActionCard"
+      ],
+      "coveredChartTypes": [
+        "BreakdownBar"
+      ],
+      "doc": {
+        "schema_version": "tone.blocks/v1",
+        "title": "项目里程碑与排期风险",
+        "root": {
+          "id": "pm_mobile_timeline_page",
+          "type": "AppPage",
+          "title": "交付时间轴",
+          "children": [
+            {
+              "id": "pm_timeline_metrics",
+              "type": "MetricStrip",
+              "title": "当前周期概览",
+              "binding": {
+                "ontology_uri": "ontology://pm/pm_milestone"
+              },
+              "items": [
+                { "label": "里程碑平均进度", "value": "68%", "field_key": "fld_progress_pct" },
+                { "label": "延期风险项", "value": "2", "delta": "+1", "field_key": "fld_at_risk_count" }
+              ]
+            },
+            {
+              "id": "pm_phase_breakdown",
+              "type": "ChartBlock",
+              "title": "阶段完成分布",
+              "chart": {
+                "chart_type": "BreakdownBar",
+                "data": [
+                  { "label": "已完成", "value": 18 },
+                  { "label": "进行中", "value": 9 },
+                  { "label": "存在阻塞", "value": 2 }
+                ]
+              }
+            },
+            {
+              "id": "pm_milestone_cards",
+              "type": "DataGridBlock",
+              "title": "里程碑时间轴",
+              "binding": {
+                "ontology_uri": "ontology://pm/pm_milestone",
+                "field_keys": ["fld_title", "fld_target_date", "fld_owner_id", "fld_status"]
+              },
+              "columns": [
+                { "field_key": "fld_title", "label": "里程碑" },
+                { "field_key": "fld_target_date", "label": "目标日期" },
+                { "field_key": "fld_owner_id", "label": "负责人" },
+                { "field_key": "fld_status", "label": "状态" }
+              ],
+              "rows": [
+                ["M1 接口联调封板", "2026-05-08", "林舟", "延期风险"],
+                ["M2 灰度发布验收", "2026-05-22", "苏晴", "正常推进"]
+              ]
+            },
+            {
+              "id": "pm_reschedule_diff",
+              "type": "DiffReviewBlock",
+              "title": "AI 建议调期对比",
+              "items": [
+                {
+                  "field_key": "fld_due_date",
+                  "label": "接口联调封板 · 截止日期",
+                  "before": "2026-05-08",
+                  "after": "2026-05-11"
+                }
+              ]
+            },
+            {
+              "id": "pm_reschedule_approval",
+              "type": "ApprovalActionCard",
+              "title": "批准跨迭代调期提案",
+              "riskLevel": "medium",
+              "action": {
+                "action_uri": "action://pm/reschedule_work_item_cycle"
+              }
+            }
+          ]
+        }
+      }
     }
   ],
   "ui_manifest_mobile_degradation_cases": [
@@ -544,6 +637,26 @@
           "mobile_fallback": {
             "mode": "hide"
           }
+        }
+      }
+    },
+    {
+      "name": "l2_iframe_pm_gantt_degrades_to_summary_card",
+      "expectedMobileBehavior": "render_summary_card",
+      "slotContribution": {
+        "id": "ext-pm-gantt-timeline",
+        "slot": "view.route",
+        "extension": "ext-pm",
+        "title": "Project Gantt Timeline",
+        "title_zh": "项目甘特时间线",
+        "icon": "calendar-range",
+        "path": "/ext/pm/timeline",
+        "order": 30,
+        "render_tier": "l2_iframe",
+        "entry_url": "/apps/ext-pm/index.html",
+        "meta": {
+          "platforms": ["web", "desktop"],
+          "mobile_fallback": "summary_card"
         }
       }
     }

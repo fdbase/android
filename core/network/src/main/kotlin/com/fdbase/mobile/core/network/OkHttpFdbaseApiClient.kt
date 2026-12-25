@@ -21,6 +21,7 @@ import com.fdbase.mobile.core.model.FileTreeNodeKind
 import com.fdbase.mobile.core.model.OidcProvider
 import com.fdbase.mobile.core.model.PairCodePreview
 import com.fdbase.mobile.core.model.PairCodeRedeemResult
+import com.fdbase.mobile.core.model.ProblemError
 import com.fdbase.mobile.core.model.SearchHit
 import com.fdbase.mobile.core.model.ServerCapabilities
 import com.fdbase.mobile.core.model.ShellAuthMe
@@ -599,6 +600,81 @@ class OkHttpFdbaseApiClient(
             method = "GET",
             parser = { body, _ -> decodeJson(UiManifest.serializer(), body) },
         )
+
+    /**
+     * Invokes a control-plane authenticated extension proxy route (`/api/v1/ext/routes/<slug>/<subpath>`),
+     * forwarding hardware-stored Bearer or Session Cookie credentials, `Origin`, and optional
+     * `Idempotency-Key` headers while blocking caller spoofing of auth or `X-Fdbase-*` identity headers.
+     */
+    suspend fun invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String = "GET",
+        queryParams: Map<String, String> = emptyMap(),
+        bodyJson: String? = null,
+        idempotencyKey: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): AppResult<String> {
+        val normalizedMethod = method.trim().uppercase()
+        if (normalizedMethod !in ALLOWED_EXTENSION_METHODS) {
+            return AppResult.Failure(
+                NetworkErrorMapper.toHumanError(
+                    ApiProblemException(
+                        ProblemError(
+                            code = "validation_failed",
+                            status = 422,
+                            title = "Unsupported HTTP method",
+                            detail = "Unsupported extension route method",
+                        ),
+                    ),
+                    errorLocale,
+                ),
+            )
+        }
+
+        val pathSegments = try {
+            resolveExtensionRouteSegments(slug = slug, path = path)
+        } catch (ex: IllegalArgumentException) {
+            return AppResult.Failure(
+                NetworkErrorMapper.toHumanError(
+                    ApiProblemException(
+                        ProblemError(
+                            code = "validation_failed",
+                            status = 422,
+                            title = "Invalid extension route",
+                            detail = ex.message,
+                        ),
+                    ),
+                    errorLocale,
+                ),
+            )
+        }
+
+        val sanitizedHeaders = buildMap {
+            for ((k, v) in extraHeaders) {
+                val lower = k.trim().lowercase()
+                if (lower.isEmpty() || lower == "authorization" || lower == "cookie" || lower.startsWith("x-fdbase-")) {
+                    continue
+                }
+                put(k, v)
+            }
+            val trimmedKey = idempotencyKey?.trim()
+            if (!trimmedKey.isNullOrEmpty()) {
+                put("Idempotency-Key", trimmedKey)
+            }
+        }
+
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = pathSegments,
+            method = normalizedMethod,
+            queryParams = queryParams,
+            bodyJson = bodyJson,
+            extraHeaders = sanitizedHeaders,
+            parser = { body, _ -> body },
+        )
+    }
 
     // --- Execution Core ---
 
@@ -1357,5 +1433,100 @@ class OkHttpFdbaseApiClient(
         private const val TAG = "OkHttpFdbaseApiClient"
         const val SESSION_COOKIE_NAME = "fdbase_session"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val EXTENSION_SLUG_REGEX = Regex("^[a-z][a-z0-9-]{0,63}$")
+        private val ALLOWED_EXTENSION_METHODS = setOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+
+        /**
+         * Resolves and validates a canonical control-plane extension proxy route:
+         * `/api/v1/ext/routes/<slug>/<subpath>`.
+         *
+         * Rejects non-canonical plugin slugs, path traversal (`..`, `%2e%2e`, `%252e%252e`),
+         * backslashes, control characters, malformed percent-encoding, and query/fragment delimiters.
+         */
+        fun resolveExtensionRouteSegments(slug: String, path: String): List<String> {
+            val trimmedSlug = slug.trim()
+            require(EXTENSION_SLUG_REGEX.matches(trimmedSlug)) {
+                "Extension slug must match ^[a-z][a-z0-9-]{0,63}$"
+            }
+
+            val trimmedPath = path.trim()
+            require(!trimmedPath.contains('?') && !trimmedPath.contains('#')) {
+                "Extension route path must not contain query or fragment delimiters"
+            }
+
+            val variants = mutableListOf(trimmedPath)
+            var current = trimmedPath
+            repeat(3) {
+                val decoded = strictPercentDecode(current)
+                    ?: throw IllegalArgumentException("Extension route path contains malformed percent-encoding or control characters")
+                if (decoded == current) return@repeat
+                variants.add(decoded)
+                current = decoded
+            }
+            val extra = strictPercentDecode(current)
+            require(extra != null && extra == current) {
+                "Extension route path contains excessive nested percent-encoding"
+            }
+
+            for (candidate in variants) {
+                require(!candidate.contains('\\') && candidate.none { it.code < 0x20 || it.code == 0x7F }) {
+                    "Extension route path contains illegal characters"
+                }
+                for (seg in candidate.split('/')) {
+                    require(seg != "." && seg != "..") {
+                        "Extension route path must not contain dot segments"
+                    }
+                }
+            }
+
+            val subSegments = trimmedPath
+                .split('/')
+                .filter { it.isNotEmpty() }
+                .map { rawSeg ->
+                    val decoded = strictPercentDecode(rawSeg)
+                        ?: throw IllegalArgumentException("Extension route contains malformed segment")
+                    require(
+                        decoded.isNotEmpty() &&
+                            decoded != "." &&
+                            decoded != ".." &&
+                            !decoded.contains('/') &&
+                            !decoded.contains('\\'),
+                    ) {
+                        "Extension route contains an unsafe path segment"
+                    }
+                    decoded
+                }
+
+            return listOf("api", "v1", "ext", "routes", trimmedSlug) + subSegments
+        }
+
+        private fun strictPercentDecode(input: String): String? {
+            val bytes = ArrayList<Byte>(input.length)
+            val utf8 = input.toByteArray(Charsets.UTF_8)
+            var idx = 0
+            while (idx < utf8.size) {
+                val b = utf8[idx].toInt() and 0xFF
+                if (b == 0x25) { // '%'
+                    if (idx + 2 >= utf8.size) return null
+                    val hi = hexNibble(utf8[idx + 1].toInt() and 0xFF) ?: return null
+                    val lo = hexNibble(utf8[idx + 2].toInt() and 0xFF) ?: return null
+                    bytes.add(((hi shl 4) or lo).toByte())
+                    idx += 3
+                } else {
+                    bytes.add(b.toByte())
+                    idx += 1
+                }
+            }
+            val decoded = String(bytes.toByteArray(), Charsets.UTF_8)
+            if (decoded.any { it.code < 0x20 || it.code == 0x7F }) return null
+            return decoded
+        }
+
+        private fun hexNibble(byte: Int): Int? = when (byte) {
+            in 0x30..0x39 -> byte - 0x30
+            in 0x41..0x46 -> byte - 0x41 + 10
+            in 0x61..0x66 -> byte - 0x61 + 10
+            else -> null
+        }
     }
 }

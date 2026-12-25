@@ -654,6 +654,91 @@ class OkHttpFdbaseApiClientTest {
         assertEquals("fdbase_session=sess_cookie_live", sessionsReq.headers["Cookie"])
         assertNull(sessionsReq.headers["Authorization"])
     }
+
+    @Test
+    fun `extension proxy routes resolve canonically, forward auth headers, and block traversal or spoofing`() = runTest {
+        assertEquals(
+            listOf("api", "v1", "ext", "routes", "ext-pm", "boards", "b-1", "milestones"),
+            OkHttpFdbaseApiClient.resolveExtensionRouteSegments("ext-pm", "/boards/b-1/milestones/"),
+        )
+
+        val invalidRoutes = listOf(
+            "" to "/boards",
+            "EXT-PM" to "/boards",
+            "../admin" to "/boards",
+            "ext_pm" to "/boards",
+            "ext-pm" to "/../../admin/users",
+            "ext-pm" to "/boards/%2e%2e/secret",
+            "ext-pm" to "/boards/%252e%252e/secret",
+            "ext-pm" to "/boards\\..\\secret",
+            "ext-pm" to "/boards?injected=1",
+            "ext-pm" to "/boards/%ZZbad",
+        )
+        for ((badSlug, badPath) in invalidRoutes) {
+            val res = client.invokeExtensionRoute(endpoint, slug = badSlug, path = badPath)
+            assertTrue(res is AppResult.Failure, "Expected invalid route ($badSlug, $badPath) to fail")
+        }
+
+        vault.saveBearerToken("srv-1", "fdb_pm_bearer_001")
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"items":[{"id":"ms-1","title":"M1 接口联调封板","status":"at_risk"}]}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse(
+                code = 202,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """{"status":"pending_approval","approval_id":"apr_pm_1"}""",
+            ),
+        )
+
+        val getRes = client.invokeExtensionRoute(
+            endpoint = endpoint,
+            slug = "ext-pm",
+            path = "/boards/b-1/milestones",
+            method = "GET",
+            queryParams = mapOf("status" to "at_risk"),
+            extraHeaders = mapOf(
+                "Authorization" to "Bearer spoofed_token",
+                "Cookie" to "fdbase_session=spoofed_cookie",
+                "X-Fdbase-User-Id" to "spoofed-admin",
+                "If-Match" to "\"etag-v1\"",
+            ),
+        )
+        assertTrue(getRes is AppResult.Success)
+        assertTrue((getRes as AppResult.Success).value.contains("ms-1"))
+
+        // Cookie-only fallback + Idempotency-Key forwarding on mutation
+        vault.saveCredentials("srv-1", ServerCredentials(bearerToken = null, sessionCookie = "pm_cookie_sess_9"))
+        val postRes = client.invokeExtensionRoute(
+            endpoint = endpoint,
+            slug = "ext-pm",
+            path = "items/item-1/transition",
+            method = "POST",
+            bodyJson = """{"target_status":"in_review"}""",
+            idempotencyKey = "idem-pm-transition-01",
+        )
+        assertTrue(postRes is AppResult.Success)
+        assertTrue((postRes as AppResult.Success).value.contains("apr_pm_1"))
+
+        val getReq = server.takeRequest()
+        assertEquals("/api/v1/ext/routes/ext-pm/boards/b-1/milestones?status=at_risk", getReq.target)
+        assertEquals("Bearer fdb_pm_bearer_001", getReq.headers["Authorization"])
+        assertNull(getReq.headers["Cookie"])
+        assertNull(getReq.headers["X-Fdbase-User-Id"])
+        assertEquals("\"etag-v1\"", getReq.headers["If-Match"])
+        assertEquals(baseUrl, getReq.headers["Origin"])
+
+        val postReq = server.takeRequest()
+        assertEquals("/api/v1/ext/routes/ext-pm/items/item-1/transition", postReq.target)
+        assertEquals("fdbase_session=pm_cookie_sess_9", postReq.headers["Cookie"])
+        assertNull(postReq.headers["Authorization"])
+        assertEquals("idem-pm-transition-01", postReq.headers["Idempotency-Key"])
+        assertEquals(baseUrl, postReq.headers["Origin"])
+    }
 }
 
 internal class InMemoryCredentialVault : CredentialVault {

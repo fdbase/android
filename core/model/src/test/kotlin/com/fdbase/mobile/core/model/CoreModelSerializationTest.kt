@@ -237,7 +237,7 @@ class CoreModelSerializationTest {
     }
 
     @Test
-    fun `golden Tone IR fixture deserializes all 14 blocks, 9 charts, and 3 ui-manifest cases`() {
+    fun `golden Tone IR fixture deserializes all 14 blocks, 9 charts, PM milestones, and ui-manifest cases`() {
         val goldenFile = locateGoldenFixture()
         assertTrue(goldenFile.isFile, "Expected tone-ir-golden.json at ${goldenFile.absolutePath}")
 
@@ -268,9 +268,13 @@ class CoreModelSerializationTest {
 
         assertEquals(ToneIrBlockKind.entries.toSet(), discoveredBlocks)
         assertEquals(ToneIrChartKind.entries.toSet(), discoveredCharts)
+        assertTrue(
+            goldenDocs.any { it.jsonObject.getValue("name").jsonPrimitive.content == "pm.milestones.timeline" },
+            "Expected pm.milestones.timeline in golden_documents",
+        )
 
         val degradationCases = rootObj.getValue("ui_manifest_mobile_degradation_cases").jsonArray
-        assertEquals(3, degradationCases.size)
+        assertTrue(degradationCases.size >= 4, "Expected at least 4 ui-manifest degradation cases")
         for (item in degradationCases) {
             val slotElement = item.jsonObject.getValue("slotContribution")
             val slot = json.decodeFromJsonElement(UiManifestSlot.serializer(), slotElement)

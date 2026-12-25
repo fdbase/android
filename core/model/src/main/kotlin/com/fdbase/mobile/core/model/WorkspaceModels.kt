@@ -130,6 +130,7 @@ data class ChatMessage(
     val runId: String? = null,
     @SerialName("is_streaming")
     val isStreaming: Boolean = false,
+    val seq: Long? = null,
 )
 
 @Serializable

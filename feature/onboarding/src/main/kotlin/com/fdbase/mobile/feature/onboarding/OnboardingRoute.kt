@@ -364,7 +364,11 @@ fun OnboardingScreen(
                 ToneDivider(subtle = true)
                 PairMetaRow(label = "工作区", value = pairState.preview.orgName)
                 PairMetaRow(label = "账号名称", value = pairState.preview.displayName)
-                PairMetaRow(label = "有效期至", value = pairState.preview.expiresAt, tabular = true)
+                PairMetaRow(
+                    label = "有效期至",
+                    value = pairState.preview.expiresAt.take(16).replace("T", " "),
+                    tabular = true,
+                )
                 Spacer(modifier = Modifier.height(spacing.space2))
                 Row(
                     modifier = Modifier.fillMaxWidth(),

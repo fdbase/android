@@ -86,11 +86,12 @@ class ApprovalsViewModel(
                         ApprovalFilter.REJECTED -> cached.filter { it.status == ApprovalStatus.REJECTED }
                         ApprovalFilter.ALL -> cached
                     }
+                    val treatAsOffline = err.recoveryAction == ErrorRecoveryAction.CHECK_NETWORK || cached.isNotEmpty()
                     _uiState.update {
                         it.copy(
                             items = filtered.toImmutableList(),
                             isLoadingList = false,
-                            isOffline = true,
+                            isOffline = treatAsOffline,
                             error = if (cached.isNotEmpty()) null else err,
                         )
                     }

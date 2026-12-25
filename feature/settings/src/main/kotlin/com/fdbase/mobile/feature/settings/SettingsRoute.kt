@@ -111,29 +111,27 @@ fun SettingsScreen(
     ) {
         ToneTopBar(title = "设置")
 
+        state.feedbackMessage?.let { msg ->
+            ToneInlineBanner(
+                title = msg,
+                tone = ToneSemanticTone.Success,
+                modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space2),
+            )
+        }
+
+        state.error?.let { humanError ->
+            ToneHumanErrorView(
+                error = humanError,
+                onAction = onClearError,
+                modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space2),
+            )
+        }
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = spacing.space4, vertical = spacing.space4),
             verticalArrangement = Arrangement.spacedBy(spacing.space4),
         ) {
-            state.feedbackMessage?.let { msg ->
-                item(key = "settings_feedback") {
-                    ToneInlineBanner(
-                        title = msg,
-                        tone = ToneSemanticTone.Success,
-                    )
-                }
-            }
-
-            state.error?.let { humanError ->
-                item(key = "settings_error") {
-                    ToneHumanErrorView(
-                        error = humanError,
-                        onAction = onClearError,
-                    )
-                }
-            }
-
             // Active server & multi-server switcher (L0)
             item(key = "server_section") {
                 ToneCard(modifier = Modifier.fillMaxWidth()) {

@@ -194,14 +194,14 @@ private fun ApprovalsListScreen(
                 }
             }
 
-            if (state.items.isEmpty() && !state.isLoadingList) {
+            if (state.items.isEmpty() && !state.isLoadingList && state.error == null) {
                 item(key = "empty_approvals") {
                     ToneEmptyState(
                         title = if (state.filter == ApprovalFilter.PENDING) "暂无待处理审批" else "暂无相关审批记录",
                         description = "所有需要您确认的业务动作都会集中在这里。",
                     )
                 }
-            } else {
+            } else if (state.items.isNotEmpty()) {
                 items(
                     items = state.items,
                     key = { it.id },
@@ -314,39 +314,36 @@ private fun ApprovalDetailScreen(
             },
         )
 
+        state.feedbackMessage?.let { msg ->
+            ToneInlineBanner(
+                title = msg,
+                tone = ToneSemanticTone.Success,
+                modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space2),
+            )
+        }
+
+        if (state.isOffline) {
+            ToneInlineBanner(
+                title = "离线状态下仅支持只读查看",
+                message = "审批拍板操作需要实时联网确认。",
+                tone = ToneSemanticTone.Neutral,
+                modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space2),
+            )
+        }
+
+        state.error?.let { humanError ->
+            ToneHumanErrorView(
+                error = humanError,
+                onAction = onClearError,
+                modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space2),
+            )
+        }
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = spacing.space4, vertical = spacing.space4),
             verticalArrangement = Arrangement.spacedBy(spacing.space4),
         ) {
-            state.feedbackMessage?.let { msg ->
-                item(key = "feedback_banner") {
-                    ToneInlineBanner(
-                        title = msg,
-                        tone = ToneSemanticTone.Success,
-                    )
-                }
-            }
-
-            if (state.isOffline) {
-                item(key = "offline_detail_banner") {
-                    ToneInlineBanner(
-                        title = "离线状态下仅支持只读查看",
-                        message = "审批拍板操作需要实时联网确认。",
-                        tone = ToneSemanticTone.Neutral,
-                    )
-                }
-            }
-
-            state.error?.let { humanError ->
-                item(key = "detail_error") {
-                    ToneHumanErrorView(
-                        error = humanError,
-                        onAction = onClearError,
-                    )
-                }
-            }
-
             // Elevated ApprovalActionCard (single Primary「批准」+ Danger outline「拒绝」)
             item(key = "approval_action_card") {
                 ToneCard(

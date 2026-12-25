@@ -232,14 +232,14 @@ fun SpacesScreen(
                         }
                     }
 
-                    if (state.spaces.isEmpty() && !state.isLoading) {
+                    if (state.spaces.isEmpty() && !state.isLoading && state.error == null) {
                         item(key = "spaces_empty") {
                             ToneEmptyState(
                                 title = "暂无可访问的空间",
                                 description = "您加入的资料库与协作空间将显示在此处。",
                             )
                         }
-                    } else {
+                    } else if (state.spaces.isNotEmpty()) {
                         items(
                             items = state.spaces,
                             key = { it.id },
@@ -292,14 +292,14 @@ fun SpacesScreen(
                 }
 
                 SpacesPane.TREE -> {
-                    if (state.treeNodes.isEmpty() && !state.isLoading) {
+                    if (state.treeNodes.isEmpty() && !state.isLoading && state.error == null) {
                         item(key = "tree_empty") {
                             ToneEmptyState(
                                 title = "当前目录为空",
                                 description = "此目录下还没有文件或子目录。",
                             )
                         }
-                    } else {
+                    } else if (state.treeNodes.isNotEmpty()) {
                         items(
                             items = state.treeNodes,
                             key = { it.path },
@@ -399,14 +399,14 @@ fun SpacesScreen(
                 }
 
                 SpacesPane.SEARCH -> {
-                    if (state.searchHits.isEmpty() && !state.isSearching) {
+                    if (state.searchHits.isEmpty() && !state.isSearching && state.error == null) {
                         item(key = "search_empty") {
                             ToneEmptyState(
                                 title = "未找到匹配内容",
                                 description = "请尝试更换关键词后重新搜索。",
                             )
                         }
-                    } else {
+                    } else if (state.searchHits.isNotEmpty()) {
                         items(
                             items = state.searchHits,
                             key = { it.id },
@@ -426,7 +426,7 @@ fun SpacesScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (hit.snippet.isNotBlank()) {
+                                    if (hit.snippet.isNotBlank() && hit.snippet != hit.title) {
                                         ToneText(
                                             text = hit.snippet,
                                             color = colors.inkSecondary,
@@ -436,8 +436,9 @@ fun SpacesScreen(
                                         )
                                     }
                                     hit.path?.takeIf { it.isNotBlank() }?.let { p ->
+                                        val displayPath = if (hit.spaceSlug.isNotBlank()) "${hit.spaceSlug}/$p" else p
                                         ToneText(
-                                            text = p,
+                                            text = displayPath,
                                             color = colors.inkFaint,
                                             style = ToneTheme.typography.xs,
                                             maxLines = 1,

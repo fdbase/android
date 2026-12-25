@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import java.util.UUID
@@ -64,7 +65,21 @@ class ChatViewModel(
 
     fun loadMessages() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
+            val cachedTitle = if (_uiState.value.title == "对话") {
+                offlineCacheStore.readConversations(endpoint.serverId)
+                    .firstOrNull { it.id == conversationId }
+                    ?.title
+                    ?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    title = cachedTitle ?: it.title,
+                    isLoading = true,
+                    error = null,
+                )
+            }
             when (val result = apiClient.listMessages(endpoint, conversationId)) {
                 is AppResult.Success -> {
                     val messages = result.value
@@ -244,6 +259,18 @@ class ChatViewModel(
         }
         val event = frame.event.trim().lowercase()
         val payloadObj = parseJsonObject(frame.data)
+        // Real fdbased wraps SSE payloads in {"seq":N,"type":"...","data":{...,"payload":{...}}}
+        val dataObj = (payloadObj?.get("data") as? JsonObject) ?: payloadObj
+        val nestedPayload = dataObj?.get("payload") as? JsonObject
+
+        // Ignore replayed frames from older runs when tracking a specific active run
+        val activeRunId = _uiState.value.activeRunId
+        val frameRunId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
+        if (activeRunId != null && frameRunId != null && frameRunId != activeRunId &&
+            event !in FdbSseClient.TERMINAL_EVENTS
+        ) {
+            return
+        }
 
         when (event) {
             FdbSseClient.EVENT_AUTH_REVOKED,
@@ -268,10 +295,11 @@ class ChatViewModel(
             }
 
             "text_delta", "content_delta", "delta", "message_delta", "message" -> {
-                val delta = extractString(payloadObj, "delta", "text", "content")
+                val delta = extractString(dataObj, "delta", "text", "content")
+                    ?: extractString(payloadObj, "delta", "text", "content")
                     ?: frame.data.takeIf { !it.trim().startsWith("{") && it.isNotEmpty() }
                     ?: return
-                val runId = extractString(payloadObj, "run_id")
+                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
                 updateOrCreateStreamingAssistant(runId) { item ->
                     item.copy(
                         message = item.message.copy(
@@ -282,9 +310,30 @@ class ChatViewModel(
                 }
             }
 
+            "message.created" -> {
+                val msgObj = dataObj ?: return
+                val senderType = (extractString(msgObj, "role", "sender_type") ?: "").lowercase()
+                val content = extractString(msgObj, "content", "content_md") ?: return
+                if (senderType == "assistant" || senderType == "agent") {
+                    val runId = extractString(msgObj, "run_id")
+                    val serverMsgId = extractString(msgObj, "id")
+                    updateOrCreateStreamingAssistant(runId) { item ->
+                        item.copy(
+                            message = item.message.copy(
+                                id = serverMsgId ?: item.message.id,
+                                content = if (item.message.content.isBlank()) content else item.message.content,
+                                isStreaming = true,
+                            ),
+                        )
+                    }
+                }
+            }
+
             "thinking_delta", "reasoning_delta" -> {
-                val delta = extractString(payloadObj, "delta", "thinking", "text") ?: return
-                val runId = extractString(payloadObj, "run_id")
+                val delta = extractString(dataObj, "delta", "thinking", "text")
+                    ?: extractString(payloadObj, "delta", "thinking", "text")
+                    ?: return
+                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
                 updateOrCreateStreamingAssistant(runId) { item ->
                     item.copy(
                         message = item.message.copy(
@@ -296,13 +345,17 @@ class ChatViewModel(
             }
 
             "tool_start", "tool_call" -> {
-                val stepId = extractString(payloadObj, "step_id", "tool_call_id", "id")
+                val stepId = extractString(dataObj, "step_id", "tool_call_id", "id")
+                    ?: extractString(payloadObj, "step_id", "tool_call_id", "id")
                     ?: "tool_${UUID.randomUUID()}"
-                val toolName = extractString(payloadObj, "tool_name", "name") ?: "tool"
-                val humanSummary = extractString(payloadObj, "human_summary", "summary")
-                    ?: "查阅工作区资料"
-                val inputPreview = extractString(payloadObj, "input_preview", "arguments")
-                val runId = extractString(payloadObj, "run_id")
+                val toolName = extractString(dataObj, "tool_name", "name")
+                    ?: extractString(payloadObj, "tool_name", "name")
+                    ?: "tool"
+                val humanSummary = extractString(nestedPayload, "human_summary", "summary")
+                    ?: extractString(dataObj, "human_summary", "summary")
+                    ?: humanizeToolName(toolName)
+                val inputPreview = extractString(dataObj, "input_preview", "arguments")
+                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
                 val newStep = ChatToolStep(
                     id = stepId,
                     toolName = toolName,
@@ -327,18 +380,24 @@ class ChatViewModel(
             }
 
             "tool_end", "tool_result" -> {
-                val stepId = extractString(payloadObj, "step_id", "tool_call_id", "id")
-                val toolName = extractString(payloadObj, "tool_name", "name") ?: "tool"
-                val statusStr = extractString(payloadObj, "status")?.lowercase()
-                val status = if (statusStr == "failed" || statusStr == "error") {
+                val stepId = extractString(dataObj, "step_id", "tool_call_id", "id")
+                    ?: extractString(payloadObj, "step_id", "tool_call_id", "id")
+                val toolName = extractString(dataObj, "tool_name", "name")
+                    ?: extractString(payloadObj, "tool_name", "name")
+                    ?: "tool"
+                val isError = (nestedPayload?.get("is_error") as? JsonPrimitive)?.booleanOrNull == true
+                val statusStr = (extractString(nestedPayload, "status") ?: extractString(dataObj, "status"))?.lowercase()
+                val status = if (isError || statusStr == "failed" || statusStr == "error") {
                     ChatToolStepStatus.FAILED
                 } else {
                     ChatToolStepStatus.COMPLETED
                 }
-                val durationMs = extractLong(payloadObj, "duration_ms")
-                val outputPreview = extractString(payloadObj, "output_preview", "result")
-                val humanSummary = extractString(payloadObj, "human_summary", "summary")
-                val runId = extractString(payloadObj, "run_id")
+                val durationMs = extractLong(nestedPayload, "duration_ms") ?: extractLong(dataObj, "duration_ms")
+                val outputPreview = extractString(nestedPayload, "output_preview", "result")
+                    ?: extractString(dataObj, "output_preview", "result")
+                val humanSummary = extractString(nestedPayload, "human_summary", "summary")
+                    ?: extractString(dataObj, "human_summary", "summary")
+                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
 
                 updateOrCreateStreamingAssistant(runId) { item ->
                     val existing = item.message.toolSteps
@@ -362,7 +421,7 @@ class ChatViewModel(
                         existing + ChatToolStep(
                             id = stepId ?: "tool_${UUID.randomUUID()}",
                             toolName = toolName,
-                            humanSummary = humanSummary ?: "查阅工作区资料",
+                            humanSummary = humanSummary ?: humanizeToolName(toolName),
                             status = status,
                             durationMs = durationMs,
                             outputPreview = outputPreview,
@@ -378,17 +437,17 @@ class ChatViewModel(
             }
 
             "tone_ir", "ui_block" -> {
-                val docElement = payloadObj?.get("document") ?: payloadObj?.get("tone_ir") ?: payloadObj
+                val docElement = dataObj?.get("document") ?: dataObj?.get("tone_ir") ?: payloadObj?.get("document") ?: payloadObj?.get("tone_ir") ?: dataObj
                 val doc = docElement?.let { el ->
                     runCatching { json.decodeFromJsonElement(ToneIrDocument.serializer(), el) }.getOrNull()
                 } ?: return
-                val runId = extractString(payloadObj, "run_id")
+                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
                 updateOrCreateStreamingAssistant(runId) { item ->
                     item.copy(inlineToneIr = doc)
                 }
             }
 
-            "done", "run_completed", "message_end", "completed" -> {
+            "done", "run_completed", "run.completed", "message_end", "completed" -> {
                 finalizeStreamingAssistantMessage()
                 sseJob?.cancel()
                 sseJob = null
@@ -399,11 +458,11 @@ class ChatViewModel(
                 )
             }
 
-            "error", "run_failed" -> {
+            "error", "run_failed", "run.failed", "run.aborted" -> {
                 finalizeStreamingAssistantMessage()
                 sseJob?.cancel()
                 sseJob = null
-                val code = extractString(payloadObj, "code")
+                val code = extractString(dataObj, "code") ?: extractString(payloadObj, "code")
                 _uiState.update {
                     it.copy(
                         isStreaming = false,
@@ -418,6 +477,13 @@ class ChatViewModel(
                 }
             }
         }
+    }
+
+    private fun humanizeToolName(toolName: String): String = when (toolName.lowercase()) {
+        "kb_search", "search" -> "检索空间知识库"
+        "table_list", "table_query" -> "查阅空间数据表"
+        "file_read", "read_file" -> "查阅工作区文档"
+        else -> "查阅工作区资料"
     }
 
     private fun updateOrCreateStreamingAssistant(

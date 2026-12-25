@@ -212,6 +212,8 @@ data class SendMessageResult(
     val run: AgentRunSummary? = null,
     @SerialName("user_message")
     val userMessage: ChatMessage? = null,
+    @SerialName("last_seq")
+    val lastSeq: Long? = null,
 )
 
 @Serializable

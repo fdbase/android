@@ -5,7 +5,10 @@ import com.fdbase.mobile.core.common.ErrorLocale
 import com.fdbase.mobile.core.common.ErrorRecoveryAction
 import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalDecisionAction
+import com.fdbase.mobile.core.model.ApprovalRiskLevel
 import com.fdbase.mobile.core.model.ApprovalStatus
+import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.ChatToolStepStatus
 import com.fdbase.mobile.core.model.FileTreeNodeKind
 import com.fdbase.mobile.core.model.ServerCapabilities
 import com.fdbase.mobile.core.model.VersionSkewState
@@ -454,6 +457,202 @@ class OkHttpFdbaseApiClientTest {
         val decideReq = server.takeRequest()
         assertEquals("/api/v1/approvals/appr_7/decide", decideReq.target)
         assertEquals("idem-uuidv7-001", decideReq.headers["Idempotency-Key"])
+        val decideBody = decideReq.body?.utf8().orEmpty()
+        assertFalse(decideBody.contains("idempotency_key"), "idempotency_key must be sent as header only for Huma strict schema")
+    }
+
+    @Test
+    fun `live fdbased wire parity decodes sessions cookie auth, approvals object context, timeline, search rel_path, file rel_path, and agent messages`() = runTest {
+        vault.saveCredentials(
+            "srv-1",
+            ServerCredentials(bearerToken = "fdb_desktop_tok", sessionCookie = "sess_cookie_live"),
+        )
+
+        // 1. /auth/sessions (must prefer Cookie over Bearer and parse client_label/ip_addr/current)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "items": [
+                        {
+                          "id": "sess-1",
+                          "ip_addr": "127.0.0.1",
+                          "client_kind": "mobile",
+                          "client_label": "Android · Pixel",
+                          "current": true,
+                          "last_seen_at": "2026-12-25T08:32:29+08:00"
+                        }
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 2. /approvals (lowercase risk_level + object context_summary + payload)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "items": [
+                        {
+                          "id": "appr-live-1",
+                          "title": "Promote release",
+                          "risk_level": "medium",
+                          "status": "pending",
+                          "context_summary": {
+                            "title": "Promote release",
+                            "action": "deploy.release",
+                            "environment": "staging"
+                          },
+                          "payload": {
+                            "target": "staging",
+                            "change_id": "CHG-1"
+                          },
+                          "requested_by_name": "Lin Chen"
+                        }
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 3. /approvals/{id}/timeline (integer id, action instead of event, no approval_id)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "items": [
+                        {
+                          "id": 7,
+                          "action": "approval.created",
+                          "actor_type": "user",
+                          "actor_name": "Lin Chen",
+                          "detail": {"note": "Requested via CLI"},
+                          "created_at": "2026-12-25T08:32:14+08:00"
+                        }
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 4. /spaces/{slug}/file (rel_path instead of path)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "rel_path": "docs/architecture.md",
+                      "name": "architecture.md",
+                      "size_bytes": 220,
+                      "mime_type": "text/markdown; charset=utf-8",
+                      "content": "# Architecture"
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 5. /search (uri + meta.rel_path)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "items": [
+                        {
+                          "id": "doc-1",
+                          "title": "README.md",
+                          "snippet": "Welcome",
+                          "space_slug": "engineering",
+                          "uri": "fdb://engineering/vfs/file/doc-1",
+                          "route_hint": "/spaces/engineering?file=README.md",
+                          "meta": {"rel_path": "README.md"}
+                        }
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+        // 6. /conversations/{id}/messages (integer id, sender_type=agent, content_md, tool_meta)
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "application/json"),
+                body = """
+                    {
+                      "items": [
+                        {
+                          "id": 2,
+                          "conversation_id": "conv-live",
+                          "seq": 2,
+                          "sender_type": "agent",
+                          "content_md": "Summary ready",
+                          "tool_meta": {
+                            "tool_calls": [
+                              {
+                                "tool_call_id": "tc-1",
+                                "tool_name": "kb_search",
+                                "status": "ok",
+                                "summary": "Matched 2 docs"
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                """.trimIndent(),
+            ),
+        )
+
+        val sessionsRes = client.listAuthSessions(endpoint)
+        assertTrue(sessionsRes is AppResult.Success)
+        val session = (sessionsRes as AppResult.Success).value.single()
+        assertEquals("Android · Pixel", session.deviceName)
+        assertEquals("127.0.0.1", session.ipAddress)
+        assertTrue(session.isCurrent)
+
+        val approvalsRes = client.listApprovals(endpoint, status = "pending")
+        assertTrue(approvalsRes is AppResult.Success)
+        val approval = (approvalsRes as AppResult.Success).value.single()
+        assertEquals(ApprovalRiskLevel.L2, approval.riskLevel)
+        assertTrue(approval.contextSummary.contains("deploy.release"))
+        assertEquals("staging", approval.parameters["target"])
+
+        val timelineRes = client.fetchApprovalTimeline(endpoint, "appr-live-1")
+        assertTrue(timelineRes is AppResult.Success)
+        val tl = (timelineRes as AppResult.Success).value.single()
+        assertEquals("7", tl.id)
+        assertEquals("appr-live-1", tl.approvalId)
+        assertEquals("发起审批申请", tl.event)
+        assertEquals("Requested via CLI", tl.note)
+
+        val fileRes = client.fetchSpaceFile(endpoint, "engineering", "docs/architecture.md")
+        assertTrue(fileRes is AppResult.Success)
+        assertEquals("docs/architecture.md", (fileRes as AppResult.Success).value.path)
+
+        val searchRes = client.search(endpoint, query = "README")
+        assertTrue(searchRes is AppResult.Success)
+        val hit = (searchRes as AppResult.Success).value.single()
+        assertEquals("README.md", hit.path)
+        assertEquals("fdb://engineering/vfs/file/doc-1", hit.resourceUri)
+
+        val msgsRes = client.listMessages(endpoint, "conv-live")
+        assertTrue(msgsRes is AppResult.Success)
+        val msg = (msgsRes as AppResult.Success).value.single()
+        assertEquals("2", msg.id)
+        assertEquals(2L, msg.seq)
+        assertEquals(ChatMessageRole.ASSISTANT, msg.role)
+        assertEquals("Summary ready", msg.content)
+        assertEquals(1, msg.toolSteps.size)
+        assertEquals(ChatToolStepStatus.COMPLETED, msg.toolSteps.single().status)
+
+        val sessionsReq = server.takeRequest()
+        assertEquals("fdbase_session=sess_cookie_live", sessionsReq.headers["Cookie"])
+        assertNull(sessionsReq.headers["Authorization"])
     }
 }
 

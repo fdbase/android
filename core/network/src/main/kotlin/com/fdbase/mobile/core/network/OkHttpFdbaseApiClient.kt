@@ -6,10 +6,14 @@ import com.fdbase.mobile.core.common.ErrorLocale
 import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalItem
+import com.fdbase.mobile.core.model.ApprovalRiskLevel
+import com.fdbase.mobile.core.model.ApprovalStatus
 import com.fdbase.mobile.core.model.ApprovalTimelineEntry
 import com.fdbase.mobile.core.model.BrandConfig
 import com.fdbase.mobile.core.model.ChatMessage
 import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.ChatToolStep
+import com.fdbase.mobile.core.model.ChatToolStepStatus
 import com.fdbase.mobile.core.model.ConversationSummary
 import com.fdbase.mobile.core.model.DashboardOverview
 import com.fdbase.mobile.core.model.FileTreeNode
@@ -43,6 +47,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -237,7 +242,8 @@ class OkHttpFdbaseApiClient(
             endpoint = endpoint,
             pathSegments = listOf("api", "v1", "auth", "sessions"),
             method = "GET",
-            parser = { body, _ -> decodeItemsList(ActiveAuthSession.serializer(), body) },
+            preferSessionCookie = true,
+            parser = { body, _ -> decodeActiveAuthSessions(body) },
         )
 
     override suspend fun revokeAuthSession(
@@ -248,6 +254,7 @@ class OkHttpFdbaseApiClient(
             endpoint = endpoint,
             pathSegments = listOf("api", "v1", "auth", "sessions", sessionId),
             method = "DELETE",
+            preferSessionCookie = true,
             parser = { body, _ -> parseBooleanFlag(body, key = "deleted", default = true) },
         )
 
@@ -353,7 +360,7 @@ class OkHttpFdbaseApiClient(
             parser = { body, response ->
                 val ct = response.header("Content-Type").orEmpty()
                 if (ct.contains("json", ignoreCase = true) || body.trimStart().startsWith("{")) {
-                    decodeJson(SpaceFileContent.serializer(), body)
+                    decodeSpaceFileContent(body, requestedPath = path, response = response)
                 } else {
                     SpaceFileContent(
                         path = path,
@@ -381,7 +388,7 @@ class OkHttpFdbaseApiClient(
                 if (limit != null) put("limit", limit.toString())
             },
             method = "GET",
-            parser = { body, _ -> decodeItemsList(SearchHit.serializer(), body) },
+            parser = { body, _ -> decodeSearchHits(body) },
         )
 
     // --- Conversations ---
@@ -507,7 +514,7 @@ class OkHttpFdbaseApiClient(
                 if (offset != null) put("offset", offset.toString())
             },
             method = "GET",
-            parser = { body, _ -> decodeItemsList(ApprovalItem.serializer(), body) },
+            parser = { body, _ -> decodeApprovalItems(body) },
         )
 
     override suspend fun fetchApprovalCount(
@@ -534,7 +541,7 @@ class OkHttpFdbaseApiClient(
             endpoint = endpoint,
             pathSegments = listOf("api", "v1", "approvals", approvalId),
             method = "GET",
-            parser = { body, _ -> decodeJson(ApprovalItem.serializer(), body) },
+            parser = { body, _ -> decodeApprovalItem(body) },
         )
 
     override suspend fun fetchApprovalTimeline(
@@ -545,7 +552,7 @@ class OkHttpFdbaseApiClient(
             endpoint = endpoint,
             pathSegments = listOf("api", "v1", "approvals", approvalId, "timeline"),
             method = "GET",
-            parser = { body, _ -> decodeItemsList(ApprovalTimelineEntry.serializer(), body) },
+            parser = { body, _ -> decodeApprovalTimeline(body, fallbackApprovalId = approvalId) },
         )
 
     override suspend fun decideApproval(
@@ -555,13 +562,15 @@ class OkHttpFdbaseApiClient(
         idempotencyKey: String,
     ): AppResult<DecideApprovalResponse> {
         require(idempotencyKey.isNotBlank()) { "Idempotency-Key must not be blank for approval decisions" }
+        // Send Idempotency-Key strictly as an HTTP header (fdbased Huma schema rejects unknown body fields)
+        val wireDecision = decision.copy(idempotencyKey = null)
         return executeAuthenticated(
             endpoint = endpoint,
             pathSegments = listOf("api", "v1", "approvals", approvalId, "decide"),
             method = "POST",
-            bodyJson = json.encodeToString(ApprovalDecision.serializer(), decision),
+            bodyJson = json.encodeToString(ApprovalDecision.serializer(), wireDecision),
             extraHeaders = mapOf("Idempotency-Key" to idempotencyKey.trim()),
-            parser = { body, _ -> decodeJson(DecideApprovalResponse.serializer(), body) },
+            parser = { body, _ -> decodeDecideApprovalResponse(body) },
         )
     }
 
@@ -733,6 +742,7 @@ class OkHttpFdbaseApiClient(
         queryParams: Map<String, String> = emptyMap(),
         bodyJson: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
+        preferSessionCookie: Boolean = false,
         parser: (String, Response) -> T,
     ): AppResult<T> = withContext(ioDispatcher) {
         try {
@@ -748,6 +758,7 @@ class OkHttpFdbaseApiClient(
                     endpoint = endpoint,
                     includeOriginHeader = true,
                     extraHeaders = extraHeaders,
+                    preferSessionCookie = preferSessionCookie,
                 )
                 httpClient.newCall(request).execute().use { response ->
                     val status = response.code
@@ -789,6 +800,7 @@ class OkHttpFdbaseApiClient(
         endpoint: ServerEndpoint?,
         includeOriginHeader: Boolean,
         extraHeaders: Map<String, String>,
+        preferSessionCookie: Boolean = false,
     ): Request {
         val builder = Request.Builder()
             .url(url)
@@ -803,6 +815,8 @@ class OkHttpFdbaseApiClient(
             val bearer = credentials?.bearerToken?.trim()?.takeIf { it.isNotEmpty() }
             val cookie = credentials?.sessionCookie?.trim()?.takeIf { it.isNotEmpty() }
             when {
+                preferSessionCookie && cookie != null ->
+                    builder.header("Cookie", formatSessionCookieHeader(cookie))
                 bearer != null -> builder.header("Authorization", "Bearer $bearer")
                 cookie != null -> builder.header("Cookie", formatSessionCookieHeader(cookie))
             }
@@ -946,6 +960,252 @@ class OkHttpFdbaseApiClient(
         )
     }
 
+    private fun decodeActiveAuthSessions(raw: String): List<ActiveAuthSession> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["items"] ?: element["sessions"]) as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val id = obj["id"]?.asStringOrNull() ?: return@mapNotNull null
+            ActiveAuthSession(
+                id = id,
+                deviceName = obj["device_name"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: obj["client_label"]?.asStringOrNull()?.takeIf { it.isNotBlank() },
+                clientType = obj["client_type"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: obj["client_kind"]?.asStringOrNull()?.takeIf { it.isNotBlank() },
+                ipAddress = obj["ip_address"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: obj["ip_addr"]?.asStringOrNull()?.takeIf { it.isNotBlank() },
+                userAgent = obj["user_agent"]?.asStringOrNull(),
+                createdAt = obj["created_at"]?.asStringOrNull(),
+                lastSeenAt = obj["last_seen_at"]?.asStringOrNull(),
+                expiresAt = obj["expires_at"]?.asStringOrNull(),
+                isCurrent = obj["is_current"]?.asBooleanOrNull()
+                    ?: obj["current"]?.asBooleanOrNull()
+                    ?: false,
+            )
+        }
+    }
+
+    private fun decodeSpaceFileContent(
+        raw: String,
+        requestedPath: String,
+        response: Response,
+    ): SpaceFileContent {
+        val obj = json.parseToJsonElement(raw.trim()) as? JsonObject
+            ?: return decodeJson(SpaceFileContent.serializer(), raw)
+        val resolvedPath = obj["path"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: obj["rel_path"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: requestedPath
+        return SpaceFileContent(
+            path = resolvedPath,
+            name = obj["name"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: resolvedPath.substringAfterLast('/'),
+            content = obj["content"]?.asStringOrNull() ?: "",
+            mimeType = obj["mime_type"]?.asStringOrNull(),
+            sizeBytes = obj["size_bytes"]?.asLongOrNull() ?: 0L,
+            etag = obj["etag"]?.asStringOrNull() ?: response.header("ETag"),
+            updatedAt = obj["updated_at"]?.asStringOrNull(),
+        )
+    }
+
+    private fun decodeSearchHits(raw: String): List<SearchHit> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["items"] ?: element["entries"]) as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val id = obj["id"]?.asStringOrNull() ?: return@mapNotNull null
+            val title = obj["title"]?.asStringOrNull() ?: return@mapNotNull null
+            val meta = obj["meta"] as? JsonObject
+            val routeHint = obj["route_hint"]?.asStringOrNull()
+            val pathFromRouteHint = routeHint?.substringAfter("file=", missingDelimiterValue = "")
+                ?.substringBefore("&")
+                ?.takeIf { it.isNotBlank() }
+            val resolvedPath = obj["path"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: meta?.get("rel_path")?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: pathFromRouteHint
+            SearchHit(
+                id = id,
+                spaceSlug = obj["space_slug"]?.asStringOrNull() ?: "",
+                path = resolvedPath,
+                title = title,
+                snippet = obj["snippet"]?.asStringOrNull() ?: "",
+                resourceUri = obj["resource_uri"]?.asStringOrNull() ?: obj["uri"]?.asStringOrNull(),
+                score = obj["score"]?.asDoubleOrNull() ?: 0.0,
+                updatedAt = obj["updated_at"]?.asStringOrNull(),
+            )
+        }
+    }
+
+    private fun decodeApprovalItems(raw: String): List<ApprovalItem> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["items"] ?: element["entries"]) as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull { parseApprovalElement(it) }
+    }
+
+    private fun decodeApprovalItem(raw: String): ApprovalItem {
+        val element = json.parseToJsonElement(raw.trim())
+        return parseApprovalElement(element)
+            ?: throw IllegalStateException("Invalid approval payload")
+    }
+
+    private fun decodeDecideApprovalResponse(raw: String): DecideApprovalResponse {
+        val obj = json.parseToJsonElement(raw.trim()) as? JsonObject
+            ?: return DecideApprovalResponse()
+        val approval = obj["approval"]?.let { parseApprovalElement(it) }
+        val status = obj["status"]?.asStringOrNull()?.let(::parseApprovalStatus) ?: approval?.status
+        return DecideApprovalResponse(
+            id = obj["id"]?.asStringOrNull() ?: approval?.id,
+            status = status,
+            approval = approval,
+        )
+    }
+
+    private fun parseApprovalElement(element: JsonElement): ApprovalItem? {
+        val obj = element as? JsonObject ?: return null
+        val id = obj["id"]?.asStringOrNull() ?: return null
+        val title = obj["title"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+            ?: (obj["context_summary"] as? JsonObject)?.get("title")?.asStringOrNull()
+            ?: obj["action"]?.asStringOrNull()
+            ?: "待处理审批"
+        val contextSummary = parseApprovalContextSummary(obj["context_summary"], title)
+        val riskLevel = parseApprovalRiskLevel(obj["risk_level"]?.asStringOrNull())
+        val status = parseApprovalStatus(obj["status"]?.asStringOrNull()) ?: ApprovalStatus.PENDING
+        val scope = (obj["scope"] as? JsonArray)?.mapNotNull { it.asStringOrNull() }.orEmpty()
+        val parameters = parseStringMap(obj["parameters"] as? JsonObject)
+            .ifEmpty { parseStringMap(obj["payload"] as? JsonObject) }
+
+        return ApprovalItem(
+            id = id,
+            title = title,
+            contextSummary = contextSummary,
+            riskLevel = riskLevel,
+            status = status,
+            requestedByName = obj["requested_by_name"]?.asStringOrNull(),
+            spaceSlug = obj["space_slug"]?.asStringOrNull(),
+            actionUri = obj["action_uri"]?.asStringOrNull()
+                ?: (obj["context_summary"] as? JsonObject)?.get("action")?.asStringOrNull(),
+            scope = scope,
+            parameters = parameters,
+            createdAt = obj["created_at"]?.asStringOrNull(),
+            expiresAt = obj["expires_at"]?.asStringOrNull(),
+        )
+    }
+
+    private fun parseApprovalContextSummary(element: JsonElement?, title: String): String = when (element) {
+        is JsonPrimitive -> element.contentOrNull.orEmpty()
+        is JsonObject -> {
+            val summary = element["summary"]?.asStringOrNull()?.takeIf { it.isNotBlank() && it != title }
+                ?: element["description"]?.asStringOrNull()?.takeIf { it.isNotBlank() && it != title }
+            if (summary != null) {
+                summary
+            } else {
+                val extras = element.entries
+                    .filter { (k, v) -> k != "title" && k != "summary" && v is JsonPrimitive && !v.contentOrNull.isNullOrBlank() }
+                    .map { (k, v) -> "$k: ${v.asStringOrNull()}" }
+                if (extras.isNotEmpty()) {
+                    extras.joinToString(" · ")
+                } else {
+                    element["summary"]?.asStringOrNull().orEmpty()
+                }
+            }
+        }
+        else -> ""
+    }
+
+    private fun parseApprovalRiskLevel(raw: String?): ApprovalRiskLevel = when (raw?.trim()?.lowercase()) {
+        "l0", "low" -> ApprovalRiskLevel.L0
+        "l1" -> ApprovalRiskLevel.L1
+        "l2", "medium", "moderate" -> ApprovalRiskLevel.L2
+        "l3", "high", "critical" -> ApprovalRiskLevel.L3
+        else -> ApprovalRiskLevel.L2
+    }
+
+    private fun parseApprovalStatus(raw: String?): ApprovalStatus? = when (raw?.trim()?.lowercase()) {
+        "pending" -> ApprovalStatus.PENDING
+        "approved" -> ApprovalStatus.APPROVED
+        "rejected" -> ApprovalStatus.REJECTED
+        "cancelled", "canceled" -> ApprovalStatus.CANCELLED
+        "expired" -> ApprovalStatus.EXPIRED
+        else -> null
+    }
+
+    private fun parseStringMap(obj: JsonObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        return buildMap {
+            for ((k, v) in obj) {
+                val str = when (v) {
+                    is JsonPrimitive -> v.contentOrNull
+                    else -> v.toString()
+                }
+                if (!str.isNullOrBlank()) {
+                    put(k, str)
+                }
+            }
+        }
+    }
+
+    private fun decodeApprovalTimeline(raw: String, fallbackApprovalId: String): List<ApprovalTimelineEntry> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val element = json.parseToJsonElement(trimmed)
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> (element["items"] ?: element["entries"]) as? JsonArray ?: return emptyList()
+            else -> return emptyList()
+        }
+        return array.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val id = obj["id"]?.asStringOrNull() ?: return@mapNotNull null
+            val approvalId = obj["approval_id"]?.asStringOrNull() ?: fallbackApprovalId
+            val actorName = obj["actor_name"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: obj["actor_type"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: "系统"
+            val rawEvent = obj["event"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: obj["action"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: "updated"
+            val displayEvent = when (rawEvent.lowercase()) {
+                "approval.created" -> "发起审批申请"
+                "approval.approved" -> "已批准"
+                "approval.rejected" -> "已拒绝"
+                "approval.decided" -> "已完成审批"
+                "approval.hitl_resumed" -> "已恢复后续执行"
+                "approval.cancelled" -> "已撤销"
+                "approval.expired" -> "已过期"
+                else -> rawEvent
+            }
+            val detailObj = obj["detail"] as? JsonObject
+            val note = obj["note"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: detailObj?.get("note")?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: detailObj?.get("decision_note")?.asStringOrNull()?.takeIf { it.isNotBlank() }
+            val createdAt = obj["created_at"]?.asStringOrNull() ?: ""
+            ApprovalTimelineEntry(
+                id = id,
+                approvalId = approvalId,
+                actorName = actorName,
+                event = displayEvent,
+                note = note,
+                createdAt = createdAt,
+            )
+        }
+    }
+
     private fun decodeMessages(raw: String, fallbackConversationId: String): List<ChatMessage> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
@@ -962,17 +1222,22 @@ class OkHttpFdbaseApiClient(
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return SendMessageResult()
         val obj = json.parseToJsonElement(trimmed) as? JsonObject ?: return SendMessageResult()
-        val conversation = obj["conversation"]?.let {
+        val convObj = obj["conversation"] as? JsonObject
+        val conversation = convObj?.let {
             runCatching { json.decodeFromJsonElement(ConversationSummary.serializer(), it) }.getOrNull()
         }
         val run = obj["run"]?.let {
             runCatching { json.decodeFromJsonElement(AgentRunSummary.serializer(), it) }.getOrNull()
         }
         val userMsg = obj["user_message"]?.let { parseChatMessageElement(it, fallbackConversationId) }
+        val lastSeq = userMsg?.seq
+            ?: convObj?.get("last_seq")?.asLongOrNull()
+            ?: obj["last_seq"]?.asLongOrNull()
         return SendMessageResult(
             conversation = conversation,
             run = run,
             userMessage = userMsg,
+            lastSeq = lastSeq,
         )
     }
 
@@ -981,9 +1246,9 @@ class OkHttpFdbaseApiClient(
         fallbackConversationId: String,
     ): ChatMessage? {
         val obj = element as? JsonObject ?: return null
-        // Try direct model decode first if content is present and id is string/primitive
+        // Try direct model decode first if canonical fields (content + role) are present
         val direct = runCatching {
-            if (obj.containsKey("content") && obj["id"] is JsonPrimitive) {
+            if (obj.containsKey("content") && obj.containsKey("role") && obj["id"] is JsonPrimitive) {
                 json.decodeFromJsonElement(ChatMessage.serializer(), obj)
             } else {
                 null
@@ -993,9 +1258,9 @@ class OkHttpFdbaseApiClient(
 
         val id = obj["id"]?.asStringOrNull() ?: return null
         val convId = obj["conversation_id"]?.asStringOrNull() ?: fallbackConversationId
-        val roleStr = obj["role"]?.asStringOrNull()?.lowercase()
+        val roleStr = (obj["role"]?.asStringOrNull() ?: obj["sender_type"]?.asStringOrNull())?.lowercase()
         val role = when (roleStr) {
-            "assistant" -> ChatMessageRole.ASSISTANT
+            "assistant", "agent" -> ChatMessageRole.ASSISTANT
             "system" -> ChatMessageRole.SYSTEM
             "tool" -> ChatMessageRole.TOOL
             else -> ChatMessageRole.USER
@@ -1003,15 +1268,49 @@ class OkHttpFdbaseApiClient(
         val content = obj["content"]?.asStringOrNull()
             ?: obj["content_md"]?.asStringOrNull()
             ?: ""
+        val toolSteps = parseToolSteps(obj)
         return ChatMessage(
             id = id,
             conversationId = convId,
             role = role,
             content = content,
             thinking = obj["thinking"]?.asStringOrNull(),
+            toolSteps = toolSteps,
             createdAt = obj["created_at"]?.asStringOrNull(),
             runId = obj["run_id"]?.asStringOrNull(),
+            seq = obj["seq"]?.asLongOrNull(),
         )
+    }
+
+    private fun parseToolSteps(obj: JsonObject): List<ChatToolStep> {
+        val directSteps = obj["tool_steps"] as? JsonArray
+        if (directSteps != null) {
+            return runCatching {
+                json.decodeFromJsonElement(ListSerializer(ChatToolStep.serializer()), directSteps)
+            }.getOrDefault(emptyList())
+        }
+        val toolCalls = (obj["tool_meta"] as? JsonObject)?.get("tool_calls") as? JsonArray ?: return emptyList()
+        return toolCalls.mapIndexedNotNull { idx, item ->
+            val call = item as? JsonObject ?: return@mapIndexedNotNull null
+            val toolName = call["tool_name"]?.asStringOrNull() ?: "tool"
+            val id = call["tool_call_id"]?.asStringOrNull() ?: "tool_${idx + 1}"
+            val statusStr = call["status"]?.asStringOrNull()?.lowercase()
+            val status = when (statusStr) {
+                "failed", "error" -> ChatToolStepStatus.FAILED
+                "running", "pending" -> ChatToolStepStatus.RUNNING
+                else -> ChatToolStepStatus.COMPLETED
+            }
+            val summary = call["summary"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: call["human_summary"]?.asStringOrNull()?.takeIf { it.isNotBlank() }
+                ?: "查阅工作区资料"
+            ChatToolStep(
+                id = id,
+                toolName = toolName,
+                humanSummary = summary,
+                status = status,
+                durationMs = call["duration_ms"]?.asLongOrNull(),
+            )
+        }
     }
 
     private fun parseBooleanFlag(raw: String, key: String, default: Boolean): Boolean {
@@ -1030,6 +1329,9 @@ class OkHttpFdbaseApiClient(
 
     private fun JsonElement.asLongOrNull(): Long? =
         (this as? JsonPrimitive)?.longOrNull
+
+    private fun JsonElement.asDoubleOrNull(): Double? =
+        (this as? JsonPrimitive)?.doubleOrNull
 
     private class SingleFlightAuthGate {
         private val mutex = Mutex()

@@ -218,6 +218,80 @@ class ChatViewModelTest {
         assertEquals(1, api.stopCalls)
         assertFalse(vm.uiState.value.isStreaming)
     }
+
+    @Test
+    fun `enveloped fdbased SSE frames unwrap tool_start, tool_end, text_delta, ignore older run_id, and finalize on run dot completed`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient()
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_live",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.loadMessages()
+        advanceUntilIdle()
+        vm.startSseStream(runId = "run_live_1")
+        advanceUntilIdle()
+
+        // Replayed terminal frame from a prior run must be ignored
+        sseFlow.emit(
+            SseFrame(
+                id = "5",
+                event = "run.completed",
+                seq = 5L,
+                data = """{"seq":5,"type":"run.completed","data":{"run_id":"run_older_0","message_id":2}}""",
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isStreaming)
+
+        sseFlow.emit(
+            SseFrame(
+                id = "6",
+                event = "tool_start",
+                seq = 6L,
+                data = """{"seq":6,"type":"tool_start","data":{"run_id":"run_live_1","tool_call_id":"tc_kb","tool_name":"kb_search","payload":{"query":"status"}}}""",
+            ),
+        )
+        sseFlow.emit(
+            SseFrame(
+                id = "7",
+                event = "tool_end",
+                seq = 7L,
+                data = """{"seq":7,"type":"tool_end","data":{"run_id":"run_live_1","tool_call_id":"tc_kb","tool_name":"kb_search","payload":{"duration_ms":12,"status":"ok","is_error":false,"summary":"Matched 1 document"}}}""",
+            ),
+        )
+        sseFlow.emit(
+            SseFrame(
+                id = "8",
+                event = "text_delta",
+                seq = 8L,
+                data = """{"seq":8,"type":"text_delta","data":{"run_id":"run_live_1","delta":"Everything is green."}}""",
+            ),
+        )
+        sseFlow.emit(
+            SseFrame(
+                id = "9",
+                event = "run.completed",
+                seq = 9L,
+                data = """{"seq":9,"type":"run.completed","data":{"run_id":"run_live_1","message_id":9}}""",
+            ),
+        )
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertFalse(state.isStreaming)
+        val assistant = state.messages.last().message
+        assertEquals(ChatMessageRole.ASSISTANT, assistant.role)
+        assertEquals("Everything is green.", assistant.content)
+        assertEquals(1, assistant.toolSteps.size)
+        assertEquals(ChatToolStepStatus.COMPLETED, assistant.toolSteps.single().status)
+        assertEquals(12L, assistant.toolSteps.single().durationMs)
+        assertEquals("Matched 1 document", assistant.toolSteps.single().humanSummary)
+    }
 }
 
 private class FakeChatCacheStore : OfflineCacheStore {

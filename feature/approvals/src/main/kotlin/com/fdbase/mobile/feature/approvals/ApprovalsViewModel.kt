@@ -1,0 +1,318 @@
+package com.fdbase.mobile.feature.approvals
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.common.HumanError
+import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.model.ApprovalDecision
+import com.fdbase.mobile.core.model.ApprovalDecisionAction
+import com.fdbase.mobile.core.model.ApprovalRiskLevel
+import com.fdbase.mobile.core.model.ApprovalStatus
+import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.ServerEndpoint
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+class ApprovalsViewModel(
+    private val endpoint: ServerEndpoint,
+    private val apiClient: FdbaseApiClient,
+    private val offlineCacheStore: OfflineCacheStore,
+    private val idempotencyKeyGenerator: () -> String = { UUID.randomUUID().toString() },
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(ApprovalsUiState())
+    val uiState: StateFlow<ApprovalsUiState> = _uiState.asStateFlow()
+
+    private val _effects = Channel<ApprovalsEffect>(Channel.BUFFERED)
+    val effects: Flow<ApprovalsEffect> = _effects.receiveAsFlow()
+
+    fun loadApprovals(filter: ApprovalFilter = _uiState.value.filter) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    filter = filter,
+                    isLoadingList = true,
+                    error = null,
+                )
+            }
+            when (val result = apiClient.listApprovals(endpoint, status = filter.wireStatus)) {
+                is AppResult.Success -> {
+                    val items = result.value
+                    if (filter == ApprovalFilter.PENDING || filter == ApprovalFilter.ALL) {
+                        offlineCacheStore.cacheApprovals(endpoint.serverId, items)
+                    }
+                    val pendingCount = if (filter == ApprovalFilter.PENDING) {
+                        items.size
+                    } else {
+                        items.count { it.status == ApprovalStatus.PENDING }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            items = items.toImmutableList(),
+                            isLoadingList = false,
+                            isOffline = false,
+                            error = null,
+                        )
+                    }
+                    if (filter == ApprovalFilter.PENDING || filter == ApprovalFilter.ALL) {
+                        _effects.send(ApprovalsEffect.PendingCountChanged(pendingCount))
+                    }
+                }
+
+                is AppResult.Failure -> {
+                    val err = result.error
+                    if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                        _uiState.update { it.copy(isLoadingList = false, error = err) }
+                        _effects.send(ApprovalsEffect.SessionExpired)
+                        return@launch
+                    }
+                    val cached = offlineCacheStore.readApprovals(endpoint.serverId)
+                    val filtered = when (filter) {
+                        ApprovalFilter.PENDING -> cached.filter { it.status == ApprovalStatus.PENDING }
+                        ApprovalFilter.APPROVED -> cached.filter { it.status == ApprovalStatus.APPROVED }
+                        ApprovalFilter.REJECTED -> cached.filter { it.status == ApprovalStatus.REJECTED }
+                        ApprovalFilter.ALL -> cached
+                    }
+                    _uiState.update {
+                        it.copy(
+                            items = filtered.toImmutableList(),
+                            isLoadingList = false,
+                            isOffline = true,
+                            error = if (cached.isNotEmpty()) null else err,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectFilter(filter: ApprovalFilter) {
+        if (filter == _uiState.value.filter && _uiState.value.items.isNotEmpty()) return
+        loadApprovals(filter)
+    }
+
+    fun openApprovalDetail(approvalId: String) {
+        viewModelScope.launch {
+            val cachedItem = _uiState.value.items.firstOrNull { it.id == approvalId }
+            _uiState.update {
+                it.copy(
+                    selectedApproval = cachedItem ?: it.selectedApproval,
+                    timeline = persistentListOf(),
+                    decisionNote = "",
+                    isLoadingDetail = true,
+                    feedbackMessage = null,
+                    error = null,
+                )
+            }
+
+            val (detailResult, timelineResult) = coroutineScope {
+                val detailDeferred = async { apiClient.fetchApproval(endpoint, approvalId) }
+                val timelineDeferred = async { apiClient.fetchApprovalTimeline(endpoint, approvalId) }
+                detailDeferred.await() to timelineDeferred.await()
+            }
+
+            when (detailResult) {
+                is AppResult.Success -> {
+                    val timeline = timelineResult.getOrNull().orEmpty()
+                    _uiState.update {
+                        it.copy(
+                            selectedApproval = detailResult.value,
+                            timeline = timeline.toImmutableList(),
+                            isLoadingDetail = false,
+                            isOffline = false,
+                            error = null,
+                        )
+                    }
+                }
+
+                is AppResult.Failure -> {
+                    val err = detailResult.error
+                    if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                        _uiState.update { it.copy(isLoadingDetail = false, error = err) }
+                        _effects.send(ApprovalsEffect.SessionExpired)
+                        return@launch
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingDetail = false,
+                            isOffline = cachedItem != null,
+                            error = if (cachedItem != null) null else err,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeDetail() {
+        _uiState.update {
+            it.copy(
+                selectedApproval = null,
+                timeline = persistentListOf(),
+                decisionNote = "",
+                feedbackMessage = null,
+                error = null,
+            )
+        }
+    }
+
+    fun onDecisionNoteChanged(note: String) {
+        _uiState.update { it.copy(decisionNote = note, error = null) }
+    }
+
+    fun setBiometricConfirmationEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(requireBiometricConfirmation = enabled) }
+    }
+
+    fun requestDecision(action: ApprovalDecisionAction) {
+        val state = _uiState.value
+        val approval = state.selectedApproval ?: return
+        if (state.isSubmittingDecision) return
+
+        // Strict RED-02 / Outbox rule: approvals MUST NEVER be blind-written offline!
+        if (state.isOffline) {
+            _uiState.update {
+                it.copy(
+                    error = HumanError(
+                        title = "离线状态下无法审批拍板",
+                        message = "为保障决策一致性与审计安全，审批操作需在联网状态下完成。",
+                        recoveryAction = ErrorRecoveryAction.CHECK_NETWORK,
+                    ),
+                )
+            }
+            return
+        }
+
+        if (approval.status != ApprovalStatus.PENDING) {
+            return
+        }
+
+        val needsBiometric = state.requireBiometricConfirmation || approval.riskLevel == ApprovalRiskLevel.L3
+        if (needsBiometric) {
+            val actionLabel = if (action == ApprovalDecisionAction.APPROVE) "批准" else "拒绝"
+            viewModelScope.launch {
+                _effects.send(
+                    ApprovalsEffect.RequestBiometricConfirmation(
+                        approvalId = approval.id,
+                        action = action,
+                        title = "确认${actionLabel}此项审批",
+                        subtitle = approval.title,
+                    ),
+                )
+            }
+            return
+        }
+
+        submitDecision(action)
+    }
+
+    fun onBiometricVerificationResult(
+        action: ApprovalDecisionAction,
+        succeeded: Boolean,
+    ) {
+        if (succeeded) {
+            submitDecision(action)
+        }
+    }
+
+    fun submitDecision(action: ApprovalDecisionAction) {
+        val state = _uiState.value
+        val approval = state.selectedApproval ?: return
+        if (state.isOffline || state.isSubmittingDecision) return
+
+        val idempotencyKey = idempotencyKeyGenerator()
+        val note = state.decisionNote.trim().takeIf { it.isNotEmpty() }
+        val decision = ApprovalDecision(
+            decision = action,
+            note = note,
+            reason = if (action == ApprovalDecisionAction.REJECT) note else null,
+            idempotencyKey = idempotencyKey,
+        )
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSubmittingDecision = true, error = null, feedbackMessage = null) }
+            val result = apiClient.decideApproval(
+                endpoint = endpoint,
+                approvalId = approval.id,
+                decision = decision,
+                idempotencyKey = idempotencyKey,
+            )
+            when (result) {
+                is AppResult.Success -> {
+                    val newStatus = result.value.approval?.status
+                        ?: result.value.status
+                        ?: if (action == ApprovalDecisionAction.APPROVE) {
+                            ApprovalStatus.APPROVED
+                        } else {
+                            ApprovalStatus.REJECTED
+                        }
+                    val updatedApproval = result.value.approval ?: approval.copy(status = newStatus)
+                    val refreshedTimeline = apiClient.fetchApprovalTimeline(endpoint, approval.id)
+                        .getOrNull()
+                        ?: _uiState.value.timeline
+                    val updatedList = _uiState.value.items.map { item ->
+                        if (item.id == approval.id) updatedApproval else item
+                    }.let { list ->
+                        if (_uiState.value.filter == ApprovalFilter.PENDING) {
+                            list.filter { it.status == ApprovalStatus.PENDING }
+                        } else {
+                            list
+                        }
+                    }
+                    offlineCacheStore.cacheApprovals(endpoint.serverId, updatedList)
+                    val pendingCount = updatedList.count { it.status == ApprovalStatus.PENDING }
+                    val feedback = if (action == ApprovalDecisionAction.APPROVE) {
+                        "已批准该项申请"
+                    } else {
+                        "已拒绝该项申请"
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            items = updatedList.toImmutableList(),
+                            selectedApproval = updatedApproval,
+                            timeline = refreshedTimeline.toImmutableList(),
+                            decisionNote = "",
+                            isSubmittingDecision = false,
+                            feedbackMessage = feedback,
+                            error = null,
+                        )
+                    }
+                    _effects.send(ApprovalsEffect.PendingCountChanged(pendingCount))
+                }
+
+                is AppResult.Failure -> {
+                    val err = result.error
+                    if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                        _uiState.update { it.copy(isSubmittingDecision = false, error = err) }
+                        _effects.send(ApprovalsEffect.SessionExpired)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isSubmittingDecision = false,
+                                error = err,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(error = null) }
+    }
+}

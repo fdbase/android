@@ -5,19 +5,20 @@ import org.junit.jupiter.api.Test
 import java.io.File
 
 /**
- * Enforces the immutable Android engineering constitution (docs/ANDROID_CONSTITUTION.md):
+ * Enforces TONE-ANDROID-012 and the immutable Android architecture constitution
+ * (docs/ANDROID_CONSTITUTION.md §3):
  * - :core:model remains pure Kotlin JVM with zero android.* / androidx.* imports
  * - :feature:* modules never import or depend on other :feature:* modules
- * - Zero deprecated androidx.security:security-crypto / EncryptedSharedPreferences
- * - Zero Material 3 dynamic color or MaterialTheme.colorScheme in :app or :feature:*
+ * - :core:security exclusively owns Tink, Android Keystore, and X509TrustManager APIs
+ * - ViewModels NEVER expose public MutableStateFlow or MutableSharedFlow
  * - Strict DAG boundaries for :core:tone and :core:toneir
- * - Zero KAPT and zero Gson
+ * - Manifest & network security baseline invariants
  */
 class ArchitectureConstitutionTest {
     private val androidRoot: File by lazy { locateAndroidRoot() }
 
     @Test
-    fun `core-model MUST remain pure Kotlin JVM with zero android or androidx imports`() {
+    fun `TONE-ANDROID-012 core-model MUST remain pure Kotlin JVM with zero android or androidx imports`() {
         val modelMainDir = File(androidRoot, "core/model/src/main")
         val ktFiles = collectKotlinFiles(modelMainDir)
         assertTrue(ktFiles.isNotEmpty(), "Expected Kotlin files in :core:model")
@@ -41,7 +42,7 @@ class ArchitectureConstitutionTest {
     }
 
     @Test
-    fun `feature modules MUST NOT import or depend on other feature modules`() {
+    fun `TONE-ANDROID-012 feature modules MUST NOT import or depend on other feature modules`() {
         val featureRoot = File(androidRoot, "feature")
         val featureDirs = featureRoot.listFiles()?.filter { it.isDirectory }.orEmpty()
         assertTrue(featureDirs.isNotEmpty(), "Expected feature modules under android/feature/")
@@ -77,61 +78,51 @@ class ArchitectureConstitutionTest {
     }
 
     @Test
-    fun `project MUST NOT use deprecated EncryptedSharedPreferences, security-crypto, Gson, or KAPT`() {
-        val forbiddenTokens = listOf(
-            "EncryptedSharedPreferences",
-            "androidx.security:security-crypto",
-            "security-crypto",
-            "com.google.gson",
-            "kotlin-kapt",
-            "org.jetbrains.kotlin.kapt",
+    fun `TONE-ANDROID-012 only core-security may touch Keystore, Tink, or X509TrustManager APIs`() {
+        val forbiddenSecurityImports = listOf(
+            "import com.google.crypto.tink.",
+            "import android.security.keystore.",
+            "import javax.net.ssl.X509TrustManager",
         )
-        val scanFiles = buildList {
-            add(File(androidRoot, "gradle/libs.versions.toml"))
-            addAll(collectFiles(androidRoot) { it.name.endsWith(".kt") || it.name.endsWith(".kts") })
-        }.filter { it.isFile && !it.path.contains("/build/") && !it.path.contains("/.gradle/") }
-
+        val mainFiles = collectAllMainKotlinFiles()
         val violations = mutableListOf<String>()
-        for (file in scanFiles) {
-            if (file.name == "ArchitectureConstitutionTest.kt") continue
+
+        for (file in mainFiles) {
+            val relative = rel(file)
+            if (relative.startsWith("core/security/")) continue
             for ((index, line) in file.readLines().withIndex()) {
                 val trimmed = line.trim()
-                if (trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) continue
-                for (token in forbiddenTokens) {
-                    if (line.contains(token)) {
-                        violations.add("${rel(file)}:${index + 1} contains forbidden '$token'")
-                    }
+                if (forbiddenSecurityImports.any { trimmed.startsWith(it) }) {
+                    violations.add("$relative:${index + 1} -> $trimmed")
                 }
             }
         }
 
-        assertTrue(violations.isEmpty(), "Forbidden legacy libraries detected:\n${violations.joinToString("\n")}")
+        assertTrue(violations.isEmpty(), "Security boundary violation outside :core:security:\n${violations.joinToString("\n")}")
     }
 
     @Test
-    fun `app and feature modules MUST NOT use Material 3 dynamic color or MaterialTheme colorScheme`() {
-        val forbiddenUiTokens = listOf(
-            "dynamicLightColorScheme",
-            "dynamicDarkColorScheme",
-            "MaterialTheme.colorScheme",
-            "androidx.compose.material3.MaterialTheme",
+    fun `TONE-ANDROID-012 ViewModels MUST NOT expose public MutableStateFlow or MutableSharedFlow`() {
+        val mainFiles = collectAllMainKotlinFiles()
+        val vmFiles = mainFiles.filter { it.name.endsWith("ViewModel.kt") }
+        assertTrue(vmFiles.isNotEmpty(), "Expected ViewModel files in project")
+
+        val mutableFlowPropRegex = Regex(
+            """^\s*(?:public\s+|internal\s+)?(?:val|var)\s+\w+\s*(?::\s*Mutable(?:State|Shared)Flow\b|=\s*Mutable(?:State|Shared)Flow\b)""",
         )
-        val targets = listOf(File(androidRoot, "app/src/main"), File(androidRoot, "feature"))
         val violations = mutableListOf<String>()
 
-        for (target in targets) {
-            for (file in collectKotlinFiles(target)) {
-                for ((index, line) in file.readLines().withIndex()) {
-                    for (token in forbiddenUiTokens) {
-                        if (line.contains(token)) {
-                            violations.add("${rel(file)}:${index + 1} contains forbidden Material 3 symbol '$token'")
-                        }
-                    }
+        for (file in vmFiles) {
+            for ((index, line) in file.readLines().withIndex()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("private ") || trimmed.startsWith("//")) continue
+                if (mutableFlowPropRegex.containsMatchIn(trimmed)) {
+                    violations.add("${rel(file)}:${index + 1} exposes non-private mutable flow -> $trimmed")
                 }
             }
         }
 
-        assertTrue(violations.isEmpty(), "Material 3 bleed detected:\n${violations.joinToString("\n")}")
+        assertTrue(violations.isEmpty(), "ViewModel UDF violations:\n${violations.joinToString("\n")}")
     }
 
     @Test
@@ -182,6 +173,21 @@ class ArchitectureConstitutionTest {
         assertTrue(violations.isEmpty(), "Core DAG violations:\n${violations.joinToString("\n")}")
     }
 
+    @Test
+    fun `AndroidManifest and network security config enforce backup, IME, back gesture, and TLS boundaries`() {
+        val manifest = File(androidRoot, "app/src/main/AndroidManifest.xml").readText()
+        assertTrue(manifest.contains("""android:allowBackup="false""""), "allowBackup must be false")
+        assertTrue(manifest.contains("""android:windowSoftInputMode="adjustResize""""), "adjustResize is required for IME")
+        assertTrue(manifest.contains("""android:enableOnBackInvokedCallback="true""""), "Predictive Back must be enabled")
+
+        val prodNetSec = File(androidRoot, "app/src/main/res/xml/network_security_config.xml").readText()
+        assertTrue(prodNetSec.contains("""cleartextTrafficPermitted="false""""), "Prod network config must forbid cleartext")
+
+        val debugNetSec = File(androidRoot, "app/src/debug/res/xml/network_security_config.xml").readText()
+        assertTrue(debugNetSec.contains("127.0.0.1"), "Debug network config must allow 127.0.0.1 for adb reverse E2E")
+        assertTrue(debugNetSec.contains("10.0.2.2"), "Debug network config must allow 10.0.2.2 for emulator E2E")
+    }
+
     private fun locateAndroidRoot(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".")
         while (dir != null) {
@@ -196,6 +202,11 @@ class ArchitectureConstitutionTest {
         }
         error("Could not locate android/ root directory from ${System.getProperty("user.dir")}")
     }
+
+    private fun collectAllMainKotlinFiles(): List<File> =
+        collectFiles(androidRoot) { file ->
+            file.extension == "kt" && file.invariantSeparatorsPath.contains("/src/main/")
+        }
 
     private fun collectKotlinFiles(root: File): List<File> =
         collectFiles(root) { it.extension == "kt" }

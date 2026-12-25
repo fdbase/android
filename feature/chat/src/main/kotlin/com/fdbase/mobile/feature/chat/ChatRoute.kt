@@ -1,34 +1,390 @@
 package com.fdbase.mobile.feature.chat
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.ChatToolStepStatus
+import com.fdbase.mobile.core.tone.ToneBadge
+import com.fdbase.mobile.core.tone.ToneButton
+import com.fdbase.mobile.core.tone.ToneButtonVariant
+import com.fdbase.mobile.core.tone.ToneDivider
+import com.fdbase.mobile.core.tone.ToneEmptyState
+import com.fdbase.mobile.core.tone.ToneIconButton
+import com.fdbase.mobile.core.tone.ToneInlineBanner
+import com.fdbase.mobile.core.tone.ToneL2Disclosure
+import com.fdbase.mobile.core.tone.ToneSemanticTone
+import com.fdbase.mobile.core.tone.ToneSpinner
+import com.fdbase.mobile.core.tone.ToneSurface
+import com.fdbase.mobile.core.tone.ToneText
+import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
-import com.fdbase.mobile.core.tone.tokens.ToneTokens
+import com.fdbase.mobile.core.tone.ToneTopBar
+import com.fdbase.mobile.core.tone.tabularNums
+import com.fdbase.mobile.core.toneir.ToneHumanErrorView
+import com.fdbase.mobile.core.toneir.ToneIrCallbacks
+import com.fdbase.mobile.core.toneir.ToneIrDocumentRenderer
 
 @Composable
 fun ChatRoute(
-    conversationId: String? = null,
+    viewModel: ChatViewModel,
+    onNavigateBack: () -> Unit,
+    onSessionRevoked: () -> Unit,
+    onOpenDeepLink: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(viewModel) {
+        viewModel.loadMessages()
+    }
+
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.effects.collect { effect ->
+                when (effect) {
+                    ChatEffect.SessionRevoked -> onSessionRevoked()
+                    is ChatEffect.OpenDeepLink -> onOpenDeepLink(effect.uri)
+                }
+            }
+        }
+    }
+
+    ChatScreen(
+        state = state,
+        onNavigateBack = onNavigateBack,
+        onComposerChanged = viewModel::onComposerInputChanged,
+        onSendMessage = viewModel::sendMessage,
+        onStopRun = viewModel::stopRun,
+        onRetry = viewModel::loadMessages,
+        onOpenDeepLink = viewModel::onOpenDeepLink,
+        modifier = modifier,
+    )
+}
+
+@Composable
+fun ChatScreen(
+    state: ChatUiState,
+    onNavigateBack: () -> Unit,
+    onComposerChanged: (String) -> Unit,
+    onSendMessage: () -> Unit,
+    onStopRun: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenDeepLink: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = ToneTheme.colors
-    Box(
+    val spacing = ToneTheme.spacing
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(state.messages.size) {
+        if (state.messages.isNotEmpty()) {
+            listState.animateScrollToItem(state.messages.lastIndex)
+        }
+    }
+
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(colors.bg),
-        contentAlignment = Alignment.Center,
     ) {
-        BasicText(
-            text = conversationId ?: "Chat",
-            style = TextStyle(
-                color = colors.ink,
-                fontSize = ToneTokens.Typography.lg.fontSize,
-            ),
+        ToneTopBar(
+            title = state.title,
+            navigationIcon = {
+                ToneIconButton(
+                    onClick = onNavigateBack,
+                    contentDescription = "返回对话列表",
+                ) {
+                    ToneText(text = "←", style = ToneTheme.typography.lg)
+                }
+            },
+            actions = {
+                if (state.isStreaming) {
+                    ToneButton(
+                        label = "停止生成",
+                        onClick = onStopRun,
+                        variant = ToneButtonVariant.Secondary,
+                        modifier = Modifier.semantics { testTag = "chat_stop_btn" },
+                    )
+                }
+            },
         )
+
+        if (state.isOffline) {
+            ToneInlineBanner(
+                title = "当前处于离线模式",
+                message = "可浏览已缓存的历史消息，恢复联网后可继续发送对话。",
+                tone = ToneSemanticTone.Neutral,
+                actionLabel = "重试",
+                onAction = onRetry,
+                modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space2),
+            )
+        }
+
+        state.error?.let { humanError ->
+            ToneHumanErrorView(
+                error = humanError,
+                onAction = onRetry,
+                modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space2),
+            )
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(
+                horizontal = spacing.space4,
+                vertical = spacing.space4,
+            ),
+            verticalArrangement = Arrangement.spacedBy(spacing.space4),
+        ) {
+            if (state.messages.isEmpty() && !state.isLoading) {
+                item(key = "chat_empty", contentType = "empty") {
+                    ToneEmptyState(
+                        title = "开始新的协作对话",
+                        description = "直接输入问题或指令，助手会结合工作区资料给出回答。",
+                    )
+                }
+            } else {
+                items(
+                    items = state.messages,
+                    key = { it.message.id },
+                    contentType = { it.message.role.name },
+                ) { item ->
+                    ChatMessageItemView(
+                        item = item,
+                        onOpenDeepLink = onOpenDeepLink,
+                    )
+                }
+            }
+        }
+
+        // Composer bar with unified navigation bar + IME insets (never double padding)
+        ToneDivider()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.bgSurface)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = spacing.space3, vertical = spacing.space2),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+        ) {
+            ToneTextField(
+                value = state.composerInput,
+                onValueChange = onComposerChanged,
+                placeholder = "输入消息…",
+                singleLine = false,
+                maxLines = 4,
+                enabled = !state.isOffline && !state.sessionRevoked,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                onSubmit = {
+                    if (state.canSend) onSendMessage()
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { testTag = "chat_input" },
+            )
+
+            if (state.isStreaming) {
+                ToneButton(
+                    label = "停止",
+                    onClick = onStopRun,
+                    variant = ToneButtonVariant.Secondary,
+                )
+            } else {
+                ToneButton(
+                    label = "发送",
+                    onClick = onSendMessage,
+                    variant = ToneButtonVariant.Primary,
+                    enabled = state.canSend,
+                    loading = state.isSending,
+                    modifier = Modifier.semantics { testTag = "chat_send_btn" },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageItemView(
+    item: ChatMessageUiItem,
+    onOpenDeepLink: (String) -> Unit,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+    val msg = item.message
+    val isUser = msg.role == ChatMessageRole.USER
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(spacing.space2),
+    ) {
+        if (isUser) {
+            ToneSurface(
+                color = colors.bgRecessed,
+                contentColor = colors.ink,
+                shape = ToneTheme.shapes.lg,
+                border = BorderStroke(1.dp, colors.border),
+                modifier = Modifier.fillMaxWidth(0.86f),
+            ) {
+                ToneText(
+                    text = msg.content,
+                    color = colors.ink,
+                    style = ToneTheme.typography.base,
+                    modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space3),
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(spacing.space2),
+            ) {
+                // Aggregated L0 human summary for tool steps + L2 engineering disclosure
+                val l0Summary = item.l0ToolSummary
+                if (l0Summary != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                    ) {
+                        if (msg.isStreaming && msg.toolSteps.any { it.status == ChatToolStepStatus.RUNNING }) {
+                            ToneSpinner(size = spacing.space3, contentDescription = "正在查阅资料")
+                        }
+                        ToneBadge(
+                            label = l0Summary,
+                            tone = ToneSemanticTone.Neutral,
+                            tabular = true,
+                        )
+                    }
+
+                    ToneL2Disclosure(title = "查看执行过程") {
+                        msg.toolSteps.forEach { step ->
+                            Column(verticalArrangement = Arrangement.spacedBy(spacing.space1)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    ToneText(
+                                        text = step.humanSummary,
+                                        color = colors.inkSecondary,
+                                        style = ToneTheme.typography.sm,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    val duration = step.durationMs
+                                    if (duration != null) {
+                                        Spacer(modifier = Modifier.width(spacing.space2))
+                                        ToneText(
+                                            text = "${duration}ms",
+                                            color = colors.inkFaint,
+                                            style = ToneTheme.typography.xs.tabularNums(),
+                                        )
+                                    }
+                                }
+                                ToneText(
+                                    text = "${step.toolName} (${step.status.name.lowercase()})",
+                                    color = colors.inkMuted,
+                                    style = ToneTheme.typography.code,
+                                )
+                                step.outputPreview?.takeIf { it.isNotBlank() }?.let { out ->
+                                    ToneText(
+                                        text = out,
+                                        color = colors.inkMuted,
+                                        style = ToneTheme.typography.code,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!msg.thinking.isNullOrBlank()) {
+                    ToneL2Disclosure(title = "查看思考过程") {
+                        ToneText(
+                            text = msg.thinking.orEmpty(),
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.caption,
+                        )
+                    }
+                }
+
+                if (msg.content.isNotEmpty() || msg.isStreaming) {
+                    ToneSurface(
+                        color = colors.bgCard,
+                        contentColor = colors.ink,
+                        shape = ToneTheme.shapes.lg,
+                        border = BorderStroke(1.dp, colors.border),
+                        topHighlightInDark = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(spacing.space4),
+                            verticalArrangement = Arrangement.spacedBy(spacing.space2),
+                        ) {
+                            if (msg.content.isNotEmpty()) {
+                                ToneText(
+                                    text = msg.content,
+                                    color = colors.ink,
+                                    style = ToneTheme.typography.base,
+                                )
+                            }
+                            if (msg.isStreaming) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                                ) {
+                                    ToneSpinner(size = spacing.space3, contentDescription = "正在生成回复")
+                                    ToneText(
+                                        text = "正在生成…",
+                                        color = colors.inkMuted,
+                                        style = ToneTheme.typography.xs,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item.inlineToneIr?.let { doc ->
+                    Spacer(modifier = Modifier.height(spacing.space1))
+                    ToneIrDocumentRenderer(
+                        document = doc,
+                        callbacks = ToneIrCallbacks(onOpenDeepLink = onOpenDeepLink),
+                    )
+                }
+            }
+        }
     }
 }

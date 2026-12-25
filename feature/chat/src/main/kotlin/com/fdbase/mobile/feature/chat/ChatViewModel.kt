@@ -1,0 +1,499 @@
+package com.fdbase.mobile.feature.chat
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorCause
+import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.common.FdbLogger
+import com.fdbase.mobile.core.common.HumanError
+import com.fdbase.mobile.core.common.HumanErrorPresenter
+import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.model.ChatMessage
+import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.ChatToolStep
+import com.fdbase.mobile.core.model.ChatToolStepStatus
+import com.fdbase.mobile.core.model.SseFrame
+import com.fdbase.mobile.core.model.ToneIrDocument
+import com.fdbase.mobile.core.network.FdbNetworkJson
+import com.fdbase.mobile.core.network.FdbSseClient
+import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.SendMessageRequest
+import com.fdbase.mobile.core.network.ServerEndpoint
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import java.util.UUID
+
+class ChatViewModel(
+    private val endpoint: ServerEndpoint,
+    private val conversationId: String,
+    private val apiClient: FdbaseApiClient,
+    private val eventStreamSource: ChatEventStreamSource,
+    private val offlineCacheStore: OfflineCacheStore,
+    private val initialTitle: String = "对话",
+    private val json: Json = FdbNetworkJson.instance,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        ChatUiState(
+            conversationId = conversationId,
+            title = initialTitle,
+        ),
+    )
+    val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+    private val _effects = Channel<ChatEffect>(Channel.BUFFERED)
+    val effects: Flow<ChatEffect> = _effects.receiveAsFlow()
+
+    private var sseJob: Job? = null
+    private var lastSeq: Long? = null
+
+    fun loadMessages() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            when (val result = apiClient.listMessages(endpoint, conversationId)) {
+                is AppResult.Success -> {
+                    val messages = result.value
+                    offlineCacheStore.cacheMessages(endpoint.serverId, conversationId, messages)
+                    _uiState.update {
+                        it.copy(
+                            messages = messages.map { msg -> ChatMessageUiItem(message = msg) }.toImmutableList(),
+                            isLoading = false,
+                            isOffline = false,
+                            error = null,
+                        )
+                    }
+                }
+
+                is AppResult.Failure -> {
+                    val err = result.error
+                    if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                        _uiState.update { it.copy(isLoading = false, sessionRevoked = true, error = err) }
+                        _effects.send(ChatEffect.SessionRevoked)
+                        return@launch
+                    }
+                    val cached = offlineCacheStore.readMessages(endpoint.serverId, conversationId)
+                    _uiState.update {
+                        it.copy(
+                            messages = cached.map { msg -> ChatMessageUiItem(message = msg) }.toImmutableList(),
+                            isLoading = false,
+                            isOffline = true,
+                            error = if (cached.isNotEmpty()) null else err,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onComposerInputChanged(value: String) {
+        _uiState.update { it.copy(composerInput = value, error = null) }
+    }
+
+    fun sendMessage() {
+        val trimmed = _uiState.value.composerInput.trim()
+        if (trimmed.isEmpty() || _uiState.value.isSending || _uiState.value.sessionRevoked) return
+
+        val optimisticId = "local_user_${UUID.randomUUID()}"
+        val optimisticMessage = ChatMessage(
+            id = optimisticId,
+            conversationId = conversationId,
+            role = ChatMessageRole.USER,
+            content = trimmed,
+        )
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    composerInput = "",
+                    isSending = true,
+                    error = null,
+                    messages = (state.messages + ChatMessageUiItem(optimisticMessage)).toImmutableList(),
+                )
+            }
+
+            val request = SendMessageRequest(content = trimmed, message = trimmed)
+            when (val result = apiClient.sendMessage(endpoint, conversationId, request)) {
+                is AppResult.Success -> {
+                    val response = result.value
+                    val serverUserMsg = response.userMessage
+                    val runId = response.run?.id
+                    val updatedTitle = response.conversation?.title?.takeIf { it.isNotBlank() }
+
+                    _uiState.update { state ->
+                        val replaced = if (serverUserMsg != null) {
+                            state.messages.map { item ->
+                                if (item.message.id == optimisticId) {
+                                    item.copy(message = serverUserMsg)
+                                } else {
+                                    item
+                                }
+                            }
+                        } else {
+                            state.messages
+                        }
+                        state.copy(
+                            title = updatedTitle ?: state.title,
+                            messages = replaced.toImmutableList(),
+                            isSending = false,
+                            isStreaming = true,
+                            activeRunId = runId,
+                        )
+                    }
+                    startSseStream(runId = runId)
+                }
+
+                is AppResult.Failure -> {
+                    val err = result.error
+                    if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                        _uiState.update { it.copy(isSending = false, sessionRevoked = true, error = err) }
+                        _effects.send(ChatEffect.SessionRevoked)
+                    } else {
+                        _uiState.update { state ->
+                            state.copy(
+                                isSending = false,
+                                composerInput = trimmed,
+                                messages = state.messages.filterNot { it.message.id == optimisticId }.toImmutableList(),
+                                error = err,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun startSseStream(runId: String? = _uiState.value.activeRunId) {
+        sseJob?.cancel()
+        sseJob = viewModelScope.launch {
+            _uiState.update { it.copy(isStreaming = true, activeRunId = runId ?: it.activeRunId) }
+            try {
+                eventStreamSource.streamConversationEvents(
+                    endpoint = endpoint,
+                    conversationId = conversationId,
+                    initialAfterSeq = lastSeq,
+                    runId = runId,
+                ).collect { frame ->
+                    handleSseFrame(frame)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                FdbLogger.w(TAG, "Chat SSE collector terminated unexpectedly", t)
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        error = HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("sse_error")),
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopRun() {
+        val currentStreaming = _uiState.value.isStreaming
+        sseJob?.cancel()
+        sseJob = null
+        viewModelScope.launch {
+            if (currentStreaming) {
+                apiClient.stopConversation(endpoint, conversationId)
+            }
+            finalizeStreamingAssistantMessage()
+        }
+    }
+
+    fun onOpenDeepLink(uri: String) {
+        viewModelScope.launch {
+            _effects.send(ChatEffect.OpenDeepLink(uri))
+        }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(error = null) }
+    }
+
+    fun disconnectStream() {
+        sseJob?.cancel()
+        sseJob = null
+    }
+
+    override fun onCleared() {
+        disconnectStream()
+        super.onCleared()
+    }
+
+    private suspend fun handleSseFrame(frame: SseFrame) {
+        frame.seq?.let { seq ->
+            if (lastSeq == null || seq > (lastSeq ?: Long.MIN_VALUE)) {
+                lastSeq = seq
+            }
+        }
+        val event = frame.event.trim().lowercase()
+        val payloadObj = parseJsonObject(frame.data)
+
+        when (event) {
+            FdbSseClient.EVENT_AUTH_REVOKED,
+            FdbSseClient.EVENT_SESSION_REVOKED,
+            FdbSseClient.EVENT_KILL_SWITCH -> {
+                sseJob?.cancel()
+                sseJob = null
+                finalizeStreamingAssistantMessage()
+                _uiState.update {
+                    it.copy(
+                        sessionRevoked = true,
+                        isStreaming = false,
+                        activeRunId = null,
+                        error = HumanError(
+                            title = "登录状态已失效",
+                            message = "为保障数据安全，实时连接已停止，请重新登录。",
+                            recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                        ),
+                    )
+                }
+                _effects.send(ChatEffect.SessionRevoked)
+            }
+
+            "text_delta", "content_delta", "delta", "message_delta", "message" -> {
+                val delta = extractString(payloadObj, "delta", "text", "content")
+                    ?: frame.data.takeIf { !it.trim().startsWith("{") && it.isNotEmpty() }
+                    ?: return
+                val runId = extractString(payloadObj, "run_id")
+                updateOrCreateStreamingAssistant(runId) { item ->
+                    item.copy(
+                        message = item.message.copy(
+                            content = item.message.content + delta,
+                            isStreaming = true,
+                        ),
+                    )
+                }
+            }
+
+            "thinking_delta", "reasoning_delta" -> {
+                val delta = extractString(payloadObj, "delta", "thinking", "text") ?: return
+                val runId = extractString(payloadObj, "run_id")
+                updateOrCreateStreamingAssistant(runId) { item ->
+                    item.copy(
+                        message = item.message.copy(
+                            thinking = (item.message.thinking.orEmpty()) + delta,
+                            isStreaming = true,
+                        ),
+                    )
+                }
+            }
+
+            "tool_start", "tool_call" -> {
+                val stepId = extractString(payloadObj, "step_id", "tool_call_id", "id")
+                    ?: "tool_${UUID.randomUUID()}"
+                val toolName = extractString(payloadObj, "tool_name", "name") ?: "tool"
+                val humanSummary = extractString(payloadObj, "human_summary", "summary")
+                    ?: "查阅工作区资料"
+                val inputPreview = extractString(payloadObj, "input_preview", "arguments")
+                val runId = extractString(payloadObj, "run_id")
+                val newStep = ChatToolStep(
+                    id = stepId,
+                    toolName = toolName,
+                    humanSummary = humanSummary,
+                    status = ChatToolStepStatus.RUNNING,
+                    inputPreview = inputPreview,
+                )
+                updateOrCreateStreamingAssistant(runId) { item ->
+                    val existing = item.message.toolSteps
+                    val nextSteps = if (existing.any { it.id == stepId }) {
+                        existing.map { if (it.id == stepId) newStep else it }
+                    } else {
+                        existing + newStep
+                    }
+                    item.copy(
+                        message = item.message.copy(
+                            toolSteps = nextSteps,
+                            isStreaming = true,
+                        ),
+                    )
+                }
+            }
+
+            "tool_end", "tool_result" -> {
+                val stepId = extractString(payloadObj, "step_id", "tool_call_id", "id")
+                val toolName = extractString(payloadObj, "tool_name", "name") ?: "tool"
+                val statusStr = extractString(payloadObj, "status")?.lowercase()
+                val status = if (statusStr == "failed" || statusStr == "error") {
+                    ChatToolStepStatus.FAILED
+                } else {
+                    ChatToolStepStatus.COMPLETED
+                }
+                val durationMs = extractLong(payloadObj, "duration_ms")
+                val outputPreview = extractString(payloadObj, "output_preview", "result")
+                val humanSummary = extractString(payloadObj, "human_summary", "summary")
+                val runId = extractString(payloadObj, "run_id")
+
+                updateOrCreateStreamingAssistant(runId) { item ->
+                    val existing = item.message.toolSteps
+                    val targetIdx = existing.indexOfLast { s ->
+                        (stepId != null && s.id == stepId) || (stepId == null && s.toolName == toolName && s.status == ChatToolStepStatus.RUNNING)
+                    }
+                    val nextSteps = if (targetIdx >= 0) {
+                        existing.mapIndexed { idx, step ->
+                            if (idx == targetIdx) {
+                                step.copy(
+                                    status = status,
+                                    durationMs = durationMs ?: step.durationMs,
+                                    outputPreview = outputPreview ?: step.outputPreview,
+                                    humanSummary = humanSummary ?: step.humanSummary,
+                                )
+                            } else {
+                                step
+                            }
+                        }
+                    } else {
+                        existing + ChatToolStep(
+                            id = stepId ?: "tool_${UUID.randomUUID()}",
+                            toolName = toolName,
+                            humanSummary = humanSummary ?: "查阅工作区资料",
+                            status = status,
+                            durationMs = durationMs,
+                            outputPreview = outputPreview,
+                        )
+                    }
+                    item.copy(
+                        message = item.message.copy(
+                            toolSteps = nextSteps,
+                            isStreaming = true,
+                        ),
+                    )
+                }
+            }
+
+            "tone_ir", "ui_block" -> {
+                val docElement = payloadObj?.get("document") ?: payloadObj?.get("tone_ir") ?: payloadObj
+                val doc = docElement?.let { el ->
+                    runCatching { json.decodeFromJsonElement(ToneIrDocument.serializer(), el) }.getOrNull()
+                } ?: return
+                val runId = extractString(payloadObj, "run_id")
+                updateOrCreateStreamingAssistant(runId) { item ->
+                    item.copy(inlineToneIr = doc)
+                }
+            }
+
+            "done", "run_completed", "message_end", "completed" -> {
+                finalizeStreamingAssistantMessage()
+                sseJob?.cancel()
+                sseJob = null
+                offlineCacheStore.cacheMessages(
+                    endpoint.serverId,
+                    conversationId,
+                    _uiState.value.messages.map { it.message },
+                )
+            }
+
+            "error", "run_failed" -> {
+                finalizeStreamingAssistantMessage()
+                sseJob?.cancel()
+                sseJob = null
+                val code = extractString(payloadObj, "code")
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        activeRunId = null,
+                        error = HumanError(
+                            title = "本次回复未能完成",
+                            message = "智能助手处理过程中遇到问题，请稍后重试。",
+                            recoveryAction = ErrorRecoveryAction.RETRY,
+                            diagnostic = code ?: "sse_run_error",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun updateOrCreateStreamingAssistant(
+        runId: String?,
+        transform: (ChatMessageUiItem) -> ChatMessageUiItem,
+    ) {
+        _uiState.update { state ->
+            val list = state.messages.toMutableList()
+            val lastIdx = list.indexOfLast {
+                it.message.role == ChatMessageRole.ASSISTANT && it.message.isStreaming
+            }
+            if (lastIdx >= 0) {
+                list[lastIdx] = transform(list[lastIdx])
+            } else {
+                val fresh = ChatMessageUiItem(
+                    message = ChatMessage(
+                        id = "stream_${runId ?: UUID.randomUUID()}",
+                        conversationId = conversationId,
+                        role = ChatMessageRole.ASSISTANT,
+                        content = "",
+                        runId = runId ?: state.activeRunId,
+                        isStreaming = true,
+                    ),
+                )
+                list.add(transform(fresh))
+            }
+            state.copy(
+                messages = list.toImmutableList(),
+                isStreaming = true,
+                activeRunId = runId ?: state.activeRunId,
+            )
+        }
+    }
+
+    private fun finalizeStreamingAssistantMessage() {
+        _uiState.update { state ->
+            val updated = state.messages.map { item ->
+                if (item.message.isStreaming) {
+                    item.copy(message = item.message.copy(isStreaming = false))
+                } else {
+                    item
+                }
+            }
+            state.copy(
+                messages = updated.toImmutableList(),
+                isStreaming = false,
+                activeRunId = null,
+            )
+        }
+    }
+
+    private fun parseJsonObject(raw: String): JsonObject? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{")) return null
+        return runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+    }
+
+    private fun extractString(obj: JsonObject?, vararg keys: String): String? {
+        if (obj == null) return null
+        for (key in keys) {
+            val v = (obj[key] as? JsonPrimitive)?.contentOrNull
+            if (!v.isNullOrEmpty()) return v
+        }
+        return null
+    }
+
+    private fun extractLong(obj: JsonObject?, vararg keys: String): Long? {
+        if (obj == null) return null
+        for (key in keys) {
+            val v = (obj[key] as? JsonPrimitive)?.longOrNull
+            if (v != null) return v
+        }
+        return null
+    }
+
+    companion object {
+        private const val TAG = "ChatViewModel"
+    }
+}

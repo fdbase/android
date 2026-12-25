@@ -1,33 +1,568 @@
 package com.fdbase.mobile.feature.approvals
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.fdbase.mobile.core.model.ApprovalDecisionAction
+import com.fdbase.mobile.core.model.ApprovalItem
+import com.fdbase.mobile.core.model.ApprovalRiskLevel
+import com.fdbase.mobile.core.model.ApprovalStatus
+import com.fdbase.mobile.core.tone.ToneBadge
+import com.fdbase.mobile.core.tone.ToneButton
+import com.fdbase.mobile.core.tone.ToneButtonVariant
+import com.fdbase.mobile.core.tone.ToneCard
+import com.fdbase.mobile.core.tone.ToneChip
+import com.fdbase.mobile.core.tone.ToneDivider
+import com.fdbase.mobile.core.tone.ToneEmptyState
+import com.fdbase.mobile.core.tone.ToneIconButton
+import com.fdbase.mobile.core.tone.ToneInlineBanner
+import com.fdbase.mobile.core.tone.ToneSemanticTone
+import com.fdbase.mobile.core.tone.ToneSpinner
+import com.fdbase.mobile.core.tone.ToneSurface
+import com.fdbase.mobile.core.tone.ToneText
+import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
-import com.fdbase.mobile.core.tone.tokens.ToneTokens
+import com.fdbase.mobile.core.tone.ToneTopBar
+import com.fdbase.mobile.core.tone.tabularNums
+import com.fdbase.mobile.core.toneir.ToneHumanErrorView
 
 @Composable
 fun ApprovalsRoute(
+    viewModel: ApprovalsViewModel,
+    onPendingCountChanged: (Int) -> Unit,
+    onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
+    onSessionExpired: () -> Unit,
+    modifier: Modifier = Modifier,
+    initialApprovalId: String? = null,
+    onBackFromDeepLink: (() -> Unit)? = null,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(viewModel, initialApprovalId) {
+        viewModel.loadApprovals()
+        if (!initialApprovalId.isNullOrBlank()) {
+            viewModel.openApprovalDetail(initialApprovalId)
+        }
+    }
+
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.effects.collect { effect ->
+                when (effect) {
+                    is ApprovalsEffect.PendingCountChanged -> onPendingCountChanged(effect.count)
+                    is ApprovalsEffect.RequestBiometricConfirmation -> {
+                        onRequestBiometric(effect.title, effect.subtitle) { verified ->
+                            viewModel.onBiometricVerificationResult(effect.action, verified)
+                        }
+                    }
+                    ApprovalsEffect.SessionExpired -> onSessionExpired()
+                }
+            }
+        }
+    }
+
+    val selected = state.selectedApproval
+    if (selected != null) {
+        ApprovalDetailScreen(
+            state = state,
+            approval = selected,
+            onNavigateBack = {
+                viewModel.closeDetail()
+                onBackFromDeepLink?.invoke()
+            },
+            onNoteChanged = viewModel::onDecisionNoteChanged,
+            onApprove = { viewModel.requestDecision(ApprovalDecisionAction.APPROVE) },
+            onReject = { viewModel.requestDecision(ApprovalDecisionAction.REJECT) },
+            onClearError = viewModel::clearError,
+            modifier = modifier,
+        )
+    } else {
+        ApprovalsListScreen(
+            state = state,
+            onRefresh = { viewModel.loadApprovals() },
+            onSelectFilter = viewModel::selectFilter,
+            onOpenApproval = viewModel::openApprovalDetail,
+            modifier = modifier,
+        )
+    }
+}
+
+@Composable
+private fun ApprovalsListScreen(
+    state: ApprovalsUiState,
+    onRefresh: () -> Unit,
+    onSelectFilter: (ApprovalFilter) -> Unit,
+    onOpenApproval: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = ToneTheme.colors
-    Box(
+    val spacing = ToneTheme.spacing
+
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(colors.bg),
-        contentAlignment = Alignment.Center,
     ) {
-        BasicText(
-            text = "Approvals",
-            style = TextStyle(
-                color = colors.ink,
-                fontSize = ToneTokens.Typography.lg.fontSize,
-            ),
+        ToneTopBar(
+            title = "审批",
+            actions = {
+                ToneIconButton(
+                    onClick = onRefresh,
+                    contentDescription = "刷新审批列表",
+                    enabled = !state.isLoadingList,
+                ) {
+                    if (state.isLoadingList) {
+                        ToneSpinner(size = spacing.space4, contentDescription = "正在加载")
+                    } else {
+                        ToneText(text = "↻", style = ToneTheme.typography.lg)
+                    }
+                }
+            },
         )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = spacing.space4, vertical = spacing.space2),
+            horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+        ) {
+            ApprovalFilter.entries.forEach { filter ->
+                ToneChip(
+                    label = filter.label,
+                    selected = state.filter == filter,
+                    onClick = { onSelectFilter(filter) },
+                    modifier = Modifier.semantics { testTag = "approval_filter_${filter.name.lowercase()}" },
+                )
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = spacing.space4, vertical = spacing.space3),
+            verticalArrangement = Arrangement.spacedBy(spacing.space3),
+        ) {
+            if (state.isOffline) {
+                item(key = "offline_banner") {
+                    ToneInlineBanner(
+                        title = "当前处于离线模式",
+                        message = "可查阅已缓存的审批记录，联网后才可进行批准或拒绝操作。",
+                        tone = ToneSemanticTone.Neutral,
+                        actionLabel = "重试",
+                        onAction = onRefresh,
+                    )
+                }
+            }
+
+            state.error?.let { humanError ->
+                item(key = "error_view") {
+                    ToneHumanErrorView(
+                        error = humanError,
+                        onAction = onRefresh,
+                    )
+                }
+            }
+
+            if (state.items.isEmpty() && !state.isLoadingList) {
+                item(key = "empty_approvals") {
+                    ToneEmptyState(
+                        title = if (state.filter == ApprovalFilter.PENDING) "暂无待处理审批" else "暂无相关审批记录",
+                        description = "所有需要您确认的业务动作都会集中在这里。",
+                    )
+                }
+            } else {
+                items(
+                    items = state.items,
+                    key = { it.id },
+                    contentType = { "approval_card" },
+                ) { item ->
+                    ApprovalRowCard(
+                        item = item,
+                        onClick = { onOpenApproval(item.id) },
+                    )
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun ApprovalRowCard(
+    item: ApprovalItem,
+    onClick: () -> Unit,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+
+    ToneCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = spacing.minTouchTarget)
+            .semantics(mergeDescendants = true) { testTag = "approval_item_${item.id}" }
+            .clickable(role = Role.Button, onClick = onClick),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(spacing.space2)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                ToneText(
+                    text = item.title,
+                    color = colors.ink,
+                    style = ToneTheme.typography.lg,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(spacing.space2))
+                ToneBadge(
+                    label = riskLabel(item.riskLevel),
+                    tone = riskTone(item.riskLevel),
+                )
+            }
+
+            if (item.contextSummary.isNotBlank()) {
+                ToneText(
+                    text = item.contextSummary,
+                    color = colors.inkSecondary,
+                    style = ToneTheme.typography.caption,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ToneText(
+                    text = item.requestedByName?.takeIf { it.isNotBlank() }?.let { "发起人：$it" } ?: "工作区审批",
+                    color = colors.inkMuted,
+                    style = ToneTheme.typography.xs,
+                )
+                ToneBadge(
+                    label = statusLabel(item.status),
+                    tone = statusTone(item.status),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ApprovalDetailScreen(
+    state: ApprovalsUiState,
+    approval: ApprovalItem,
+    onNavigateBack: () -> Unit,
+    onNoteChanged: (String) -> Unit,
+    onApprove: () -> Unit,
+    onReject: () -> Unit,
+    onClearError: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.bg)
+            .imePadding(),
+    ) {
+        ToneTopBar(
+            title = "审批详情",
+            navigationIcon = {
+                ToneIconButton(
+                    onClick = onNavigateBack,
+                    contentDescription = "返回审批列表",
+                ) {
+                    ToneText(text = "←", style = ToneTheme.typography.lg)
+                }
+            },
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = spacing.space4, vertical = spacing.space4),
+            verticalArrangement = Arrangement.spacedBy(spacing.space4),
+        ) {
+            state.feedbackMessage?.let { msg ->
+                item(key = "feedback_banner") {
+                    ToneInlineBanner(
+                        title = msg,
+                        tone = ToneSemanticTone.Success,
+                    )
+                }
+            }
+
+            if (state.isOffline) {
+                item(key = "offline_detail_banner") {
+                    ToneInlineBanner(
+                        title = "离线状态下仅支持只读查看",
+                        message = "审批拍板操作需要实时联网确认。",
+                        tone = ToneSemanticTone.Neutral,
+                    )
+                }
+            }
+
+            state.error?.let { humanError ->
+                item(key = "detail_error") {
+                    ToneHumanErrorView(
+                        error = humanError,
+                        onAction = onClearError,
+                    )
+                }
+            }
+
+            // Elevated ApprovalActionCard (single Primary「批准」+ Danger outline「拒绝」)
+            item(key = "approval_action_card") {
+                ToneCard(
+                    elevated = true,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ToneBadge(
+                                label = riskLabel(approval.riskLevel),
+                                tone = riskTone(approval.riskLevel),
+                            )
+                            ToneBadge(
+                                label = statusLabel(approval.status),
+                                tone = statusTone(approval.status),
+                            )
+                        }
+
+                        ToneText(
+                            text = approval.title,
+                            color = colors.ink,
+                            style = ToneTheme.typography.xl,
+                        )
+
+                        if (approval.contextSummary.isNotBlank()) {
+                            ToneText(
+                                text = approval.contextSummary,
+                                color = colors.inkSecondary,
+                                style = ToneTheme.typography.base,
+                            )
+                        }
+
+                        if (approval.scope.isNotEmpty()) {
+                            ToneDivider(subtle = true)
+                            ToneText(
+                                text = "影响范围",
+                                color = colors.inkMuted,
+                                style = ToneTheme.typography.xs,
+                            )
+                            approval.scope.forEach { entry ->
+                                ToneText(
+                                    text = "• $entry",
+                                    color = colors.inkSecondary,
+                                    style = ToneTheme.typography.sm,
+                                )
+                            }
+                        }
+
+                        if (approval.parameters.isNotEmpty()) {
+                            ToneDivider(subtle = true)
+                            ToneText(
+                                text = "关键参数",
+                                color = colors.inkMuted,
+                                style = ToneTheme.typography.xs,
+                            )
+                            approval.parameters.forEach { (k, v) ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    ToneText(
+                                        text = k,
+                                        color = colors.inkMuted,
+                                        style = ToneTheme.typography.sm,
+                                    )
+                                    ToneText(
+                                        text = v,
+                                        color = colors.ink,
+                                        style = ToneTheme.typography.sm.tabularNums(),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (approval.status == ApprovalStatus.PENDING) {
+                            ToneDivider(subtle = true)
+                            ToneTextField(
+                                value = state.decisionNote,
+                                onValueChange = onNoteChanged,
+                                label = "审批备注（选填）",
+                                placeholder = "补充说明批准条件或拒绝原因",
+                                singleLine = false,
+                                maxLines = 3,
+                                enabled = state.canDecideSelected,
+                                modifier = Modifier.semantics { testTag = "approval_note_input" },
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+                            ) {
+                                // Danger outline button for Reject
+                                ToneSurface(
+                                    color = colors.bgSurface,
+                                    contentColor = colors.dangerInk,
+                                    shape = ToneTheme.shapes.md,
+                                    border = BorderStroke(1.dp, colors.dangerBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = spacing.minTouchTarget)
+                                        .semantics { testTag = "approval_reject_btn" }
+                                        .clickable(
+                                            enabled = state.canDecideSelected,
+                                            role = Role.Button,
+                                            onClick = onReject,
+                                        ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = spacing.space3),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        ToneText(
+                                            text = "拒绝",
+                                            color = if (state.canDecideSelected) colors.dangerInk else colors.inkDisabled,
+                                            style = ToneTheme.typography.sm,
+                                        )
+                                    }
+                                }
+
+                                // Single Primary CTA for Approve
+                                ToneButton(
+                                    label = "批准",
+                                    onClick = onApprove,
+                                    variant = ToneButtonVariant.Primary,
+                                    enabled = state.canDecideSelected,
+                                    loading = state.isSubmittingDecision,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .semantics { testTag = "approval_approve_btn" },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state.timeline.isNotEmpty()) {
+                item(key = "timeline_header") {
+                    ToneText(
+                        text = "审批记录",
+                        color = colors.inkSecondary,
+                        style = ToneTheme.typography.sm,
+                    )
+                }
+                items(
+                    items = state.timeline,
+                    key = { it.id },
+                ) { entry ->
+                    ToneCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            ToneText(
+                                text = entry.actorName,
+                                color = colors.ink,
+                                style = ToneTheme.typography.sm,
+                            )
+                            ToneText(
+                                text = entry.createdAt.take(16).replace("T", " "),
+                                color = colors.inkFaint,
+                                style = ToneTheme.typography.xs.tabularNums(),
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(spacing.space1))
+                        ToneText(
+                            text = entry.event,
+                            color = colors.inkSecondary,
+                            style = ToneTheme.typography.caption,
+                        )
+                        entry.note?.takeIf { it.isNotBlank() }?.let { n ->
+                            Spacer(modifier = Modifier.height(spacing.space1))
+                            ToneText(
+                                text = n,
+                                color = colors.inkMuted,
+                                style = ToneTheme.typography.caption,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun riskLabel(level: ApprovalRiskLevel): String = when (level) {
+    ApprovalRiskLevel.L0 -> "低风险"
+    ApprovalRiskLevel.L1 -> "常规确认"
+    ApprovalRiskLevel.L2 -> "重要操作"
+    ApprovalRiskLevel.L3 -> "高风险操作"
+}
+
+private fun riskTone(level: ApprovalRiskLevel): ToneSemanticTone = when (level) {
+    ApprovalRiskLevel.L0, ApprovalRiskLevel.L1 -> ToneSemanticTone.Neutral
+    ApprovalRiskLevel.L2 -> ToneSemanticTone.Warning
+    ApprovalRiskLevel.L3 -> ToneSemanticTone.Danger
+}
+
+private fun statusLabel(status: ApprovalStatus): String = when (status) {
+    ApprovalStatus.PENDING -> "待处理"
+    ApprovalStatus.APPROVED -> "已批准"
+    ApprovalStatus.REJECTED -> "已拒绝"
+    ApprovalStatus.CANCELLED -> "已撤销"
+    ApprovalStatus.EXPIRED -> "已过期"
+}
+
+private fun statusTone(status: ApprovalStatus): ToneSemanticTone = when (status) {
+    ApprovalStatus.PENDING -> ToneSemanticTone.Warning
+    ApprovalStatus.APPROVED -> ToneSemanticTone.Success
+    ApprovalStatus.REJECTED -> ToneSemanticTone.Danger
+    ApprovalStatus.CANCELLED, ApprovalStatus.EXPIRED -> ToneSemanticTone.Neutral
 }

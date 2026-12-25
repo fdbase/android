@@ -1,0 +1,78 @@
+package com.fdbase.mobile.feature.chat
+
+import androidx.compose.runtime.Immutable
+import com.fdbase.mobile.core.common.HumanError
+import com.fdbase.mobile.core.model.ChatMessage
+import com.fdbase.mobile.core.model.ChatToolStep
+import com.fdbase.mobile.core.model.ChatToolStepStatus
+import com.fdbase.mobile.core.model.SseFrame
+import com.fdbase.mobile.core.model.ToneIrDocument
+import com.fdbase.mobile.core.network.FdbSseClient
+import com.fdbase.mobile.core.network.ServerEndpoint
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.flow.Flow
+
+fun interface ChatEventStreamSource {
+    fun streamConversationEvents(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        initialAfterSeq: Long?,
+        runId: String?,
+    ): Flow<SseFrame>
+
+    companion object {
+        fun from(sseClient: FdbSseClient): ChatEventStreamSource =
+            ChatEventStreamSource { endpoint, conversationId, initialAfterSeq, runId ->
+                sseClient.streamConversationEvents(
+                    endpoint = endpoint,
+                    conversationId = conversationId,
+                    initialAfterSeq = initialAfterSeq,
+                    runId = runId,
+                )
+            }
+    }
+}
+
+@Immutable
+data class ChatMessageUiItem(
+    val message: ChatMessage,
+    val inlineToneIr: ToneIrDocument? = null,
+) {
+    val l0ToolSummary: String?
+        get() = summarizeToolStepsL0(message.toolSteps)
+}
+
+fun summarizeToolStepsL0(steps: List<ChatToolStep>): String? {
+    if (steps.isEmpty()) return null
+    val runningCount = steps.count { it.status == ChatToolStepStatus.RUNNING }
+    val failedCount = steps.count { it.status == ChatToolStepStatus.FAILED }
+    return when {
+        runningCount > 0 -> "正在查阅资料（第 ${steps.size} 项）…"
+        failedCount > 0 -> "已查阅 ${steps.size} 项资料，部分步骤未能完成"
+        else -> "已查阅 ${steps.size} 项资料"
+    }
+}
+
+@Immutable
+data class ChatUiState(
+    val conversationId: String = "",
+    val title: String = "对话",
+    val messages: ImmutableList<ChatMessageUiItem> = persistentListOf(),
+    val composerInput: String = "",
+    val isLoading: Boolean = false,
+    val isSending: Boolean = false,
+    val isStreaming: Boolean = false,
+    val activeRunId: String? = null,
+    val isOffline: Boolean = false,
+    val sessionRevoked: Boolean = false,
+    val error: HumanError? = null,
+) {
+    val canSend: Boolean
+        get() = composerInput.isNotBlank() && !isSending && !isOffline && !sessionRevoked
+}
+
+sealed interface ChatEffect {
+    data object SessionRevoked : ChatEffect
+    data class OpenDeepLink(val uri: String) : ChatEffect
+}

@@ -1,33 +1,478 @@
 package com.fdbase.mobile.feature.spaces
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.fdbase.mobile.core.model.FileTreeNodeKind
+import com.fdbase.mobile.core.tone.ToneBadge
+import com.fdbase.mobile.core.tone.ToneButton
+import com.fdbase.mobile.core.tone.ToneButtonVariant
+import com.fdbase.mobile.core.tone.ToneCard
+import com.fdbase.mobile.core.tone.ToneDivider
+import com.fdbase.mobile.core.tone.ToneEmptyState
+import com.fdbase.mobile.core.tone.ToneIconButton
+import com.fdbase.mobile.core.tone.ToneInlineBanner
+import com.fdbase.mobile.core.tone.ToneSemanticTone
+import com.fdbase.mobile.core.tone.ToneSpinner
+import com.fdbase.mobile.core.tone.ToneText
+import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
-import com.fdbase.mobile.core.tone.tokens.ToneTokens
+import com.fdbase.mobile.core.tone.ToneTopBar
+import com.fdbase.mobile.core.tone.tabularNums
+import com.fdbase.mobile.core.toneir.ToneHumanErrorView
+import com.fdbase.mobile.core.toneir.UiManifestSlotFallbackCard
+import java.util.Locale
 
 @Composable
 fun SpacesRoute(
+    viewModel: SpacesViewModel,
+    onOpenExternalUrl: (String) -> Unit,
+    onSessionExpired: () -> Unit,
+    modifier: Modifier = Modifier,
+    initialSpaceSlug: String? = null,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(viewModel, initialSpaceSlug) {
+        viewModel.loadSpaces()
+        if (!initialSpaceSlug.isNullOrBlank()) {
+            viewModel.openSpaceBySlug(initialSpaceSlug)
+        }
+    }
+
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.effects.collect { effect ->
+                when (effect) {
+                    is SpacesEffect.OpenExternalUrl -> onOpenExternalUrl(effect.url)
+                    SpacesEffect.SessionExpired -> onSessionExpired()
+                }
+            }
+        }
+    }
+
+    SpacesScreen(
+        state = state,
+        onRefresh = viewModel::loadSpaces,
+        onNavigateUp = { viewModel.navigateUp() },
+        onOpenSpace = viewModel::openSpace,
+        onOpenTreeNode = viewModel::openTreeNode,
+        onSearchQueryChanged = viewModel::onSearchQueryChanged,
+        onSubmitSearch = viewModel::submitSearch,
+        onOpenSearchHit = viewModel::openSearchHit,
+        onOpenExternalUrl = viewModel::onOpenExternalUrl,
+        modifier = modifier,
+    )
+}
+
+@Composable
+fun SpacesScreen(
+    state: SpacesUiState,
+    onRefresh: () -> Unit,
+    onNavigateUp: () -> Unit,
+    onOpenSpace: (com.fdbase.mobile.core.model.SpaceSummary) -> Unit,
+    onOpenTreeNode: (com.fdbase.mobile.core.model.FileTreeNode) -> Unit,
+    onSearchQueryChanged: (String) -> Unit,
+    onSubmitSearch: () -> Unit,
+    onOpenSearchHit: (com.fdbase.mobile.core.model.SearchHit) -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = ToneTheme.colors
-    Box(
+    val spacing = ToneTheme.spacing
+
+    val topTitle = when (state.pane) {
+        SpacesPane.LIST -> "空间"
+        SpacesPane.TREE -> state.activeSpace?.name ?: "文件浏览"
+        SpacesPane.FILE_PREVIEW -> state.previewFile?.name?.takeIf { it.isNotBlank() }
+            ?: state.previewFile?.path?.substringAfterLast("/")
+            ?: "文档预览"
+        SpacesPane.SEARCH -> "搜索结果"
+    }
+    val topSubtitle = when (state.pane) {
+        SpacesPane.TREE -> state.currentPath.takeIf { it.isNotBlank() }
+        SpacesPane.FILE_PREVIEW -> state.previewFile?.path?.takeIf { it.isNotBlank() }
+        else -> null
+    }
+
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(colors.bg),
-        contentAlignment = Alignment.Center,
     ) {
-        BasicText(
-            text = "Spaces",
-            style = TextStyle(
-                color = colors.ink,
-                fontSize = ToneTokens.Typography.lg.fontSize,
-            ),
+        ToneTopBar(
+            title = topTitle,
+            subtitle = topSubtitle,
+            navigationIcon = if (state.pane != SpacesPane.LIST) {
+                {
+                    ToneIconButton(
+                        onClick = onNavigateUp,
+                        contentDescription = "返回上一级",
+                    ) {
+                        ToneText(text = "←", style = ToneTheme.typography.lg)
+                    }
+                }
+            } else {
+                null
+            },
+            actions = {
+                if (state.pane == SpacesPane.LIST) {
+                    ToneIconButton(
+                        onClick = onRefresh,
+                        contentDescription = "刷新空间列表",
+                        enabled = !state.isLoading,
+                    ) {
+                        if (state.isLoading) {
+                            ToneSpinner(size = spacing.space4, contentDescription = "正在加载")
+                        } else {
+                            ToneText(text = "↻", style = ToneTheme.typography.lg)
+                        }
+                    }
+                }
+            },
         )
+
+        if (state.pane != SpacesPane.FILE_PREVIEW) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = spacing.space4, vertical = spacing.space3),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+            ) {
+                ToneTextField(
+                    value = state.searchQuery,
+                    onValueChange = onSearchQueryChanged,
+                    placeholder = "搜索工作区资料…",
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    onSubmit = onSubmitSearch,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { testTag = "spaces_search_input" },
+                )
+                ToneButton(
+                    label = "搜索",
+                    onClick = onSubmitSearch,
+                    variant = ToneButtonVariant.Secondary,
+                    enabled = state.searchQuery.isNotBlank() && !state.isSearching,
+                    loading = state.isSearching,
+                    modifier = Modifier.semantics { testTag = "spaces_search_btn" },
+                )
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = spacing.space4, vertical = spacing.space3),
+            verticalArrangement = Arrangement.spacedBy(spacing.space3),
+        ) {
+            if (state.isOffline) {
+                item(key = "spaces_offline") {
+                    ToneInlineBanner(
+                        title = "当前处于离线模式",
+                        message = "正在展示最近缓存的空间列表，联网后可浏览完整文件与检索。",
+                        tone = ToneSemanticTone.Neutral,
+                        actionLabel = "重试",
+                        onAction = onRefresh,
+                    )
+                }
+            }
+
+            state.error?.let { humanError ->
+                item(key = "spaces_error") {
+                    ToneHumanErrorView(
+                        error = humanError,
+                        onAction = onRefresh,
+                    )
+                }
+            }
+
+            when (state.pane) {
+                SpacesPane.LIST -> {
+                    if (state.fallbackCards.isNotEmpty()) {
+                        items(
+                            items = state.fallbackCards,
+                            key = { "space_fb_${it.slot.id}" },
+                        ) { card ->
+                            UiManifestSlotFallbackCard(
+                                slot = card.slot,
+                                fallback = card.fallback,
+                                safeEntryUrl = card.safeEntryUrl,
+                                onOpenExternalUrl = onOpenExternalUrl,
+                            )
+                        }
+                    }
+
+                    if (state.spaces.isEmpty() && !state.isLoading) {
+                        item(key = "spaces_empty") {
+                            ToneEmptyState(
+                                title = "暂无可访问的空间",
+                                description = "您加入的资料库与协作空间将显示在此处。",
+                            )
+                        }
+                    } else {
+                        items(
+                            items = state.spaces,
+                            key = { it.id },
+                        ) { space ->
+                            ToneCard(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = spacing.minTouchTarget)
+                                    .semantics(mergeDescendants = true) { testTag = "space_item_${space.slug}" }
+                                    .clickable(role = Role.Button, onClick = { onOpenSpace(space) }),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(spacing.space1),
+                                    ) {
+                                        ToneText(
+                                            text = space.name,
+                                            color = colors.ink,
+                                            style = ToneTheme.typography.lg,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        space.description?.takeIf { it.isNotBlank() }?.let { desc ->
+                                            ToneText(
+                                                text = desc,
+                                                color = colors.inkMuted,
+                                                style = ToneTheme.typography.caption,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (space.fileCount > 0) {
+                                        Spacer(modifier = Modifier.width(spacing.space3))
+                                        ToneBadge(
+                                            label = "${space.fileCount} 项",
+                                            tone = ToneSemanticTone.Neutral,
+                                            tabular = true,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SpacesPane.TREE -> {
+                    if (state.treeNodes.isEmpty() && !state.isLoading) {
+                        item(key = "tree_empty") {
+                            ToneEmptyState(
+                                title = "当前目录为空",
+                                description = "此目录下还没有文件或子目录。",
+                            )
+                        }
+                    } else {
+                        items(
+                            items = state.treeNodes,
+                            key = { it.path },
+                        ) { node ->
+                            val isDir = node.kind == FileTreeNodeKind.DIRECTORY
+                            ToneCard(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = spacing.minTouchTarget)
+                                    .semantics(mergeDescendants = true) {}
+                                    .clickable(role = Role.Button, onClick = { onOpenTreeNode(node) }),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(spacing.space1),
+                                    ) {
+                                        ToneText(
+                                            text = if (isDir) "${node.name}/" else node.name,
+                                            color = colors.ink,
+                                            style = ToneTheme.typography.base,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        ToneText(
+                                            text = if (isDir) "文件夹" else formatFileSize(node.sizeBytes),
+                                            color = colors.inkMuted,
+                                            style = ToneTheme.typography.xs.tabularNums(),
+                                        )
+                                    }
+                                    ToneText(
+                                        text = "›",
+                                        color = colors.inkFaint,
+                                        style = ToneTheme.typography.lg,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SpacesPane.FILE_PREVIEW -> {
+                    val file = state.previewFile
+                    if (state.isLoading && file == null) {
+                        item(key = "file_loading") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = spacing.space6),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ToneSpinner(contentDescription = "正在读取文档")
+                                Spacer(modifier = Modifier.width(spacing.space2))
+                                ToneText(
+                                    text = "正在读取文档内容…",
+                                    color = colors.inkMuted,
+                                    style = ToneTheme.typography.sm,
+                                )
+                            }
+                        }
+                    } else if (file != null) {
+                        item(key = "file_preview_card") {
+                            ToneCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        ToneBadge(label = "只读预览", tone = ToneSemanticTone.Neutral)
+                                        if (file.sizeBytes > 0L) {
+                                            ToneText(
+                                                text = formatFileSize(file.sizeBytes),
+                                                color = colors.inkFaint,
+                                                style = ToneTheme.typography.xs.tabularNums(),
+                                            )
+                                        }
+                                    }
+                                    ToneDivider(subtle = true)
+                                    ToneText(
+                                        text = file.content.ifBlank { "（该文件内容为空）" },
+                                        color = colors.ink,
+                                        style = if (isCodeOrMarkdown(file.path, file.mimeType)) {
+                                            ToneTheme.typography.code
+                                        } else {
+                                            ToneTheme.typography.base
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SpacesPane.SEARCH -> {
+                    if (state.searchHits.isEmpty() && !state.isSearching) {
+                        item(key = "search_empty") {
+                            ToneEmptyState(
+                                title = "未找到匹配内容",
+                                description = "请尝试更换关键词后重新搜索。",
+                            )
+                        }
+                    } else {
+                        items(
+                            items = state.searchHits,
+                            key = { it.id },
+                        ) { hit ->
+                            ToneCard(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = spacing.minTouchTarget)
+                                    .semantics(mergeDescendants = true) {}
+                                    .clickable(role = Role.Button, onClick = { onOpenSearchHit(hit) }),
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(spacing.space1)) {
+                                    ToneText(
+                                        text = hit.title,
+                                        color = colors.ink,
+                                        style = ToneTheme.typography.base,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (hit.snippet.isNotBlank()) {
+                                        ToneText(
+                                            text = hit.snippet,
+                                            color = colors.inkSecondary,
+                                            style = ToneTheme.typography.caption,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    hit.path?.takeIf { it.isNotBlank() }?.let { p ->
+                                        ToneText(
+                                            text = p,
+                                            color = colors.inkFaint,
+                                            style = ToneTheme.typography.xs,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "spaces_bottom_spacer") {
+                Spacer(modifier = Modifier.height(spacing.space4))
+            }
+        }
     }
+}
+
+private fun formatFileSize(bytes: Long): String = when {
+    bytes <= 0L -> "0 B"
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> "${bytes / 1024L} KB"
+    else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+}
+
+private fun isCodeOrMarkdown(path: String, mimeType: String?): Boolean {
+    val lower = path.lowercase()
+    return lower.endsWith(".json") ||
+        lower.endsWith(".yaml") ||
+        lower.endsWith(".yml") ||
+        lower.endsWith(".kt") ||
+        lower.endsWith(".go") ||
+        lower.endsWith(".ts") ||
+        lower.endsWith(".py") ||
+        mimeType?.contains("json", ignoreCase = true) == true
 }

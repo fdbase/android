@@ -1,0 +1,316 @@
+package com.fdbase.mobile.feature.chat
+
+import app.cash.turbine.test
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorCause
+import com.fdbase.mobile.core.common.HumanErrorPresenter
+import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.database.OutboxMutation
+import com.fdbase.mobile.core.model.ApprovalDecision
+import com.fdbase.mobile.core.model.ApprovalItem
+import com.fdbase.mobile.core.model.ApprovalTimelineEntry
+import com.fdbase.mobile.core.model.BrandConfig
+import com.fdbase.mobile.core.model.ChatMessage
+import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.ChatToolStepStatus
+import com.fdbase.mobile.core.model.ConversationSummary
+import com.fdbase.mobile.core.model.DashboardOverview
+import com.fdbase.mobile.core.model.FileTreeNode
+import com.fdbase.mobile.core.model.OidcProvider
+import com.fdbase.mobile.core.model.PairCodePreview
+import com.fdbase.mobile.core.model.SearchHit
+import com.fdbase.mobile.core.model.ServerCapabilities
+import com.fdbase.mobile.core.model.ServerProfile
+import com.fdbase.mobile.core.model.ShellAuthMe
+import com.fdbase.mobile.core.model.ShellBootstrap
+import com.fdbase.mobile.core.model.SpaceSummary
+import com.fdbase.mobile.core.model.SseFrame
+import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.network.ActiveAuthSession
+import com.fdbase.mobile.core.network.AgentRunSummary
+import com.fdbase.mobile.core.network.ApprovalCountSummary
+import com.fdbase.mobile.core.network.CachedResponse
+import com.fdbase.mobile.core.network.ConversationUnreadSummary
+import com.fdbase.mobile.core.network.CreateConversationRequest
+import com.fdbase.mobile.core.network.DecideApprovalResponse
+import com.fdbase.mobile.core.network.DesktopExchangeRequest
+import com.fdbase.mobile.core.network.FdbSseClient
+import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.LoginRequest
+import com.fdbase.mobile.core.network.LoginResponse
+import com.fdbase.mobile.core.network.PairCodeRedeemRequest
+import com.fdbase.mobile.core.network.PairCodeRedeemResponse
+import com.fdbase.mobile.core.network.SendMessageRequest
+import com.fdbase.mobile.core.network.SendMessageResult
+import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.network.ServerHealthResponse
+import com.fdbase.mobile.core.network.SpaceFileContent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+
+class ChatViewModelTest {
+    private val testDispatcher = StandardTestDispatcher()
+    private val endpoint = ServerEndpoint(serverId = "srv_1", baseUrl = "https://chat.example.com")
+
+    @BeforeEach
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @AfterEach
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `loadMessages fetches history and caches offline`() = runTest {
+        val api = FakeChatApiClient().apply {
+            historyMessages = listOf(
+                ChatMessage(id = "m1", conversationId = "conv_1", role = ChatMessageRole.USER, content = "你好"),
+                ChatMessage(id = "m2", conversationId = "conv_1", role = ChatMessageRole.ASSISTANT, content = "请问有什么可以帮您？"),
+            )
+        }
+        val cache = FakeChatCacheStore()
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_1",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> emptyFlow() },
+            offlineCacheStore = cache,
+        )
+
+        vm.loadMessages()
+        advanceUntilIdle()
+
+        assertEquals(2, vm.uiState.value.messages.size)
+        assertEquals(2, cache.readMessages(endpoint.serverId, "conv_1").size)
+    }
+
+    @Test
+    fun `sendMessage streams text_delta and aggregates tool_start and tool_end into L0 summary`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient().apply {
+            sendResult = AppResult.Success(
+                SendMessageResult(
+                    run = AgentRunSummary(id = "run_42", status = "running"),
+                    userMessage = ChatMessage(
+                        id = "u_msg_1",
+                        conversationId = "conv_1",
+                        role = ChatMessageRole.USER,
+                        content = "汇总季度数据",
+                    ),
+                ),
+            )
+        }
+        val cache = FakeChatCacheStore()
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_1",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = cache,
+        )
+
+        vm.onComposerInputChanged("汇总季度数据")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.isStreaming)
+        assertEquals("run_42", vm.uiState.value.activeRunId)
+
+        // Emit tool_start -> tool_end -> text_delta -> text_delta -> done
+        sseFlow.emit(
+            SseFrame(
+                id = "1",
+                event = "tool_start",
+                data = """{"step_id":"st1","tool_name":"kb_search","human_summary":"检索财务文档"}""",
+                seq = 1L,
+            ),
+        )
+        advanceUntilIdle()
+        val runningAssistant = vm.uiState.value.messages.last()
+        assertEquals(1, runningAssistant.message.toolSteps.size)
+        assertEquals(ChatToolStepStatus.RUNNING, runningAssistant.message.toolSteps.single().status)
+
+        sseFlow.emit(
+            SseFrame(
+                id = "2",
+                event = "tool_end",
+                data = """{"step_id":"st1","tool_name":"kb_search","status":"completed","duration_ms":120}""",
+                seq = 2L,
+            ),
+        )
+        sseFlow.emit(SseFrame(id = "3", event = "text_delta", data = """{"delta":"本季度营收"}""", seq = 3L))
+        sseFlow.emit(SseFrame(id = "4", event = "text_delta", data = """{"delta":"同比增长 18%。"}""", seq = 4L))
+        sseFlow.emit(SseFrame(id = "5", event = "done", data = """{}""", seq = 5L))
+        advanceUntilIdle()
+
+        val finalState = vm.uiState.value
+        assertFalse(finalState.isStreaming)
+        val assistantItem = finalState.messages.last()
+        assertEquals("本季度营收同比增长 18%。", assistantItem.message.content)
+        assertEquals("已查阅 1 项资料", assistantItem.l0ToolSummary)
+        assertEquals(ChatToolStepStatus.COMPLETED, assistantItem.message.toolSteps.single().status)
+    }
+
+    @Test
+    fun `auth_revoked SSE frame terminates streaming and emits SessionRevoked effect`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient()
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_1",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.effects.test {
+            vm.startSseStream(runId = "run_9")
+            advanceUntilIdle()
+
+            sseFlow.emit(
+                SseFrame(
+                    event = FdbSseClient.EVENT_AUTH_REVOKED,
+                    data = """{"status":401}""",
+                ),
+            )
+            advanceUntilIdle()
+
+            assertEquals(ChatEffect.SessionRevoked, awaitItem())
+            assertTrue(vm.uiState.value.sessionRevoked)
+            assertFalse(vm.uiState.value.isStreaming)
+        }
+    }
+
+    @Test
+    fun `stopRun calls stopConversation API and stops streaming`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient()
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_1",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.startSseStream(runId = "run_stop_test")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isStreaming)
+
+        vm.stopRun()
+        advanceUntilIdle()
+
+        assertEquals(1, api.stopCalls)
+        assertFalse(vm.uiState.value.isStreaming)
+    }
+}
+
+private class FakeChatCacheStore : OfflineCacheStore {
+    private val messages = mutableMapOf<String, List<ChatMessage>>()
+
+    override suspend fun clearServerCache(serverId: String) = Unit
+    override suspend fun upsertServerProfile(profile: ServerProfile) = Unit
+    override suspend fun listServerProfiles(): List<ServerProfile> = emptyList()
+    override suspend fun getActiveServerProfile(): ServerProfile? = null
+    override suspend fun setActiveServer(serverId: String) = Unit
+    override suspend fun removeServerProfile(serverId: String) = Unit
+    override suspend fun cacheSpaces(serverId: String, spaces: List<SpaceSummary>) = Unit
+    override suspend fun readSpaces(serverId: String): List<SpaceSummary> = emptyList()
+    override fun observeSpaces(serverId: String): Flow<List<SpaceSummary>> = emptyFlow()
+    override suspend fun cacheConversations(serverId: String, conversations: List<ConversationSummary>) = Unit
+    override suspend fun readConversations(serverId: String): List<ConversationSummary> = emptyList()
+    override fun observeConversations(serverId: String): Flow<List<ConversationSummary>> = emptyFlow()
+    override suspend fun cacheMessages(serverId: String, conversationId: String, messages: List<ChatMessage>) {
+        this.messages["$serverId/$conversationId"] = messages
+    }
+    override suspend fun readMessages(serverId: String, conversationId: String): List<ChatMessage> =
+        messages["$serverId/$conversationId"].orEmpty()
+    override fun observeMessages(serverId: String, conversationId: String): Flow<List<ChatMessage>> = emptyFlow()
+    override suspend fun cacheApprovals(serverId: String, approvals: List<ApprovalItem>) = Unit
+    override suspend fun readApprovals(serverId: String): List<ApprovalItem> = emptyList()
+    override fun observeApprovals(serverId: String): Flow<List<ApprovalItem>> = emptyFlow()
+    override suspend fun cacheBrand(serverId: String, brand: BrandConfig, etag: String?) = Unit
+    override suspend fun readBrand(serverId: String): BrandConfig? = null
+    override suspend fun enqueueOutboxMutation(mutation: OutboxMutation) = Unit
+    override suspend fun listPendingOutboxMutations(serverId: String): List<OutboxMutation> = emptyList()
+    override suspend fun recordOutboxFailure(idempotencyKey: String, lastError: String?) = Unit
+    override suspend fun removeOutboxMutation(idempotencyKey: String) = Unit
+}
+
+private class FakeChatApiClient : FdbaseApiClient {
+    var historyMessages: List<ChatMessage> = emptyList()
+    var sendResult: AppResult<SendMessageResult> = AppResult.Success(SendMessageResult())
+    var stopCalls: Int = 0
+
+    override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
+    override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
+    override suspend fun fetchCapabilitiesWithEtag(baseUrl: String, ifNoneMatch: String?): AppResult<CachedResponse<ServerCapabilities>> =
+        AppResult.Success(CachedResponse(ServerCapabilities(), null, false))
+    override suspend fun fetchShellBootstrap(endpoint: ServerEndpoint, ifNoneMatch: String?): AppResult<CachedResponse<ShellBootstrap>> =
+        AppResult.Success(CachedResponse(ShellBootstrap(), null, false))
+    override suspend fun fetchBrand(endpoint: ServerEndpoint): AppResult<BrandConfig> = AppResult.Success(BrandConfig())
+    override suspend fun login(endpoint: ServerEndpoint, request: LoginRequest): AppResult<LoginResponse> = AppResult.Success(LoginResponse())
+    override suspend fun fetchAuthMe(endpoint: ServerEndpoint): AppResult<ShellAuthMe> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun listAuthSessions(endpoint: ServerEndpoint): AppResult<List<ActiveAuthSession>> = AppResult.Success(emptyList())
+    override suspend fun revokeAuthSession(endpoint: ServerEndpoint, sessionId: String): AppResult<Boolean> = AppResult.Success(true)
+    override suspend fun logout(endpoint: ServerEndpoint): AppResult<Boolean> = AppResult.Success(true)
+    override suspend fun previewPairCode(baseUrl: String, code: String): AppResult<PairCodePreview> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun redeemPairCode(baseUrl: String, request: PairCodeRedeemRequest): AppResult<PairCodeRedeemResponse> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun listOidcProviders(baseUrl: String): AppResult<List<OidcProvider>> = AppResult.Success(emptyList())
+    override suspend fun exchangeDesktopOidcCode(baseUrl: String, request: DesktopExchangeRequest): AppResult<LoginResponse> =
+        AppResult.Success(LoginResponse())
+    override suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>> = AppResult.Success(emptyList())
+    override suspend fun fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?): AppResult<List<FileTreeNode>> =
+        AppResult.Success(emptyList())
+    override suspend fun fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String): AppResult<SpaceFileContent> =
+        AppResult.Success(SpaceFileContent())
+    override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> =
+        AppResult.Success(emptyList())
+    override suspend fun listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ConversationSummary>> =
+        AppResult.Success(emptyList())
+    override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> =
+        AppResult.Success(ConversationSummary(id = "c1", title = "新对话"))
+    override suspend fun fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?): AppResult<ConversationUnreadSummary> =
+        AppResult.Success(ConversationUnreadSummary())
+    override suspend fun listMessages(endpoint: ServerEndpoint, conversationId: String, afterSeq: Long?, limit: Int?): AppResult<List<ChatMessage>> =
+        AppResult.Success(historyMessages)
+    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> =
+        sendResult
+    override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> {
+        stopCalls++
+        return AppResult.Success(true)
+    }
+    override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> =
+        AppResult.Success(true)
+    override suspend fun listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ApprovalItem>> =
+        AppResult.Success(emptyList())
+    override suspend fun fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?): AppResult<ApprovalCountSummary> =
+        AppResult.Success(ApprovalCountSummary())
+    override suspend fun fetchApproval(endpoint: ServerEndpoint, approvalId: String): AppResult<ApprovalItem> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun fetchApprovalTimeline(endpoint: ServerEndpoint, approvalId: String): AppResult<List<ApprovalTimelineEntry>> =
+        AppResult.Success(emptyList())
+    override suspend fun decideApproval(endpoint: ServerEndpoint, approvalId: String, decision: ApprovalDecision, idempotencyKey: String): AppResult<DecideApprovalResponse> =
+        AppResult.Success(DecideApprovalResponse())
+    override suspend fun fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?): AppResult<DashboardOverview> =
+        AppResult.Success(DashboardOverview())
+    override suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest> = AppResult.Success(UiManifest())
+}

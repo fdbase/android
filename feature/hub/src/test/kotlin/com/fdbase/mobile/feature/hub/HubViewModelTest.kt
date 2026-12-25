@@ -1,0 +1,298 @@
+package com.fdbase.mobile.feature.hub
+
+import app.cash.turbine.test
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorCause
+import com.fdbase.mobile.core.common.HumanErrorPresenter
+import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.database.OutboxMutation
+import com.fdbase.mobile.core.model.ApprovalDecision
+import com.fdbase.mobile.core.model.ApprovalItem
+import com.fdbase.mobile.core.model.ApprovalStatus
+import com.fdbase.mobile.core.model.ApprovalTimelineEntry
+import com.fdbase.mobile.core.model.BrandConfig
+import com.fdbase.mobile.core.model.ChatMessage
+import com.fdbase.mobile.core.model.ConversationSummary
+import com.fdbase.mobile.core.model.DashboardOverview
+import com.fdbase.mobile.core.model.FileTreeNode
+import com.fdbase.mobile.core.model.OidcProvider
+import com.fdbase.mobile.core.model.OrgSummary
+import com.fdbase.mobile.core.model.PairCodePreview
+import com.fdbase.mobile.core.model.SearchHit
+import com.fdbase.mobile.core.model.ServerCapabilities
+import com.fdbase.mobile.core.model.ServerProfile
+import com.fdbase.mobile.core.model.ShellAuthMe
+import com.fdbase.mobile.core.model.ShellBootstrap
+import com.fdbase.mobile.core.model.SpaceSummary
+import com.fdbase.mobile.core.model.ToneIrBlock
+import com.fdbase.mobile.core.model.ToneIrDocument
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.model.UiManifestSlot
+import com.fdbase.mobile.core.model.UiManifestSlotMeta
+import com.fdbase.mobile.core.model.UserProfile
+import com.fdbase.mobile.core.network.ActiveAuthSession
+import com.fdbase.mobile.core.network.ApprovalCountSummary
+import com.fdbase.mobile.core.network.CachedResponse
+import com.fdbase.mobile.core.network.ConversationUnreadSummary
+import com.fdbase.mobile.core.network.CreateConversationRequest
+import com.fdbase.mobile.core.network.DecideApprovalResponse
+import com.fdbase.mobile.core.network.DesktopExchangeRequest
+import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.LoginRequest
+import com.fdbase.mobile.core.network.LoginResponse
+import com.fdbase.mobile.core.network.PairCodeRedeemRequest
+import com.fdbase.mobile.core.network.PairCodeRedeemResponse
+import com.fdbase.mobile.core.network.SendMessageRequest
+import com.fdbase.mobile.core.network.SendMessageResult
+import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.network.ServerHealthResponse
+import com.fdbase.mobile.core.network.SpaceFileContent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+
+class HubViewModelTest {
+    private val testDispatcher = StandardTestDispatcher()
+    private val endpoint = ServerEndpoint(serverId = "srv_1", baseUrl = "https://hub.example.com")
+
+    @BeforeEach
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @AfterEach
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `bootstrap load populates workspace, conversations, L1 Tone IR widget and caches offline`() = runTest {
+        val l1Doc = ToneIrDocument(
+            schemaVersion = "tone.blocks/v1",
+            title = "今日概览",
+            blocks = listOf(
+                ToneIrBlock(
+                    id = "m1",
+                    type = "MetricStrip",
+                    items = listOf(
+                        JsonObject(
+                            mapOf(
+                                "label" to JsonPrimitive("活跃任务"),
+                                "value" to JsonPrimitive("12"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val api = FakeHubApiClient().apply {
+            bootstrapResult = AppResult.Success(
+                CachedResponse(
+                    value = ShellBootstrap(
+                        brand = BrandConfig(brandName = "FDBase", brandNameZh = "星核指挥中心"),
+                        me = ShellAuthMe(
+                            user = UserProfile(id = "u1", username = "chen", displayName = "大黄"),
+                            org = OrgSummary(id = "o1", name = "星核团队"),
+                        ),
+                        spaces = listOf(SpaceSummary(id = "s1", slug = "ops", name = "运营空间")),
+                        pendingApprovalsCount = 3,
+                        uiManifest = UiManifest(
+                            slots = listOf(
+                                UiManifestSlot(
+                                    id = "w1",
+                                    slot = "nav.workspace",
+                                    extension = "core.overview",
+                                    title = "Overview",
+                                    renderTier = "l1_block",
+                                    meta = UiManifestSlotMeta(
+                                        platforms = listOf("desktop", "mobile"),
+                                        toneIr = l1Doc,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    etag = "\"v1\"",
+                    notModified = false,
+                ),
+            )
+            conversationsResult = AppResult.Success(
+                listOf(ConversationSummary(id = "conv_1", title = "季度复盘助手", unreadCount = 2)),
+            )
+        }
+        val cache = FakeHubCacheStore()
+        val vm = HubViewModel(endpoint, api, cache)
+
+        vm.load()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertFalse(state.isOffline)
+        assertEquals("星核团队", state.workspaceName)
+        assertEquals("大黄", state.userDisplayName)
+        assertEquals(3, state.pendingApprovalsCount)
+        assertEquals(1, state.conversations.size)
+        assertEquals(1, state.nativeWidgets.size)
+        assertEquals(1, cache.readConversations(endpoint.serverId).size)
+        assertEquals(1, cache.readSpaces(endpoint.serverId).size)
+    }
+
+    @Test
+    fun `offline fallback displays cached data with gentle offline flag when network fails`() = runTest {
+        val cache = FakeHubCacheStore().apply {
+            cacheConversations(
+                endpoint.serverId,
+                listOf(ConversationSummary(id = "conv_cached", title = "离线缓存会话")),
+            )
+            cacheApprovals(
+                endpoint.serverId,
+                listOf(ApprovalItem(id = "a1", title = "审批1", status = ApprovalStatus.PENDING)),
+            )
+            cacheBrand(endpoint.serverId, BrandConfig(brandNameZh = "缓存工作区"), null)
+        }
+        val api = FakeHubApiClient().apply {
+            bootstrapResult = AppResult.Failure(
+                HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")),
+            )
+            conversationsResult = AppResult.Failure(
+                HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")),
+            )
+        }
+
+        val vm = HubViewModel(endpoint, api, cache)
+        vm.load()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state.isOffline)
+        assertNull(state.error)
+        assertEquals("缓存工作区", state.workspaceName)
+        assertEquals(1, state.pendingApprovalsCount)
+        assertEquals("conv_cached", state.conversations.single().id)
+    }
+
+    @Test
+    fun `createNewConversation prepends conversation and emits OpenConversation effect`() = runTest {
+        val api = FakeHubApiClient().apply {
+            createdConversation = ConversationSummary(id = "conv_new_99", title = "新对话")
+        }
+        val cache = FakeHubCacheStore()
+        val vm = HubViewModel(endpoint, api, cache)
+
+        vm.effects.test {
+            vm.createNewConversation()
+            advanceUntilIdle()
+
+            val effect = awaitItem()
+            assertEquals(HubEffect.OpenConversation("conv_new_99"), effect)
+            assertEquals("conv_new_99", vm.uiState.value.conversations.first().id)
+        }
+    }
+}
+
+private class FakeHubCacheStore : OfflineCacheStore {
+    private val spaces = mutableMapOf<String, List<SpaceSummary>>()
+    private val convs = mutableMapOf<String, List<ConversationSummary>>()
+    private val approvals = mutableMapOf<String, List<ApprovalItem>>()
+    private val brands = mutableMapOf<String, BrandConfig>()
+
+    override suspend fun clearServerCache(serverId: String) = Unit
+    override suspend fun upsertServerProfile(profile: ServerProfile) = Unit
+    override suspend fun listServerProfiles(): List<ServerProfile> = emptyList()
+    override suspend fun getActiveServerProfile(): ServerProfile? = null
+    override suspend fun setActiveServer(serverId: String) = Unit
+    override suspend fun removeServerProfile(serverId: String) = Unit
+    override suspend fun cacheSpaces(serverId: String, spaces: List<SpaceSummary>) { this.spaces[serverId] = spaces }
+    override suspend fun readSpaces(serverId: String): List<SpaceSummary> = spaces[serverId].orEmpty()
+    override fun observeSpaces(serverId: String): Flow<List<SpaceSummary>> = emptyFlow()
+    override suspend fun cacheConversations(serverId: String, conversations: List<ConversationSummary>) { convs[serverId] = conversations }
+    override suspend fun readConversations(serverId: String): List<ConversationSummary> = convs[serverId].orEmpty()
+    override fun observeConversations(serverId: String): Flow<List<ConversationSummary>> = emptyFlow()
+    override suspend fun cacheMessages(serverId: String, conversationId: String, messages: List<ChatMessage>) = Unit
+    override suspend fun readMessages(serverId: String, conversationId: String): List<ChatMessage> = emptyList()
+    override fun observeMessages(serverId: String, conversationId: String): Flow<List<ChatMessage>> = emptyFlow()
+    override suspend fun cacheApprovals(serverId: String, approvals: List<ApprovalItem>) { this.approvals[serverId] = approvals }
+    override suspend fun readApprovals(serverId: String): List<ApprovalItem> = approvals[serverId].orEmpty()
+    override fun observeApprovals(serverId: String): Flow<List<ApprovalItem>> = emptyFlow()
+    override suspend fun cacheBrand(serverId: String, brand: BrandConfig, etag: String?) { brands[serverId] = brand }
+    override suspend fun readBrand(serverId: String): BrandConfig? = brands[serverId]
+    override suspend fun enqueueOutboxMutation(mutation: OutboxMutation) = Unit
+    override suspend fun listPendingOutboxMutations(serverId: String): List<OutboxMutation> = emptyList()
+    override suspend fun recordOutboxFailure(idempotencyKey: String, lastError: String?) = Unit
+    override suspend fun removeOutboxMutation(idempotencyKey: String) = Unit
+}
+
+private class FakeHubApiClient : FdbaseApiClient {
+    var bootstrapResult: AppResult<CachedResponse<ShellBootstrap>> =
+        AppResult.Success(CachedResponse(ShellBootstrap(), null, false))
+    var conversationsResult: AppResult<List<ConversationSummary>> = AppResult.Success(emptyList())
+    var createdConversation: ConversationSummary = ConversationSummary(id = "c1", title = "新对话")
+
+    override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
+    override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
+    override suspend fun fetchCapabilitiesWithEtag(baseUrl: String, ifNoneMatch: String?): AppResult<CachedResponse<ServerCapabilities>> =
+        AppResult.Success(CachedResponse(ServerCapabilities(), null, false))
+    override suspend fun fetchShellBootstrap(endpoint: ServerEndpoint, ifNoneMatch: String?): AppResult<CachedResponse<ShellBootstrap>> =
+        bootstrapResult
+    override suspend fun fetchBrand(endpoint: ServerEndpoint): AppResult<BrandConfig> = AppResult.Success(BrandConfig())
+    override suspend fun login(endpoint: ServerEndpoint, request: LoginRequest): AppResult<LoginResponse> = AppResult.Success(LoginResponse())
+    override suspend fun fetchAuthMe(endpoint: ServerEndpoint): AppResult<ShellAuthMe> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun listAuthSessions(endpoint: ServerEndpoint): AppResult<List<ActiveAuthSession>> = AppResult.Success(emptyList())
+    override suspend fun revokeAuthSession(endpoint: ServerEndpoint, sessionId: String): AppResult<Boolean> = AppResult.Success(true)
+    override suspend fun logout(endpoint: ServerEndpoint): AppResult<Boolean> = AppResult.Success(true)
+    override suspend fun previewPairCode(baseUrl: String, code: String): AppResult<PairCodePreview> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun redeemPairCode(baseUrl: String, request: PairCodeRedeemRequest): AppResult<PairCodeRedeemResponse> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun listOidcProviders(baseUrl: String): AppResult<List<OidcProvider>> = AppResult.Success(emptyList())
+    override suspend fun exchangeDesktopOidcCode(baseUrl: String, request: DesktopExchangeRequest): AppResult<LoginResponse> =
+        AppResult.Success(LoginResponse())
+    override suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>> = AppResult.Success(emptyList())
+    override suspend fun fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?): AppResult<List<FileTreeNode>> =
+        AppResult.Success(emptyList())
+    override suspend fun fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String): AppResult<SpaceFileContent> =
+        AppResult.Success(SpaceFileContent())
+    override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> =
+        AppResult.Success(emptyList())
+    override suspend fun listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ConversationSummary>> =
+        conversationsResult
+    override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> =
+        AppResult.Success(createdConversation)
+    override suspend fun fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?): AppResult<ConversationUnreadSummary> =
+        AppResult.Success(ConversationUnreadSummary())
+    override suspend fun listMessages(endpoint: ServerEndpoint, conversationId: String, afterSeq: Long?, limit: Int?): AppResult<List<ChatMessage>> =
+        AppResult.Success(emptyList())
+    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> =
+        AppResult.Success(SendMessageResult())
+    override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> = AppResult.Success(true)
+    override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> =
+        AppResult.Success(true)
+    override suspend fun listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ApprovalItem>> =
+        AppResult.Success(emptyList())
+    override suspend fun fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?): AppResult<ApprovalCountSummary> =
+        AppResult.Success(ApprovalCountSummary())
+    override suspend fun fetchApproval(endpoint: ServerEndpoint, approvalId: String): AppResult<ApprovalItem> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun fetchApprovalTimeline(endpoint: ServerEndpoint, approvalId: String): AppResult<List<ApprovalTimelineEntry>> =
+        AppResult.Success(emptyList())
+    override suspend fun decideApproval(endpoint: ServerEndpoint, approvalId: String, decision: ApprovalDecision, idempotencyKey: String): AppResult<DecideApprovalResponse> =
+        AppResult.Success(DecideApprovalResponse())
+    override suspend fun fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?): AppResult<DashboardOverview> =
+        AppResult.Success(DashboardOverview())
+    override suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest> = AppResult.Success(UiManifest())
+}

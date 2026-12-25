@@ -7,7 +7,12 @@ android {
 }
 
 dependencies {
+    implementation(projects.core.toneir)
     implementation(projects.core.network)
     implementation(projects.core.security)
     implementation(projects.core.database)
+    implementation(libs.androidx.datastore.preferences)
+
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.turbine)
 }

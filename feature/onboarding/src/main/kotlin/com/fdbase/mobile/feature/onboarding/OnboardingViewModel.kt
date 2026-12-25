@@ -1,0 +1,672 @@
+package com.fdbase.mobile.feature.onboarding
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.common.FdbLogger
+import com.fdbase.mobile.core.common.HumanError
+import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.model.OidcProvider
+import com.fdbase.mobile.core.model.ServerProfile
+import com.fdbase.mobile.core.model.VersionSkewEvaluator
+import com.fdbase.mobile.core.model.VersionSkewState
+import com.fdbase.mobile.core.network.DesktopExchangeRequest
+import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.LoginRequest
+import com.fdbase.mobile.core.network.PairCodeRedeemRequest
+import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.security.CredentialVault
+import com.fdbase.mobile.core.security.OidcCallbackVerification
+import com.fdbase.mobile.core.security.OidcPkceCoordinator
+import com.fdbase.mobile.core.security.OidcPkceSession
+import com.fdbase.mobile.core.security.OriginValidationResult
+import com.fdbase.mobile.core.security.PairCodeUriValidator
+import com.fdbase.mobile.core.security.PairUriRejectionReason
+import com.fdbase.mobile.core.security.ServerCredentials
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.net.URI
+import java.security.MessageDigest
+import java.util.UUID
+
+class OnboardingViewModel(
+    private val apiClient: FdbaseApiClient,
+    private val credentialVault: CredentialVault,
+    private val offlineCacheStore: OfflineCacheStore,
+    private val oidcCoordinator: OidcPkceCoordinator = OidcPkceCoordinator(),
+    private val clientVersion: String = DEFAULT_CLIENT_VERSION,
+    private val allowDebugLoopbackHttp: Boolean = true,
+    private val deviceName: String = DEFAULT_DEVICE_NAME,
+    private val deviceIdProvider: () -> String = { UUID.randomUUID().toString() },
+    private val onSpkiPinApproved: (host: String, spkiSha256: String, replace: Boolean) -> Unit = { _, _, _ -> },
+    private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(OnboardingUiState())
+    val uiState: StateFlow<OnboardingUiState> = _uiState.asStateFlow()
+
+    private val _effects = Channel<OnboardingEffect>(Channel.BUFFERED)
+    val effects: Flow<OnboardingEffect> = _effects.receiveAsFlow()
+
+    private var pendingOidcSession: OidcPkceSession? = null
+    private var pendingOidcOrigin: String? = null
+    private var pendingOidcServerId: String? = null
+
+    val hasPendingOidcSession: Boolean
+        get() = pendingOidcSession != null
+
+    fun onServerUrlChanged(value: String) {
+        _uiState.update { current ->
+            current.copy(
+                serverUrlInput = value,
+                error = null,
+            )
+        }
+    }
+
+    fun onUsernameChanged(value: String) {
+        _uiState.update { it.copy(usernameInput = value, error = null) }
+    }
+
+    fun onPasswordChanged(value: String) {
+        _uiState.update { it.copy(passwordInput = value, error = null) }
+    }
+
+    fun onPairCodeChanged(value: String) {
+        _uiState.update { it.copy(pairCodeInput = value, error = null) }
+    }
+
+    fun dismissSkewWarning() {
+        _uiState.update { it.copy(skewWarningDismissed = true) }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(error = null) }
+    }
+
+    fun probeServer() {
+        val rawInput = _uiState.value.serverUrlInput.trim()
+        val normalized = validateAndNormalizeOrigin(rawInput) ?: return
+        val serverId = deriveServerId(normalized)
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isProbing = true,
+                    normalizedServerUrl = normalized,
+                    serverId = serverId,
+                    capabilities = null,
+                    versionSkew = null,
+                    skewWarningDismissed = false,
+                    oidcProviders = kotlinx.collections.immutable.persistentListOf(),
+                    untrustedCertificate = null,
+                    error = null,
+                )
+            }
+
+            when (val result = apiClient.fetchCapabilities(normalized)) {
+                is AppResult.Success -> {
+                    val capabilities = result.value
+                    val skew = VersionSkewEvaluator.evaluate(
+                        clientVersion = clientVersion,
+                        capabilities = capabilities,
+                    )
+                    val providers = if (capabilities.oidcEnabled && skew !is VersionSkewState.HardBlock) {
+                        apiClient.listOidcProviders(normalized).getOrNull().orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isProbing = false,
+                            capabilities = capabilities,
+                            versionSkew = skew,
+                            oidcProviders = providers.toImmutableList(),
+                            error = null,
+                        )
+                    }
+                }
+
+                is AppResult.Failure -> {
+                    val certPrompt = extractUntrustedCertPrompt(result.error, normalized)
+                    _uiState.update {
+                        it.copy(
+                            isProbing = false,
+                            untrustedCertificate = certPrompt,
+                            error = if (certPrompt == null) result.error else null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun confirmTrustCertificate() {
+        val prompt = _uiState.value.untrustedCertificate ?: return
+        val serverId = _uiState.value.serverId ?: return
+        val pin = prompt.spkiSha256.trim()
+        if (pin.isEmpty()) {
+            _uiState.update { it.copy(untrustedCertificate = null) }
+            return
+        }
+
+        viewModelScope.launch {
+            val updatedPins = if (prompt.isPinMismatch) {
+                setOf(pin)
+            } else {
+                credentialVault.readSpkiPins(serverId) + pin
+            }
+            credentialVault.saveSpkiPins(serverId, updatedPins)
+            onSpkiPinApproved(prompt.host, pin, prompt.isPinMismatch)
+            _uiState.update { it.copy(untrustedCertificate = null, error = null) }
+            probeServer()
+        }
+    }
+
+    fun dismissTrustCertificate() {
+        _uiState.update { it.copy(untrustedCertificate = null) }
+    }
+
+    fun submitPasswordLogin() {
+        val state = _uiState.value
+        val origin = state.normalizedServerUrl
+        val serverId = state.serverId
+        if (origin == null || serverId == null || state.isHardBlocked) {
+            return
+        }
+        val username = state.usernameInput.trim()
+        val password = state.passwordInput
+        if (username.isEmpty() || password.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    error = HumanError(
+                        title = "请完善登录信息",
+                        message = "请输入账号和密码后再试。",
+                        recoveryAction = ErrorRecoveryAction.FIX_INPUT,
+                    ),
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthenticating = true, error = null) }
+            val endpoint = ServerEndpoint(serverId = serverId, baseUrl = origin)
+            val request = LoginRequest(
+                username = username,
+                password = password,
+                deviceName = deviceName,
+                issueDesktopToken = true,
+            )
+            when (val result = apiClient.login(endpoint, request)) {
+                is AppResult.Success -> {
+                    val response = result.value
+                    val existingPins = credentialVault.readSpkiPins(serverId)
+                    credentialVault.saveCredentials(
+                        serverId = serverId,
+                        credentials = ServerCredentials(
+                            bearerToken = response.desktopToken,
+                            sessionCookie = response.sessionCookie,
+                            sessionId = response.sessionId,
+                            tokenExpiresAt = response.desktopTokenExpiresAt ?: response.expiresAt,
+                            spkiPins = existingPins,
+                        ),
+                    )
+                    val profile = persistAuthenticatedServer(
+                        serverId = serverId,
+                        origin = origin,
+                        displayName = response.org?.name ?: hostLabel(origin),
+                        serverVersion = state.capabilities?.serverVersion,
+                        spkiPin = existingPins.firstOrNull(),
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isAuthenticating = false,
+                            passwordInput = "",
+                            error = null,
+                        )
+                    }
+                    _effects.send(OnboardingEffect.Authenticated(profile))
+                }
+
+                is AppResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            isAuthenticating = false,
+                            error = result.error,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun startOidcLogin(
+        provider: OidcProvider,
+        redirectUri: String = DEFAULT_OIDC_REDIRECT_URI,
+    ) {
+        val state = _uiState.value
+        val origin = state.normalizedServerUrl ?: return
+        val serverId = state.serverId ?: return
+        if (state.isHardBlocked) return
+
+        viewModelScope.launch {
+            val session = runCatching { oidcCoordinator.createSession(provider.slug) }.getOrNull()
+            if (session == null) {
+                _uiState.update {
+                    it.copy(
+                        error = HumanError(
+                            title = "无法发起企业单点登录",
+                            message = "该登录方式暂不可用，请选择其他登录方式或联系管理员。",
+                            recoveryAction = ErrorRecoveryAction.CONTACT_ADMIN,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val authUrl = runCatching {
+                oidcCoordinator.buildAuthorizationUrl(
+                    serverOrigin = origin,
+                    redirectUri = redirectUri,
+                    session = session,
+                    allowDebugLoopbackHttp = allowDebugLoopbackHttp,
+                )
+            }.getOrNull()
+            if (authUrl == null) {
+                _uiState.update {
+                    it.copy(
+                        error = HumanError(
+                            title = "无法打开安全登录页",
+                            message = "请核对工作区地址后重试。",
+                            recoveryAction = ErrorRecoveryAction.FIX_INPUT,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            pendingOidcSession = session
+            pendingOidcOrigin = origin
+            pendingOidcServerId = serverId
+            _effects.send(OnboardingEffect.LaunchCustomTab(authUrl))
+        }
+    }
+
+    fun handleOidcCallback(callbackUri: String) {
+        val session = pendingOidcSession
+        val origin = pendingOidcOrigin
+        val serverId = pendingOidcServerId
+        if (session == null || origin == null || serverId == null) {
+            _uiState.update {
+                it.copy(
+                    error = HumanError(
+                        title = "登录回跳已失效",
+                        message = "请重新点击企业单点登录发起认证。",
+                        recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                    ),
+                )
+            }
+            return
+        }
+
+        val verification = oidcCoordinator.verifyCallback(session, callbackUri)
+        pendingOidcSession = null
+
+        when (verification) {
+            is OidcCallbackVerification.Verified -> {
+                viewModelScope.launch {
+                    _uiState.update { it.copy(isAuthenticating = true, error = null) }
+                    val request = DesktopExchangeRequest(
+                        code = verification.code,
+                        codeVerifier = verification.codeVerifier,
+                        deviceName = deviceName,
+                    )
+                    when (val result = apiClient.exchangeDesktopOidcCode(origin, request)) {
+                        is AppResult.Success -> {
+                            val response = result.value
+                            val existingPins = credentialVault.readSpkiPins(serverId)
+                            credentialVault.saveCredentials(
+                                serverId = serverId,
+                                credentials = ServerCredentials(
+                                    bearerToken = response.desktopToken,
+                                    sessionCookie = response.sessionCookie,
+                                    sessionId = response.sessionId,
+                                    tokenExpiresAt = response.desktopTokenExpiresAt ?: response.expiresAt,
+                                    spkiPins = existingPins,
+                                ),
+                            )
+                            val profile = persistAuthenticatedServer(
+                                serverId = serverId,
+                                origin = origin,
+                                displayName = response.org?.name ?: hostLabel(origin),
+                                serverVersion = _uiState.value.capabilities?.serverVersion,
+                                spkiPin = existingPins.firstOrNull(),
+                            )
+                            _uiState.update { it.copy(isAuthenticating = false, error = null) }
+                            _effects.send(OnboardingEffect.Authenticated(profile))
+                        }
+
+                        is AppResult.Failure -> {
+                            _uiState.update { it.copy(isAuthenticating = false, error = result.error) }
+                        }
+                    }
+                }
+            }
+
+            is OidcCallbackVerification.SessionExpired -> {
+                _uiState.update {
+                    it.copy(
+                        error = HumanError(
+                            title = "登录会话已超时",
+                            message = "为保障安全，请重新发起单点登录。",
+                            recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                        ),
+                    )
+                }
+            }
+
+            is OidcCallbackVerification.StateMismatch,
+            is OidcCallbackVerification.MissingAuthorizationCode,
+            is OidcCallbackVerification.ProviderError -> {
+                FdbLogger.w(TAG, "OIDC callback verification failed")
+                _uiState.update {
+                    it.copy(
+                        error = HumanError(
+                            title = "安全校验未通过",
+                            message = "登录回调校验失败，已自动取消本次登录，请重试。",
+                            recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Handles an incoming `fdb://pair` deep link strictly via two-step anti-CSRF flow:
+     * validates origin & code, calls non-consuming preview ONLY, and waits for explicit
+     * user tap on「确认连接」before calling redeem.
+     */
+    fun handlePairDeepLink(origin: String, code: String) {
+        val normalized = validateAndNormalizeOrigin(origin) ?: return
+        val cleanCode = code.trim()
+        if (cleanCode.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    error = HumanError(
+                        title = "配对链接不完整",
+                        message = "缺少有效的配对码，请在电脑端重新生成二维码。",
+                        recoveryAction = ErrorRecoveryAction.FIX_INPUT,
+                    ),
+                )
+            }
+            return
+        }
+        val serverId = deriveServerId(normalized)
+        _uiState.update {
+            it.copy(
+                serverUrlInput = normalized,
+                normalizedServerUrl = normalized,
+                serverId = serverId,
+                pairCodeInput = cleanCode,
+                error = null,
+            )
+        }
+        previewPairCode(overrideOrigin = normalized, overrideCode = cleanCode)
+    }
+
+    /**
+     * Step 1 of two-step anti-CSRF pairing: calls non-consuming `POST /api/v1/auth/pair-codes/preview`.
+     * NEVER redeems the code automatically.
+     */
+    fun previewPairCode(
+        overrideOrigin: String? = null,
+        overrideCode: String? = null,
+    ) {
+        val state = _uiState.value
+        val rawOrigin = overrideOrigin ?: state.normalizedServerUrl ?: state.serverUrlInput.trim()
+        val origin = validateAndNormalizeOrigin(rawOrigin) ?: return
+        val code = (overrideCode ?: state.pairCodeInput).trim()
+        if (code.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    error = HumanError(
+                        title = "请输入配对码",
+                        message = "请先在电脑端生成配对码后再输入。",
+                        recoveryAction = ErrorRecoveryAction.FIX_INPUT,
+                    ),
+                )
+            }
+            return
+        }
+        if (state.isHardBlocked) return
+
+        val serverId = deriveServerId(origin)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    normalizedServerUrl = origin,
+                    serverId = serverId,
+                    isPreviewingPair = true,
+                    error = null,
+                )
+            }
+            when (val result = apiClient.previewPairCode(origin, code)) {
+                is AppResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isPreviewingPair = false,
+                            pairConfirmation = PairConfirmationState(
+                                origin = origin,
+                                code = code,
+                                preview = result.value,
+                                isRedeeming = false,
+                            ),
+                            error = null,
+                        )
+                    }
+                }
+
+                is AppResult.Failure -> {
+                    val certPrompt = extractUntrustedCertPrompt(result.error, origin)
+                    _uiState.update {
+                        it.copy(
+                            isPreviewingPair = false,
+                            untrustedCertificate = certPrompt,
+                            error = if (certPrompt == null) result.error else null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Step 2 of two-step anti-CSRF pairing: invoked ONLY after explicit tap on primary CTA「确认连接」.
+     * Enforces `enrollNode = false` for mobile clients.
+     */
+    fun confirmPairRedeem() {
+        val confirmation = _uiState.value.pairConfirmation ?: return
+        if (confirmation.isRedeeming) return
+        val serverId = deriveServerId(confirmation.origin)
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    pairConfirmation = confirmation.copy(isRedeeming = true),
+                    error = null,
+                )
+            }
+            val request = PairCodeRedeemRequest(
+                code = confirmation.code,
+                deviceId = deviceIdProvider(),
+                deviceName = deviceName,
+                enrollNode = false,
+            )
+            when (val result = apiClient.redeemPairCode(confirmation.origin, request)) {
+                is AppResult.Success -> {
+                    val redeemed = result.value
+                    val existingPins = credentialVault.readSpkiPins(serverId)
+                    credentialVault.saveCredentials(
+                        serverId = serverId,
+                        credentials = ServerCredentials(
+                            bearerToken = redeemed.result.desktopToken,
+                            sessionCookie = redeemed.sessionCookie,
+                            sessionId = redeemed.result.sessionId,
+                            tokenExpiresAt = redeemed.result.desktopTokenExpiresAt,
+                            spkiPins = existingPins,
+                        ),
+                    )
+                    val profile = persistAuthenticatedServer(
+                        serverId = serverId,
+                        origin = confirmation.origin,
+                        displayName = redeemed.result.org?.name
+                            ?: confirmation.preview.orgName.ifBlank { hostLabel(confirmation.origin) },
+                        serverVersion = _uiState.value.capabilities?.serverVersion,
+                        spkiPin = existingPins.firstOrNull(),
+                    )
+                    _uiState.update {
+                        it.copy(
+                            pairConfirmation = null,
+                            pairCodeInput = "",
+                            error = null,
+                        )
+                    }
+                    _effects.send(OnboardingEffect.Authenticated(profile))
+                }
+
+                is AppResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            pairConfirmation = null,
+                            error = result.error,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelPairConfirmation() {
+        _uiState.update { it.copy(pairConfirmation = null) }
+    }
+
+    private suspend fun persistAuthenticatedServer(
+        serverId: String,
+        origin: String,
+        displayName: String,
+        serverVersion: String?,
+        spkiPin: String?,
+    ): ServerProfile {
+        val now = clockEpochMs()
+        val profile = ServerProfile(
+            id = serverId,
+            name = displayName.ifBlank { hostLabel(origin) },
+            baseUrl = origin,
+            spkiPinSha256 = spkiPin,
+            addedAtEpochMs = now,
+            lastConnectedAtEpochMs = now,
+            serverVersion = serverVersion,
+            isActive = true,
+        )
+        offlineCacheStore.upsertServerProfile(profile)
+        offlineCacheStore.setActiveServer(serverId)
+        return profile
+    }
+
+    private fun validateAndNormalizeOrigin(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    error = HumanError(
+                        title = "请输入工作区地址",
+                        message = "填写团队提供的工作区网址后再试。",
+                        recoveryAction = ErrorRecoveryAction.FIX_INPUT,
+                    ),
+                )
+            }
+            return null
+        }
+        val candidate = if (!trimmed.contains("://")) "https://$trimmed" else trimmed
+        return when (val check = PairCodeUriValidator.validateOrigin(candidate, allowDebugLoopbackHttp)) {
+            is OriginValidationResult.Valid -> check.normalizedOrigin
+            is OriginValidationResult.Invalid -> {
+                val msg = when (check.reason) {
+                    PairUriRejectionReason.INSECURE_ORIGIN_SCHEME ->
+                        "请使用加密连接地址，确保账号与资料传输安全。"
+                    PairUriRejectionReason.USERINFO_NOT_ALLOWED ->
+                        "地址格式包含不支持的身份前缀，请核对后重新输入。"
+                    PairUriRejectionReason.ORIGIN_HAS_PATH_OR_QUERY ->
+                        "只需输入工作区根地址，无需附加多余路径或参数。"
+                    else ->
+                        "无法识别该工作区地址，请核对拼写后重试。"
+                }
+                _uiState.update {
+                    it.copy(
+                        error = HumanError(
+                            title = "工作区地址格式不正确",
+                            message = msg,
+                            recoveryAction = ErrorRecoveryAction.FIX_INPUT,
+                        ),
+                    )
+                }
+                null
+            }
+        }
+    }
+
+    private fun extractUntrustedCertPrompt(
+        error: HumanError,
+        origin: String,
+    ): UntrustedCertificatePrompt? {
+        if (error.recoveryAction != ErrorRecoveryAction.TRUST_CERTIFICATE) return null
+        val diag = error.diagnostic.orEmpty()
+        val isMismatch = diag.startsWith("pin_mismatch")
+        val resolvedPin = if (isMismatch) {
+            ACTUAL_SPKI_PATTERN.find(diag)?.groupValues?.getOrNull(1)
+        } else {
+            SPKI_PATTERN.find(diag)?.value
+        } ?: return null
+        val host = HOST_PATTERN.find(diag)?.groupValues?.getOrNull(1)
+            ?: hostLabel(origin)
+        val subject = SUBJECT_PATTERN.find(diag)?.groupValues?.getOrNull(1)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: host
+        return UntrustedCertificatePrompt(
+            host = host,
+            subjectDn = subject,
+            spkiSha256 = resolvedPin,
+            isPinMismatch = isMismatch,
+        )
+    }
+
+    private fun hostLabel(origin: String): String =
+        runCatching { URI(origin).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: origin
+
+    companion object {
+        private const val TAG = "OnboardingViewModel"
+        const val DEFAULT_CLIENT_VERSION = "0.1.0"
+        const val DEFAULT_DEVICE_NAME = "Android"
+        const val DEFAULT_OIDC_REDIRECT_URI = "fdb://auth/callback"
+
+        private val SPKI_PATTERN = Regex("""sha256/[A-Za-z0-9+/=]{20,64}""")
+        private val ACTUAL_SPKI_PATTERN = Regex("""actual=(sha256/[A-Za-z0-9+/=]{20,64})""")
+        private val HOST_PATTERN = Regex("""host=([^\s]+)""")
+        private val SUBJECT_PATTERN = Regex("""subject=(.+?)\s+spki=""")
+
+        fun deriveServerId(normalizedOrigin: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(normalizedOrigin.lowercase().encodeToByteArray())
+                .joinToString("") { b -> "%02x".format(b) }
+            return "srv_${digest.take(16)}"
+        }
+    }
+}

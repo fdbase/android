@@ -11,4 +11,7 @@ dependencies {
     implementation(projects.core.network)
     implementation(projects.core.security)
     implementation(projects.core.database)
+
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.turbine)
 }

@@ -23,7 +23,9 @@ import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.ToneIrActionExecutor
 import com.fdbase.mobile.core.network.ToneIrActionOutcome
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
+import com.fdbase.mobile.core.toneir.DefaultToneIrValidator
 import com.fdbase.mobile.core.toneir.ToneIrActionStatus
+import com.fdbase.mobile.core.toneir.ToneIrParseResult
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CancellationException
@@ -794,6 +796,40 @@ class ChatViewModel(
             }
 
             is ToneIrActionOutcome.Succeeded -> {
+                val updatedJson = outcome.updatedToneIrJson
+                if (updatedJson != null) {
+                    when (val parsed = DefaultToneIrValidator.parseAndValidate(updatedJson)) {
+                        is ToneIrParseResult.Valid -> {
+                            _uiState.update { state ->
+                                state.copy(
+                                    messages = state.messages.map { item ->
+                                        if (item.message.id == messageId) {
+                                            item.copy(inlineToneIr = parsed.document)
+                                        } else {
+                                            item
+                                        }
+                                    }.toImmutableList(),
+                                )
+                            }
+                            setInlineActionStatus(messageId, ToneIrActionStatus.Succeeded(outcome.message))
+                        }
+
+                        is ToneIrParseResult.Invalid -> {
+                            setInlineActionStatus(
+                                messageId,
+                                ToneIrActionStatus.Failed(
+                                    HumanError(
+                                        title = "此视图暂时无法展示",
+                                        message = "扩展返回的新视图未通过安全校验，已自动保护拦截。",
+                                        recoveryAction = ErrorRecoveryAction.DISMISS,
+                                        diagnostic = parsed.validation.issues.firstOrNull()?.let { "${it.code} @ ${it.path}" },
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    return
+                }
                 setInlineActionStatus(messageId, ToneIrActionStatus.Succeeded(outcome.message))
             }
 

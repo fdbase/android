@@ -447,7 +447,7 @@ class HubViewModelTest {
                 if (method == "GET" && slug == "ext-pm" && path == "mobile/milestones") {
                     fetchCount++
                     AppResult.Success(if (fetchCount == 1) initialDoc else refreshedDoc)
-                } else if (method == "POST" && slug == "ext-pm" && path == "mobile/actions/bump") {
+                } else if (method == "POST" && slug == "ext-pm" && path == "actions/bump") {
                     AppResult.Success("""{"status":"succeeded"}""")
                 } else {
                     AppResult.Success("{}")
@@ -468,11 +468,11 @@ class HubViewModelTest {
         advanceUntilIdle()
         assertEquals("V1", (vm.uiState.value.dynamicSlots.single().loadState as DynamicToneIrLoadState.Ready).document.title)
 
-        // 1. Extension proxy action succeeds and refreshes dynamic Tone IR slot from V1 -> V2
+        // 1. Non-mobile extension write action uses POST and refreshes dynamic Tone IR slot from V1 -> V2
         vm.executeToneAction(
             slotId = "pm.milestones.timeline",
             pluginSlug = "ext-pm",
-            actionUri = "/api/v1/ext/routes/ext-pm/mobile/actions/bump",
+            actionUri = "/api/v1/ext/routes/ext-pm/actions/bump",
             params = mapOf("step" to "1"),
         )
         advanceUntilIdle()
@@ -492,6 +492,80 @@ class HubViewModelTest {
         assertEquals("apr_99", (status as ToneIrActionStatus.PendingApproval).approvalId)
         assertEquals(1, vm.uiState.value.pendingApprovalsCount)
         assertTrue(vm.uiState.value.showApprovalsSummary)
+    }
+
+    @Test
+    fun `clicking mobile GET ToneIR button updates dynamic slot in place without overwriting with old endpoint and blocks invalid payload`() = runTest {
+        val summaryDoc = """{"schema_version":"tone.blocks/v1","title":"项目概览","blocks":[{"id":"m1","type":"MetricStrip","items":[{"label":"活跃项目","value":"2"}]}]}"""
+        val milestonesDoc = """{"schema_version":"tone.blocks/v1","title":"里程碑时间轴","blocks":[{"id":"m2","type":"MetricStrip","items":[{"label":"里程碑","value":"5"}]}]}"""
+        val xssDoc = """{"schema_version":"tone.blocks/v1","title":"<script>alert(1)</script>","blocks":[{"id":"m3","type":"MetricStrip"}]}"""
+
+        val recordedCalls = mutableListOf<String>()
+        val api = FakeHubApiClient().apply {
+            bootstrapResult = AppResult.Success(
+                CachedResponse(
+                    value = ShellBootstrap(
+                        uiManifest = UiManifest(
+                            extensions = listOf(UiManifestExtension(slug = "ext-pm", enabled = true)),
+                            slots = listOf(
+                                UiManifestSlot(
+                                    id = "pm-workspace",
+                                    slot = "nav.workspace",
+                                    extension = "ext-pm",
+                                    title = "PM",
+                                    renderMode = "iframe",
+                                    entry = "/apps/ext-pm/index.html",
+                                    meta = UiManifestSlotMeta(
+                                        platforms = listOf("web", "desktop"),
+                                        mobileFallback = MobileFallbackPolicy(mode = MobileFallbackMode.SUMMARY_CARD),
+                                        toneIrEndpoint = "/api/v1/ext/routes/ext-pm/mobile/summary",
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    etag = "\"pm-v1\"",
+                    notModified = false,
+                ),
+            )
+            extensionRouteHandler = { slug, path, method ->
+                recordedCalls.add("$method:$slug/$path")
+                when ("$method:$slug/$path") {
+                    "GET:ext-pm/mobile/summary" -> AppResult.Success(summaryDoc)
+                    "GET:ext-pm/mobile/milestones" -> AppResult.Success(milestonesDoc)
+                    "GET:ext-pm/mobile/malicious" -> AppResult.Success(xssDoc)
+                    else -> AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(405)))
+                }
+            }
+        }
+
+        val vm = HubViewModel(endpoint, api, FakeHubCacheStore())
+        vm.load()
+        advanceUntilIdle()
+        assertEquals(listOf("GET:ext-pm/mobile/summary"), recordedCalls)
+        assertEquals("项目概览", (vm.uiState.value.dynamicSlots.single().loadState as DynamicToneIrLoadState.Ready).document.title)
+
+        // Click button targeting /api/v1/ext/routes/ext-pm/mobile/milestones -> uses GET, validates & updates slot in place (no follow-up summary overwrite)
+        vm.executeToneAction(
+            slotId = "pm-workspace",
+            pluginSlug = "ext-pm",
+            actionUri = "/api/v1/ext/routes/ext-pm/mobile/milestones",
+            params = mapOf("board" to "b1"),
+        )
+        advanceUntilIdle()
+        assertEquals(listOf("GET:ext-pm/mobile/summary", "GET:ext-pm/mobile/milestones"), recordedCalls)
+        assertEquals("里程碑时间轴", (vm.uiState.value.dynamicSlots.single().loadState as DynamicToneIrLoadState.Ready).document.title)
+        assertTrue(vm.uiState.value.actionStatusBySlotId["pm-workspace"] is ToneIrActionStatus.Succeeded)
+
+        // Invalid XSS Tone IR response from GET is rejected fail-closed without clobbering existing validated document
+        vm.executeToneAction(
+            slotId = "pm-workspace",
+            pluginSlug = "ext-pm",
+            actionUri = "/api/v1/ext/routes/ext-pm/mobile/malicious",
+        )
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.actionStatusBySlotId["pm-workspace"] is ToneIrActionStatus.Failed)
+        assertEquals("里程碑时间轴", (vm.uiState.value.dynamicSlots.single().loadState as DynamicToneIrLoadState.Ready).document.title)
     }
 }
 

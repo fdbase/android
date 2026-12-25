@@ -337,6 +337,30 @@ class SpacesViewModel(
             }
 
             is ToneIrActionOutcome.Succeeded -> {
+                val updatedJson = outcome.updatedToneIrJson
+                if (updatedJson != null) {
+                    when (val parsed = DefaultToneIrValidator.parseAndValidate(updatedJson)) {
+                        is ToneIrParseResult.Valid -> {
+                            updateSlotDocumentInPlace(slotId, parsed.document)
+                            setSlotActionStatus(slotId, ToneIrActionStatus.Succeeded(outcome.message))
+                        }
+
+                        is ToneIrParseResult.Invalid -> {
+                            setSlotActionStatus(
+                                slotId,
+                                ToneIrActionStatus.Failed(
+                                    HumanError(
+                                        title = "此视图暂时无法展示",
+                                        message = "扩展返回的新视图未通过安全校验，已自动保护拦截。",
+                                        recoveryAction = ErrorRecoveryAction.DISMISS,
+                                        diagnostic = parsed.validation.issues.firstOrNull()?.let { "${it.code} @ ${it.path}" },
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    return
+                }
                 setSlotActionStatus(slotId, ToneIrActionStatus.Succeeded(outcome.message))
                 if (outcome.shouldRefresh) {
                     val slot = _uiState.value.dynamicSlots.firstOrNull { it.slot.id == slotId }
@@ -429,6 +453,30 @@ class SpacesViewModel(
             state.copy(
                 dynamicSlots = state.dynamicSlots.map { current ->
                     if (current.slot.id == slotId) current.copy(loadState = loadState) else current
+                }.toImmutableList(),
+            )
+        }
+    }
+
+    private fun updateSlotDocumentInPlace(
+        slotId: String,
+        document: com.fdbase.mobile.core.model.ToneIrDocument,
+    ) {
+        _uiState.update { state ->
+            state.copy(
+                dynamicSlots = state.dynamicSlots.map { current ->
+                    if (current.slot.id == slotId) {
+                        current.copy(loadState = DynamicToneIrLoadState.Ready(document))
+                    } else {
+                        current
+                    }
+                }.toImmutableList(),
+                nativeWidgets = state.nativeWidgets.map { widget ->
+                    if (widget.slot.id == slotId) {
+                        widget.copy(document = document)
+                    } else {
+                        widget
+                    }
                 }.toImmutableList(),
             )
         }

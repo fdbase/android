@@ -7,6 +7,7 @@ import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalDecisionAction
 import com.fdbase.mobile.core.model.ParsedToneActionTarget
 import com.fdbase.mobile.core.model.ToneActionUriParser
+import com.fdbase.mobile.core.model.ToneIrDocument
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -18,6 +19,7 @@ sealed interface ToneIrActionOutcome {
     data class Succeeded(
         val message: String,
         val shouldRefresh: Boolean = true,
+        val updatedToneIrJson: String? = null,
     ) : ToneIrActionOutcome
 
     data class PendingApproval(
@@ -195,20 +197,58 @@ class ToneIrActionExecutor(
         idempotencyKey: String?,
     ): ToneIrActionOutcome {
         val safeParams = sanitizeParams(params)
-        val bodyJson = JsonObject(safeParams.mapValues { (_, v) -> JsonPrimitive(v) }).toString()
-        val result = apiClient.invokeExtensionRoute(
-            endpoint = endpoint,
-            slug = parsed.pluginSlug,
-            path = parsed.subpath,
-            method = "POST",
-            queryParams = parsed.queryParams,
-            bodyJson = bodyJson,
-            idempotencyKey = idempotencyKey,
-        )
+        val isGet = shouldUseReadOnlyGet(parsed.subpath, safeParams)
+        val filteredParams = safeParams.filterKeys { !it.equals("method", ignoreCase = true) }
+
+        val result = if (isGet) {
+            val mergedQuery = linkedMapOf<String, String>().apply {
+                putAll(parsed.queryParams)
+                for ((k, v) in filteredParams) {
+                    val trimmedVal = v.trim()
+                    if (trimmedVal.isNotEmpty()) {
+                        put(k, trimmedVal)
+                    }
+                }
+            }
+            apiClient.invokeExtensionRoute(
+                endpoint = endpoint,
+                slug = parsed.pluginSlug,
+                path = parsed.subpath,
+                method = "GET",
+                queryParams = mergedQuery,
+                bodyJson = null,
+                idempotencyKey = null,
+            )
+        } else {
+            val bodyJson = JsonObject(filteredParams.mapValues { (_, v) -> JsonPrimitive(v) }).toString()
+            apiClient.invokeExtensionRoute(
+                endpoint = endpoint,
+                slug = parsed.pluginSlug,
+                path = parsed.subpath,
+                method = "POST",
+                queryParams = parsed.queryParams,
+                bodyJson = bodyJson,
+                idempotencyKey = idempotencyKey,
+            )
+        }
         return when (result) {
-            is AppResult.Success -> classifyExtensionProxyResponse(result.value)
+            is AppResult.Success -> classifyExtensionProxyResponse(result.value, isGet = isGet)
             is AppResult.Failure -> ToneIrActionOutcome.Failed(result.error)
         }
+    }
+
+    private fun shouldUseReadOnlyGet(
+        subpath: String,
+        params: Map<String, String>,
+    ): Boolean {
+        val explicitMethod = params.entries
+            .firstOrNull { it.key.equals("method", ignoreCase = true) }
+            ?.value
+            ?.trim()
+            ?.uppercase()
+        if (explicitMethod == "GET") return true
+        val normalizedSubpath = subpath.trim().trimStart('/').lowercase()
+        return normalizedSubpath == "mobile" || normalizedSubpath.startsWith("mobile/")
     }
 
     private fun classifyOntologyResponse(response: OntologyActionExecuteResponse): ToneIrActionOutcome {
@@ -239,8 +279,19 @@ class ToneIrActionExecutor(
         }
     }
 
-    private fun classifyExtensionProxyResponse(rawBody: String): ToneIrActionOutcome {
+    private fun classifyExtensionProxyResponse(
+        rawBody: String,
+        isGet: Boolean,
+    ): ToneIrActionOutcome {
         val root = runCatching { json.parseToJsonElement(rawBody) as? JsonObject }.getOrNull()
+        val schemaVersion = (root?.get("schema_version") as? JsonPrimitive)?.contentOrNull?.trim()
+        if (isGet && schemaVersion == ToneIrDocument.SCHEMA_VERSION) {
+            return ToneIrActionOutcome.Succeeded(
+                message = "视图已更新。",
+                shouldRefresh = false,
+                updatedToneIrJson = rawBody,
+            )
+        }
         val status = (root?.get("status") as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
         val approvalId = (root?.get("approval_id") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
         if (status == "pending_approval" || approvalId != null) {
@@ -250,8 +301,8 @@ class ToneIrActionExecutor(
             )
         }
         return ToneIrActionOutcome.Succeeded(
-            message = "操作已执行完成。",
-            shouldRefresh = true,
+            message = if (isGet) "内容已刷新。" else "操作已执行完成。",
+            shouldRefresh = !isGet,
         )
     }
 

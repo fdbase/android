@@ -46,7 +46,12 @@ import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.tone.ToneTopBar
 import com.fdbase.mobile.core.tone.tabularNums
+import com.fdbase.mobile.core.toneir.DynamicToneIrSlotCard
 import com.fdbase.mobile.core.toneir.ToneHumanErrorView
+import com.fdbase.mobile.core.toneir.ToneIrActionStatus
+import com.fdbase.mobile.core.toneir.ToneIrActionStatusBanner
+import com.fdbase.mobile.core.toneir.ToneIrCallbacks
+import com.fdbase.mobile.core.toneir.ToneIrDocumentRenderer
 import com.fdbase.mobile.core.toneir.UiManifestSlotFallbackCard
 import java.util.Locale
 
@@ -57,6 +62,8 @@ fun SpacesRoute(
     onSessionExpired: () -> Unit,
     modifier: Modifier = Modifier,
     initialSpaceSlug: String? = null,
+    onOpenDeepLink: (String) -> Unit = {},
+    onOpenApprovalDetail: (String?) -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -73,6 +80,8 @@ fun SpacesRoute(
             viewModel.effects.collect { effect ->
                 when (effect) {
                     is SpacesEffect.OpenExternalUrl -> onOpenExternalUrl(effect.url)
+                    is SpacesEffect.OpenDeepLink -> onOpenDeepLink(effect.uri)
+                    is SpacesEffect.OpenApprovalDetail -> onOpenApprovalDetail(effect.approvalId)
                     SpacesEffect.SessionExpired -> onSessionExpired()
                 }
             }
@@ -89,6 +98,13 @@ fun SpacesRoute(
         onSubmitSearch = viewModel::submitSearch,
         onOpenSearchHit = viewModel::openSearchHit,
         onOpenExternalUrl = viewModel::onOpenExternalUrl,
+        onOpenDeepLink = viewModel::onOpenDeepLink,
+        onOpenApprovalBanner = viewModel::onOpenApprovalBanner,
+        onRetryDynamicSlot = viewModel::retryDynamicSlot,
+        onExecuteToneAction = viewModel::executeToneAction,
+        onSubmitToneForm = viewModel::submitToneForm,
+        onDecideToneApproval = viewModel::decideToneApproval,
+        onDismissActionStatus = viewModel::dismissActionStatus,
         modifier = modifier,
     )
 }
@@ -105,6 +121,13 @@ fun SpacesScreen(
     onOpenSearchHit: (com.fdbase.mobile.core.model.SearchHit) -> Unit,
     onOpenExternalUrl: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenDeepLink: (String) -> Unit = {},
+    onOpenApprovalBanner: (String?) -> Unit = {},
+    onRetryDynamicSlot: (String) -> Unit = {},
+    onExecuteToneAction: (slotId: String, pluginSlug: String?, actionUri: String, params: Map<String, String>) -> Unit = { _, _, _, _ -> },
+    onSubmitToneForm: (slotId: String, pluginSlug: String?, actionUri: String?, values: Map<String, String>) -> Unit = { _, _, _, _ -> },
+    onDecideToneApproval: (slotId: String, pluginSlug: String?, blockId: String, actionUri: String?, approve: Boolean, note: String?) -> Unit = { _, _, _, _, _, _ -> },
+    onDismissActionStatus: (String) -> Unit = {},
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
@@ -218,6 +241,65 @@ fun SpacesScreen(
 
             when (state.pane) {
                 SpacesPane.LIST -> {
+                    fun spaceCallbacks(slotId: String, pluginSlug: String?): ToneIrCallbacks = ToneIrCallbacks(
+                        onAction = { actionUri, params ->
+                            onExecuteToneAction(slotId, pluginSlug, actionUri, params)
+                        },
+                        onApprove = { blockId, actionUri, note ->
+                            onDecideToneApproval(slotId, pluginSlug, blockId, actionUri, true, note)
+                        },
+                        onReject = { blockId, actionUri, note ->
+                            onDecideToneApproval(slotId, pluginSlug, blockId, actionUri, false, note)
+                        },
+                        onFormSubmit = { _, actionUri, values ->
+                            onSubmitToneForm(slotId, pluginSlug, actionUri, values)
+                        },
+                        onOpenDeepLink = onOpenDeepLink,
+                    )
+
+                    if (state.nativeWidgets.isNotEmpty()) {
+                        items(
+                            items = state.nativeWidgets,
+                            key = { "space_l1_${it.slot.id}" },
+                        ) { widget ->
+                            Column(verticalArrangement = Arrangement.spacedBy(spacing.space2)) {
+                                ToneIrDocumentRenderer(
+                                    document = widget.document,
+                                    callbacks = spaceCallbacks(widget.slot.id, widget.slot.extension),
+                                    onRetry = onRefresh,
+                                )
+                                val actionStatus = state.actionStatusBySlotId[widget.slot.id] ?: ToneIrActionStatus.Idle
+                                if (actionStatus != ToneIrActionStatus.Idle) {
+                                    ToneIrActionStatusBanner(
+                                        status = actionStatus,
+                                        onOpenApproval = onOpenApprovalBanner,
+                                        onDismiss = { onDismissActionStatus(widget.slot.id) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.dynamicSlots.isNotEmpty()) {
+                        items(
+                            items = state.dynamicSlots,
+                            key = { "space_dyn_${it.slot.id}" },
+                        ) { item ->
+                            DynamicToneIrSlotCard(
+                                slot = item.slot,
+                                loadState = item.loadState,
+                                fallback = item.fallback,
+                                safeEntryUrl = item.safeEntryUrl,
+                                onRetry = { onRetryDynamicSlot(item.slot.id) },
+                                onOpenExternalUrl = onOpenExternalUrl,
+                                callbacks = spaceCallbacks(item.slot.id, item.pluginSlug),
+                                actionStatus = state.actionStatusBySlotId[item.slot.id] ?: ToneIrActionStatus.Idle,
+                                onOpenApproval = onOpenApprovalBanner,
+                                onDismissActionStatus = { onDismissActionStatus(item.slot.id) },
+                            )
+                        }
+                    }
+
                     if (state.fallbackCards.isNotEmpty()) {
                         items(
                             items = state.fallbackCards,

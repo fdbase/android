@@ -16,6 +16,9 @@ enum class MobileFallbackMode {
 
     @SerialName("summary_card")
     SUMMARY_CARD,
+
+    @SerialName("link")
+    LINK,
 }
 
 @Serializable(with = MobileFallbackPolicySerializer::class)
@@ -38,12 +41,12 @@ data class MobileFallbackPolicy(
 /**
  * Decodes `mobile_fallback` in both canonical structured object form
  * (`{"mode":"summary_card","title_zh":...}`) and shorthand string form
- * (`"summary_card"` / `"hide"`), matching `SlotDegrader.swift`.
+ * (`"summary_card"` / `"link"` / `"hidden"` / `"hide"`), symmetric with iOS `SlotDegrader`.
  */
 object MobileFallbackPolicySerializer : KSerializer<MobileFallbackPolicy> {
     @Serializable
     private data class PolicySurrogate(
-        val mode: MobileFallbackMode = MobileFallbackMode.HIDE,
+        val mode: String? = null,
         @SerialName("title_zh")
         val titleZh: String? = null,
         @SerialName("title_en")
@@ -60,11 +63,24 @@ object MobileFallbackPolicySerializer : KSerializer<MobileFallbackPolicy> {
 
     override val descriptor: SerialDescriptor = PolicySurrogate.serializer().descriptor
 
+    private fun parseMode(raw: String?): MobileFallbackMode = when (raw?.trim()?.lowercase()) {
+        "summary_card" -> MobileFallbackMode.SUMMARY_CARD
+        "link" -> MobileFallbackMode.LINK
+        "hide", "hidden", null, "" -> MobileFallbackMode.HIDE
+        else -> MobileFallbackMode.HIDE
+    }
+
+    private fun formatMode(mode: MobileFallbackMode): String = when (mode) {
+        MobileFallbackMode.HIDE -> "hide"
+        MobileFallbackMode.SUMMARY_CARD -> "summary_card"
+        MobileFallbackMode.LINK -> "link"
+    }
+
     override fun serialize(encoder: Encoder, value: MobileFallbackPolicy) {
         PolicySurrogate.serializer().serialize(
             encoder,
             PolicySurrogate(
-                mode = value.mode,
+                mode = formatMode(value.mode),
                 titleZh = value.titleZh,
                 titleEn = value.titleEn,
                 hintZh = value.hintZh,
@@ -79,15 +95,11 @@ object MobileFallbackPolicySerializer : KSerializer<MobileFallbackPolicy> {
         if (decoder is JsonDecoder) {
             val element = decoder.decodeJsonElement()
             if (element is JsonPrimitive && element.isString) {
-                val mode = when (element.content.trim().lowercase()) {
-                    "summary_card" -> MobileFallbackMode.SUMMARY_CARD
-                    else -> MobileFallbackMode.HIDE
-                }
-                return MobileFallbackPolicy(mode = mode)
+                return MobileFallbackPolicy(mode = parseMode(element.content))
             }
             val parsed = decoder.json.decodeFromJsonElement(PolicySurrogate.serializer(), element)
             return MobileFallbackPolicy(
-                mode = parsed.mode,
+                mode = parseMode(parsed.mode),
                 titleZh = parsed.titleZh,
                 titleEn = parsed.titleEn,
                 hintZh = parsed.hintZh,
@@ -98,7 +110,7 @@ object MobileFallbackPolicySerializer : KSerializer<MobileFallbackPolicy> {
         }
         val parsed = PolicySurrogate.serializer().deserialize(decoder)
         return MobileFallbackPolicy(
-            mode = parsed.mode,
+            mode = parseMode(parsed.mode),
             titleZh = parsed.titleZh,
             titleEn = parsed.titleEn,
             hintZh = parsed.hintZh,
@@ -116,6 +128,15 @@ data class UiManifestSlotMeta(
     val mobileFallback: MobileFallbackPolicy? = null,
     @SerialName("tone_ir")
     val toneIr: ToneIrDocument? = null,
+    @SerialName("tone_ir_endpoint")
+    val toneIrEndpoint: String? = null,
+    @SerialName("render_tier")
+    val renderTier: String? = null,
+    @SerialName("render_mode")
+    val renderMode: String? = null,
+    val entry: String? = null,
+    @SerialName("entry_url")
+    val entryUrl: String? = null,
 )
 
 @Serializable
@@ -143,11 +164,80 @@ data class UiManifestSlot(
     val order: Int = 0,
     val capability: String? = null,
     @SerialName("render_tier")
-    val renderTier: String = "l1_block",
+    val renderTier: String? = null,
+    @SerialName("render_mode")
+    val renderMode: String? = null,
     @SerialName("entry_url")
     val entryUrl: String? = null,
+    val entry: String? = null,
+    @SerialName("tone_ir_endpoint")
+    val toneIrEndpoint: String? = null,
+    @SerialName("mobile_fallback")
+    val mobileFallback: MobileFallbackPolicy? = null,
     val meta: UiManifestSlotMeta? = null,
-)
+) {
+    /**
+     * Resolves the slot's candidate entry URL across top-level `entry_url`/`entry` and `meta`.
+     */
+    fun effectiveEntryUrl(): String? =
+        entryUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: entry?.trim()?.takeIf { it.isNotEmpty() }
+            ?: meta?.entryUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: meta?.entry?.trim()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Resolves the slot's candidate `tone_ir_endpoint` across `meta` and top-level fields.
+     */
+    fun effectiveToneIrEndpoint(): String? =
+        meta?.toneIrEndpoint?.trim()?.takeIf { it.isNotEmpty() }
+            ?: toneIrEndpoint?.trim()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Resolves the slot's `mobile_fallback` policy across `meta` and top-level fields.
+     */
+    fun effectiveMobileFallback(): MobileFallbackPolicy? =
+        meta?.mobileFallback ?: mobileFallback
+
+    /**
+     * Resolves the declared `render_mode` across top-level and `meta`.
+     */
+    fun effectiveRenderMode(): String? =
+        renderMode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: meta?.renderMode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Derives the canonical `render_tier` when omitted on the wire:
+     * 1. Explicit `render_tier` (top-level or `meta.render_tier`) wins;
+     * 2. Otherwise `render_mode == "iframe"` derives `"l2_iframe"`;
+     * 3. Otherwise an `/apps/...` entry without embedded `meta.tone_ir` derives `"l2_iframe"`;
+     * 4. Otherwise defaults to `"l1_block"`.
+     */
+    fun effectiveRenderTier(): String {
+        val explicit = renderTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: meta?.renderTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (explicit != null) return explicit
+
+        if (effectiveRenderMode() == "iframe") {
+            return "l2_iframe"
+        }
+        val entryCandidate = effectiveEntryUrl()
+        if (entryCandidate != null && entryCandidate.startsWith("/apps/") && meta?.toneIr == null) {
+            return "l2_iframe"
+        }
+        return "l1_block"
+    }
+
+    /**
+     * Display title preferring Chinese localization when available.
+     */
+    fun displayTitle(preferZh: Boolean = true): String =
+        if (preferZh) {
+            titleZh?.trim()?.takeIf { it.isNotEmpty() }
+                ?: title.trim().ifEmpty { extension }
+        } else {
+            title.trim().ifEmpty { titleZh?.trim().orEmpty().ifEmpty { extension } }
+        }
+}
 
 @Serializable
 data class UiManifest(

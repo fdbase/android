@@ -802,6 +802,71 @@ class OkHttpFdbaseApiClient(
         )
     }
 
+    override suspend fun executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        request: ExecuteOntologyActionRequest,
+        idempotencyKey: String?,
+    ): AppResult<OntologyActionExecuteResponse> {
+        val cleanSpace = try {
+            sanitizePathSegment(spaceSlug, "space_slug")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid space_slug", ex.message)
+        }
+        val cleanNamespace = try {
+            sanitizePathSegment(namespace, "namespace")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid namespace", ex.message)
+        }
+        val cleanActionType = try {
+            sanitizePathSegment(actionType, "action_type")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid action_type", ex.message)
+        }
+
+        val headers = buildMap {
+            val trimmedKey = idempotencyKey?.trim()
+            if (!trimmedKey.isNullOrEmpty()) {
+                put("Idempotency-Key", trimmedKey)
+            }
+        }
+
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf(
+                "api",
+                "v1",
+                "ontology",
+                "spaces",
+                cleanSpace,
+                "namespaces",
+                cleanNamespace,
+                "actions",
+                cleanActionType,
+                "execute",
+            ),
+            method = "POST",
+            bodyJson = json.encodeToString(ExecuteOntologyActionRequest.serializer(), request),
+            extraHeaders = headers,
+            parser = { body, response ->
+                val parsed = if (body.isBlank()) {
+                    OntologyActionExecuteResponse(
+                        status = if (response.code == 202) "pending_approval" else "succeeded",
+                    )
+                } else {
+                    decodeJson(OntologyActionExecuteResponse.serializer(), body)
+                }
+                if (parsed.status.isBlank() && response.code == 202) {
+                    parsed.copy(status = "pending_approval")
+                } else {
+                    parsed
+                }
+            },
+        )
+    }
+
     // --- Execution Core ---
 
     private sealed interface RawConditionalOutcome<out T> {

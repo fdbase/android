@@ -9,8 +9,11 @@ import com.fdbase.mobile.core.model.SseFrame
 import com.fdbase.mobile.core.model.ToneIrDocument
 import com.fdbase.mobile.core.network.FdbSseClient
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.toneir.ToneIrActionStatus
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.flow.Flow
 
 fun interface ChatEventStreamSource {
@@ -67,6 +70,7 @@ data class ChatUiState(
     val isOffline: Boolean = false,
     val isChatUnavailable: Boolean = false,
     val sessionRevoked: Boolean = false,
+    val actionStatusByMessageId: ImmutableMap<String, ToneIrActionStatus> = persistentMapOf(),
     val error: HumanError? = null,
 ) {
     val canSend: Boolean
@@ -76,4 +80,5 @@ data class ChatUiState(
 sealed interface ChatEffect {
     data object SessionRevoked : ChatEffect
     data class OpenDeepLink(val uri: String) : ChatEffect
+    data class OpenApprovalDetail(val approvalId: String?) : ChatEffect
 }

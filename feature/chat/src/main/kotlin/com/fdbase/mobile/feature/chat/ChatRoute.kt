@@ -50,6 +50,8 @@ import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.tone.ToneTopBar
 import com.fdbase.mobile.core.tone.tabularNums
 import com.fdbase.mobile.core.toneir.ToneHumanErrorView
+import com.fdbase.mobile.core.toneir.ToneIrActionStatus
+import com.fdbase.mobile.core.toneir.ToneIrActionStatusBanner
 import com.fdbase.mobile.core.toneir.ToneIrCallbacks
 import com.fdbase.mobile.core.toneir.ToneIrDocumentRenderer
 
@@ -60,6 +62,7 @@ fun ChatRoute(
     onSessionRevoked: () -> Unit,
     onOpenDeepLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenApprovalDetail: (String?) -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -74,6 +77,7 @@ fun ChatRoute(
                 when (effect) {
                     ChatEffect.SessionRevoked -> onSessionRevoked()
                     is ChatEffect.OpenDeepLink -> onOpenDeepLink(effect.uri)
+                    is ChatEffect.OpenApprovalDetail -> onOpenApprovalDetail(effect.approvalId)
                 }
             }
         }
@@ -87,6 +91,11 @@ fun ChatRoute(
         onStopRun = viewModel::stopRun,
         onRetry = viewModel::loadMessages,
         onOpenDeepLink = viewModel::onOpenDeepLink,
+        onOpenApprovalBanner = viewModel::onOpenApprovalFromBanner,
+        onExecuteInlineAction = viewModel::executeInlineToneAction,
+        onSubmitInlineForm = viewModel::submitInlineToneForm,
+        onDecideInlineApproval = viewModel::decideInlineToneApproval,
+        onDismissInlineActionStatus = viewModel::dismissInlineActionStatus,
         modifier = modifier,
     )
 }
@@ -101,6 +110,11 @@ fun ChatScreen(
     onRetry: () -> Unit,
     onOpenDeepLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenApprovalBanner: (String?) -> Unit = {},
+    onExecuteInlineAction: (messageId: String, actionUri: String, params: Map<String, String>) -> Unit = { _, _, _ -> },
+    onSubmitInlineForm: (messageId: String, actionUri: String?, values: Map<String, String>) -> Unit = { _, _, _ -> },
+    onDecideInlineApproval: (messageId: String, blockId: String, actionUri: String?, approve: Boolean, note: String?) -> Unit = { _, _, _, _, _ -> },
+    onDismissInlineActionStatus: (String) -> Unit = {},
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
@@ -195,7 +209,15 @@ fun ChatScreen(
                 ) { item ->
                     ChatMessageItemView(
                         item = item,
+                        actionStatus = state.actionStatusByMessageId[item.message.id] ?: ToneIrActionStatus.Idle,
                         onOpenDeepLink = onOpenDeepLink,
+                        onOpenApprovalBanner = onOpenApprovalBanner,
+                        onExecuteAction = { uri, params -> onExecuteInlineAction(item.message.id, uri, params) },
+                        onSubmitForm = { uri, values -> onSubmitInlineForm(item.message.id, uri, values) },
+                        onDecideApproval = { blockId, uri, approve, note ->
+                            onDecideInlineApproval(item.message.id, blockId, uri, approve, note)
+                        },
+                        onDismissActionStatus = { onDismissInlineActionStatus(item.message.id) },
                     )
                 }
             }
@@ -252,7 +274,13 @@ fun ChatScreen(
 @Composable
 private fun ChatMessageItemView(
     item: ChatMessageUiItem,
+    actionStatus: ToneIrActionStatus,
     onOpenDeepLink: (String) -> Unit,
+    onOpenApprovalBanner: (String?) -> Unit,
+    onExecuteAction: (String, Map<String, String>) -> Unit,
+    onSubmitForm: (String?, Map<String, String>) -> Unit,
+    onDecideApproval: (String, String?, Boolean, String?) -> Unit,
+    onDismissActionStatus: () -> Unit,
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
@@ -392,8 +420,28 @@ private fun ChatMessageItemView(
                     Spacer(modifier = Modifier.height(spacing.space1))
                     ToneIrDocumentRenderer(
                         document = doc,
-                        callbacks = ToneIrCallbacks(onOpenDeepLink = onOpenDeepLink),
+                        callbacks = ToneIrCallbacks(
+                            onAction = onExecuteAction,
+                            onApprove = { blockId, actionUri, note ->
+                                onDecideApproval(blockId, actionUri, true, note)
+                            },
+                            onReject = { blockId, actionUri, note ->
+                                onDecideApproval(blockId, actionUri, false, note)
+                            },
+                            onFormSubmit = { _, actionUri, values ->
+                                onSubmitForm(actionUri, values)
+                            },
+                            onOpenDeepLink = onOpenDeepLink,
+                        ),
                     )
+                    if (actionStatus != ToneIrActionStatus.Idle) {
+                        Spacer(modifier = Modifier.height(spacing.space2))
+                        ToneIrActionStatusBanner(
+                            status = actionStatus,
+                            onOpenApproval = onOpenApprovalBanner,
+                            onDismiss = onDismissActionStatus,
+                        )
+                    }
                 }
             }
         }

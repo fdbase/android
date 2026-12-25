@@ -20,8 +20,12 @@ import com.fdbase.mobile.core.network.FdbSseClient
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.SendMessageRequest
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.network.ToneIrActionExecutor
+import com.fdbase.mobile.core.network.ToneIrActionOutcome
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
+import com.fdbase.mobile.core.toneir.ToneIrActionStatus
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -48,6 +52,7 @@ class ChatViewModel(
     private val offlineCacheStore: OfflineCacheStore,
     private val initialTitle: String = "对话",
     private val json: Json = FdbNetworkJson.instance,
+    private val actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient, json),
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -698,6 +703,128 @@ class ChatViewModel(
                 isStreaming = false,
                 activeRunId = null,
             )
+        }
+    }
+
+    fun executeInlineToneAction(
+        messageId: String,
+        actionUri: String,
+        params: Map<String, String> = emptyMap(),
+    ) {
+        viewModelScope.launch {
+            setInlineActionStatus(messageId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.executeAction(
+                endpoint = endpoint,
+                actionUri = actionUri,
+                params = params,
+                spaceSlug = resolveConversationSpaceSlug(),
+            )
+            handleInlineActionOutcome(messageId, outcome)
+        }
+    }
+
+    fun submitInlineToneForm(
+        messageId: String,
+        actionUri: String?,
+        values: Map<String, String>,
+    ) {
+        viewModelScope.launch {
+            setInlineActionStatus(messageId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.submitForm(
+                endpoint = endpoint,
+                actionUri = actionUri,
+                values = values,
+                spaceSlug = resolveConversationSpaceSlug(),
+            )
+            handleInlineActionOutcome(messageId, outcome)
+        }
+    }
+
+    fun decideInlineToneApproval(
+        messageId: String,
+        blockId: String,
+        actionUri: String?,
+        approve: Boolean,
+        note: String? = null,
+    ) {
+        viewModelScope.launch {
+            setInlineActionStatus(messageId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.decideApprovalCard(
+                endpoint = endpoint,
+                blockId = blockId,
+                actionUri = actionUri,
+                approve = approve,
+                note = note,
+                spaceSlug = resolveConversationSpaceSlug(),
+            )
+            handleInlineActionOutcome(messageId, outcome)
+        }
+    }
+
+    fun dismissInlineActionStatus(messageId: String) {
+        _uiState.update { state ->
+            val updated = state.actionStatusByMessageId.toMutableMap().apply { remove(messageId) }
+            state.copy(actionStatusByMessageId = updated.toImmutableMap())
+        }
+    }
+
+    fun onOpenApprovalFromBanner(approvalId: String?) {
+        viewModelScope.launch {
+            _effects.send(ChatEffect.OpenApprovalDetail(approvalId))
+        }
+    }
+
+    private suspend fun resolveConversationSpaceSlug(): String? {
+        val convSpace = offlineCacheStore.readConversations(endpoint.serverId)
+            .firstOrNull { it.id == conversationId }
+            ?.spaceSlug
+            ?.takeIf { it.isNotBlank() }
+        if (convSpace != null) return convSpace
+        return offlineCacheStore.readSpaces(endpoint.serverId)
+            .firstOrNull()
+            ?.slug
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun handleInlineActionOutcome(messageId: String, outcome: ToneIrActionOutcome) {
+        when (outcome) {
+            is ToneIrActionOutcome.OpenDeepLink -> {
+                setInlineActionStatus(messageId, ToneIrActionStatus.Idle)
+                _effects.send(ChatEffect.OpenDeepLink(outcome.uri))
+            }
+
+            is ToneIrActionOutcome.Succeeded -> {
+                setInlineActionStatus(messageId, ToneIrActionStatus.Succeeded(outcome.message))
+            }
+
+            is ToneIrActionOutcome.PendingApproval -> {
+                setInlineActionStatus(
+                    messageId,
+                    ToneIrActionStatus.PendingApproval(
+                        message = outcome.message,
+                        approvalId = outcome.approvalId,
+                    ),
+                )
+            }
+
+            is ToneIrActionOutcome.Failed -> {
+                setInlineActionStatus(messageId, ToneIrActionStatus.Failed(outcome.error))
+                if (outcome.error.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                    _effects.send(ChatEffect.SessionRevoked)
+                }
+            }
+        }
+    }
+
+    private fun setInlineActionStatus(messageId: String, status: ToneIrActionStatus) {
+        _uiState.update { state ->
+            val updated = state.actionStatusByMessageId.toMutableMap()
+            if (status == ToneIrActionStatus.Idle) {
+                updated.remove(messageId)
+            } else {
+                updated[messageId] = status
+            }
+            state.copy(actionStatusByMessageId = updated.toImmutableMap())
         }
     }
 

@@ -12,6 +12,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.json.JsonElement
 
 /**
  * Identifies a remote FDBase server instance for authenticated requests.
@@ -367,4 +368,21 @@ data class DecideApprovalResponse(
     val id: String? = null,
     val status: ApprovalStatus? = null,
     val approval: ApprovalItem? = null,
+)
+
+@Serializable
+data class ExecuteOntologyActionRequest(
+    val parameters: Map<String, JsonElement> = emptyMap(),
+    @SerialName("dry_run")
+    val dryRun: Boolean = false,
+)
+
+@Serializable
+data class OntologyActionExecuteResponse(
+    @SerialName("execution_id")
+    val executionId: String? = null,
+    val status: String = "",
+    @SerialName("approval_id")
+    val approvalId: String? = null,
+    val message: String? = null,
 )

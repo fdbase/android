@@ -3,6 +3,8 @@ package com.fdbase.mobile.core.toneir
 import com.fdbase.mobile.core.model.MobileFallbackMode
 import com.fdbase.mobile.core.model.MobileFallbackPolicy
 import com.fdbase.mobile.core.model.ToneIrDocument
+import com.fdbase.mobile.core.model.ToneIrEndpointValidationResult
+import com.fdbase.mobile.core.model.ToneIrEndpointValidator
 import com.fdbase.mobile.core.model.ToneIrValidationResult
 import com.fdbase.mobile.core.model.UiManifestSlot
 import java.net.URI
@@ -20,10 +22,33 @@ sealed interface UiManifestSlotDecision {
         val document: ToneIrDocument,
     ) : UiManifestSlotDecision
 
+    /**
+     * Native L1 slot (`render_tier == "l1_block"`) backed by a validated dynamic `tone_ir_endpoint`
+     * that fetches a live `tone.blocks/v1` document on demand (e.g. `ext-pm` `pm.milestones.timeline`).
+     */
+    data class RenderDynamicL1(
+        val slot: UiManifestSlot,
+        val toneIrEndpoint: String,
+        val pluginSlug: String,
+        val subpath: String,
+        val queryParams: Map<String, String> = emptyMap(),
+        val fallback: MobileFallbackPolicy? = null,
+        val safeEntryUrl: String? = null,
+    ) : UiManifestSlotDecision
+
+    /**
+     * Mobile-degraded summary card for `l2_iframe` / `l3_iframe` slots (`mobile_fallback == "summary_card"` or `"link"`).
+     * When [toneIrEndpoint] is non-null (already allowlist-validated against the slot's own plugin slug),
+     * clients fetch the live `tone.blocks/v1` payload first and fall back to this static card if offline/failed.
+     */
     data class RenderSummaryCard(
         val slot: UiManifestSlot,
         val fallback: MobileFallbackPolicy,
         val safeEntryUrl: String?,
+        val toneIrEndpoint: String? = null,
+        val pluginSlug: String? = null,
+        val subpath: String? = null,
+        val queryParams: Map<String, String> = emptyMap(),
     ) : UiManifestSlotDecision
 
     data object HideSlot : UiManifestSlotDecision
@@ -33,7 +58,7 @@ sealed interface UiManifestSlotDecision {
 
 /**
  * Evaluates `/api/v1/extensions/ui-manifest` slot contributions for native mobile rendering
- * and graceful `platforms` / `mobile_fallback` degradation (docs/TONE_UI_MOBILE_SPEC.md §4).
+ * and graceful `platforms` / `mobile_fallback` / `tone_ir_endpoint` resolution (docs/TONE_UI_MOBILE_SPEC.md §4).
  */
 object UiManifestMobileResolver {
     val STANDARD_UI_SLOTS: Set<String> = setOf(
@@ -59,6 +84,12 @@ object UiManifestMobileResolver {
         "file",
         "blob",
     )
+
+    fun validateToneIrEndpoint(
+        toneIrEndpoint: String?,
+        expectedPluginSlug: String? = null,
+    ): ToneIrEndpointValidationResult =
+        ToneIrEndpointValidator.validate(toneIrEndpoint, expectedPluginSlug)
 
     fun validateUiEntryUrl(
         entryUrl: String?,
@@ -134,33 +165,77 @@ object UiManifestMobileResolver {
             return UiManifestSlotDecision.Rejected("Non-standard UI manifest slot '${slot.slot}'")
         }
 
-        val normalizedTier = slot.renderTier.trim().lowercase()
+        val normalizedTier = slot.effectiveRenderTier()
         val platforms = slot.meta?.platforms.orEmpty().map { it.trim().lowercase() }
         val explicitlyExcludesMobile = platforms.isNotEmpty() && "mobile" !in platforms
-        val fallback = slot.meta?.mobileFallback
+        val fallback = slot.effectiveMobileFallback()
+        val rawEntryUrl = slot.effectiveEntryUrl()
+        val rawToneIrEndpoint = slot.effectiveToneIrEndpoint()
+        val expectedSlug = slot.extension.trim().lowercase().takeIf { it.isNotEmpty() }
 
         return when (normalizedTier) {
             "l1_block", "l1" -> {
                 if (explicitlyExcludesMobile) {
-                    return fallbackDecision(slot, fallback, safeEntryUrl = null)
-                }
-                val doc = slot.meta?.toneIr
-                    ?: return UiManifestSlotDecision.Rejected("L1 slot '${slot.id}' is missing meta.tone_ir")
-                when (val result = validator.validate(doc)) {
-                    is ToneIrValidationResult.Valid -> UiManifestSlotDecision.RenderNativeL1(
+                    val safeEntryUrl = validateOptionalEntryUrl(rawEntryUrl, allowedEntryOrigins)
+                        ?: return UiManifestSlotDecision.Rejected("Unsafe entry_url in excluded mobile L1 slot '${slot.id}'")
+                    val validEndpoint = validateOptionalToneIrEndpointForFallback(rawToneIrEndpoint, expectedSlug)
+                    return fallbackDecision(
                         slot = slot,
-                        document = doc,
-                    )
-
-                    is ToneIrValidationResult.Invalid -> UiManifestSlotDecision.Rejected(
-                        "Invalid Tone IR in slot '${slot.id}': ${result.issues.firstOrNull()?.code ?: "validation_failed"}",
+                        fallback = fallback,
+                        safeEntryUrl = safeEntryUrl.value,
+                        validEndpoint = validEndpoint,
                     )
                 }
+
+                // Prefer embedded static Tone IR when present, otherwise allowlist-validate dynamic tone_ir_endpoint.
+                val embeddedDoc = slot.meta?.toneIr
+                if (embeddedDoc != null) {
+                    return when (val result = validator.validate(embeddedDoc)) {
+                        is ToneIrValidationResult.Valid -> UiManifestSlotDecision.RenderNativeL1(
+                            slot = slot,
+                            document = embeddedDoc,
+                        )
+
+                        is ToneIrValidationResult.Invalid -> UiManifestSlotDecision.Rejected(
+                            "Invalid Tone IR in slot '${slot.id}': ${result.issues.firstOrNull()?.code ?: "validation_failed"}",
+                        )
+                    }
+                }
+
+                if (rawToneIrEndpoint != null) {
+                    return when (val endpointCheck = validateToneIrEndpoint(rawToneIrEndpoint, expectedSlug)) {
+                        is ToneIrEndpointValidationResult.Valid -> {
+                            val safeEntryUrl = if (rawEntryUrl != null) {
+                                when (val entryCheck = validateUiEntryUrl(rawEntryUrl, allowedEntryOrigins)) {
+                                    is UiEntryUrlValidationResult.Valid -> entryCheck.normalizedUrl
+                                    is UiEntryUrlValidationResult.Invalid -> null
+                                }
+                            } else {
+                                null
+                            }
+                            UiManifestSlotDecision.RenderDynamicL1(
+                                slot = slot,
+                                toneIrEndpoint = endpointCheck.normalizedEndpoint,
+                                pluginSlug = endpointCheck.pluginSlug,
+                                subpath = endpointCheck.subpath,
+                                queryParams = endpointCheck.queryParams,
+                                fallback = fallback,
+                                safeEntryUrl = safeEntryUrl,
+                            )
+                        }
+
+                        is ToneIrEndpointValidationResult.Invalid -> UiManifestSlotDecision.Rejected(
+                            "Invalid tone_ir_endpoint in L1 slot '${slot.id}': ${endpointCheck.reason}",
+                        )
+                    }
+                }
+
+                UiManifestSlotDecision.Rejected("L1 slot '${slot.id}' is missing meta.tone_ir and tone_ir_endpoint")
             }
 
             "l2_iframe", "l3_iframe", "l2", "l3" -> {
-                val safeEntryUrl = if (!slot.entryUrl.isNullOrBlank()) {
-                    when (val urlCheck = validateUiEntryUrl(slot.entryUrl, allowedEntryOrigins)) {
+                val safeEntryUrl = if (rawEntryUrl != null) {
+                    when (val urlCheck = validateUiEntryUrl(rawEntryUrl, allowedEntryOrigins)) {
                         is UiEntryUrlValidationResult.Valid -> urlCheck.normalizedUrl
                         is UiEntryUrlValidationResult.Invalid -> {
                             return UiManifestSlotDecision.Rejected(urlCheck.reason)
@@ -169,24 +244,59 @@ object UiManifestMobileResolver {
                 } else {
                     null
                 }
-                // Mobile NEVER embeds arbitrary L2/L3 iframes in WebView; degrades cleanly via mobile_fallback.
-                fallbackDecision(slot, fallback, safeEntryUrl)
+                // Fail-closed: strip any invalid/cross-plugin tone_ir_endpoint on L2/L3 fallback slots.
+                val validEndpoint = validateOptionalToneIrEndpointForFallback(rawToneIrEndpoint, expectedSlug)
+                // Mobile NEVER embeds arbitrary L2/L3 iframes in WebView; degrades cleanly via mobile_fallback + optional live Tone IR.
+                fallbackDecision(
+                    slot = slot,
+                    fallback = fallback,
+                    safeEntryUrl = safeEntryUrl,
+                    validEndpoint = validEndpoint,
+                )
             }
 
-            else -> UiManifestSlotDecision.Rejected("Unsupported render_tier '${slot.renderTier}'")
+            else -> UiManifestSlotDecision.Rejected("Unsupported render_tier '$normalizedTier'")
         }
+    }
+
+    private data class OptionalUrl(val value: String?)
+
+    private fun validateOptionalEntryUrl(
+        rawEntryUrl: String?,
+        allowedEntryOrigins: List<String>,
+    ): OptionalUrl? {
+        if (rawEntryUrl == null) return OptionalUrl(null)
+        return when (val check = validateUiEntryUrl(rawEntryUrl, allowedEntryOrigins)) {
+            is UiEntryUrlValidationResult.Valid -> OptionalUrl(check.normalizedUrl)
+            is UiEntryUrlValidationResult.Invalid -> null
+        }
+    }
+
+    private fun validateOptionalToneIrEndpointForFallback(
+        rawToneIrEndpoint: String?,
+        expectedSlug: String?,
+    ): ToneIrEndpointValidationResult.Valid? {
+        if (rawToneIrEndpoint == null) return null
+        return validateToneIrEndpoint(rawToneIrEndpoint, expectedSlug) as? ToneIrEndpointValidationResult.Valid
     }
 
     private fun fallbackDecision(
         slot: UiManifestSlot,
         fallback: MobileFallbackPolicy?,
         safeEntryUrl: String?,
+        validEndpoint: ToneIrEndpointValidationResult.Valid?,
     ): UiManifestSlotDecision {
         return when (fallback?.mode) {
-            MobileFallbackMode.SUMMARY_CARD -> UiManifestSlotDecision.RenderSummaryCard(
+            MobileFallbackMode.SUMMARY_CARD,
+            MobileFallbackMode.LINK,
+            -> UiManifestSlotDecision.RenderSummaryCard(
                 slot = slot,
                 fallback = fallback,
                 safeEntryUrl = safeEntryUrl,
+                toneIrEndpoint = validEndpoint?.normalizedEndpoint,
+                pluginSlug = validEndpoint?.pluginSlug,
+                subpath = validEndpoint?.subpath,
+                queryParams = validEndpoint?.queryParams.orEmpty(),
             )
 
             MobileFallbackMode.HIDE, null -> UiManifestSlotDecision.HideSlot

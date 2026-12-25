@@ -3,6 +3,7 @@ package com.fdbase.mobile.core.network
 import com.fdbase.mobile.core.common.AppDispatchers
 import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.model.SseFrame
+import com.fdbase.mobile.core.model.WorkspaceCapabilityDiscovery
 import com.fdbase.mobile.core.security.CredentialVault
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -80,12 +82,14 @@ class FullJitterExponentialBackoff(
 
 /**
  * Lifecycle-aware HTTP SSE engine for FDBase real-time event streams
- * (`/api/v1/conversations/{id}/events` and `/api/v1/auth/events`).
+ * (`/api/v1/ext/routes/workspace-hub-chat/conversations/{id}/events` and `/api/v1/auth/events`).
  *
  * Guarantees:
- * - Tracks `Last-Event-ID` and `after_seq` across reconnects.
+ * - Tracks `Last-Event-ID`, `X-Last-Event-ID`, and `after_seq` across reconnects.
  * - Full-jitter exponential backoff (`1s -> 2s -> 4s -> 8s -> max 30s`).
  * - Immediately terminates without retry on HTTP 401/403 or `auth_revoked` / `kill_switch` events.
+ * - Immediately terminates without retry on HTTP 404/501 for optional plugin routes (emitting
+ *   [EVENT_PLUGIN_UNAVAILABLE]) so clients degrade gracefully when `workspace-hub-chat` is absent.
  * - Disconnects after [backgroundGracePeriodMs] (default 15s) in background and resumes
  *   immediately on foreground return with `Last-Event-ID`.
  */
@@ -125,15 +129,32 @@ class FdbSseClient(
         conversationId: String,
         initialAfterSeq: Long? = null,
         runId: String? = null,
-    ): Flow<SseFrame> = stream(
-        endpoint = endpoint,
-        pathSegments = listOf("api", "v1", "conversations", conversationId, "events"),
-        initialLastEventId = initialAfterSeq?.toString(),
-        initialAfterSeq = initialAfterSeq,
-        queryParams = buildMap {
-            if (!runId.isNullOrBlank()) put("run_id", runId)
-        },
-    )
+        pluginSlug: String = WorkspaceCapabilityDiscovery.HUB_CHAT_PLUGIN_SLUG,
+        waitMs: Int? = null,
+    ): Flow<SseFrame> {
+        val segments = try {
+            val cleanConvId = OkHttpFdbaseApiClient.sanitizePathSegment(conversationId, "conversation_id")
+            OkHttpFdbaseApiClient.resolveExtensionRouteSegments(
+                slug = pluginSlug,
+                path = "conversations/$cleanConvId/events",
+            )
+        } catch (ex: IllegalArgumentException) {
+            FdbLogger.w(TAG, "Rejected unsafe conversation SSE path; refusing to connect", ex)
+            return emptyFlow()
+        }
+
+        return stream(
+            endpoint = endpoint,
+            pathSegments = segments,
+            initialLastEventId = initialAfterSeq?.toString(),
+            initialAfterSeq = initialAfterSeq,
+            queryParams = buildMap {
+                if (!runId.isNullOrBlank()) put("run_id", runId)
+                if (waitMs != null && waitMs > 0) put("wait_ms", waitMs.coerceAtMost(MAX_PLUGIN_WAIT_MS).toString())
+            },
+            terminateOnNotFound = true,
+        )
+    }
 
     fun streamAuthEvents(
         endpoint: ServerEndpoint,
@@ -152,6 +173,7 @@ class FdbSseClient(
         initialLastEventId: String? = null,
         initialAfterSeq: Long? = null,
         queryParams: Map<String, String> = emptyMap(),
+        terminateOnNotFound: Boolean = false,
     ): Flow<SseFrame> = channelFlow {
         var lastEventId: String? = initialLastEventId
         var lastSeq: Long? = initialAfterSeq
@@ -188,7 +210,17 @@ class FdbSseClient(
                             queryParams = queryParams,
                             lastEventId = lastEventId,
                             lastSeq = lastSeq,
+                            terminateOnNotFound = terminateOnNotFound,
                             activeCallRef = activeCallRef,
+                            onHeaderLastEventId = { headerId ->
+                                val parsed = headerId.toLongOrNull()
+                                val currentParsed = lastEventId?.toLongOrNull()
+                                if (parsed != null && parsed > 0L && (currentParsed == null || parsed > currentParsed)) {
+                                    lastEventId = headerId
+                                } else if (parsed == null && lastEventId.isNullOrBlank()) {
+                                    lastEventId = headerId
+                                }
+                            },
                             onFrame = { frame ->
                                 if (!frame.id.isNullOrBlank()) {
                                     lastEventId = frame.id
@@ -228,6 +260,17 @@ class FdbSseClient(
                     )
                     break
                 }
+                is StreamAttemptOutcome.PluginUnavailable -> {
+                    send(
+                        SseFrame(
+                            id = lastEventId,
+                            event = EVENT_PLUGIN_UNAVAILABLE,
+                            data = """{"status":${outcome.status}}""",
+                            seq = lastSeq,
+                        ),
+                    )
+                    break
+                }
                 is StreamAttemptOutcome.Disconnected -> {
                     if (suspendedForBackground || !foregroundState.isForeground.value) {
                         // Wait silently for foreground return; reconnect immediately when back
@@ -245,6 +288,7 @@ class FdbSseClient(
     private sealed interface StreamAttemptOutcome {
         data object TerminalEvent : StreamAttemptOutcome
         data class AuthTerminated(val status: Int) : StreamAttemptOutcome
+        data class PluginUnavailable(val status: Int) : StreamAttemptOutcome
         data class Disconnected(val reason: String?) : StreamAttemptOutcome
     }
 
@@ -254,7 +298,9 @@ class FdbSseClient(
         queryParams: Map<String, String>,
         lastEventId: String?,
         lastSeq: Long?,
+        terminateOnNotFound: Boolean,
         activeCallRef: AtomicReference<Call?>,
+        onHeaderLastEventId: (String) -> Unit,
         onFrame: suspend (SseFrame) -> Unit,
     ): StreamAttemptOutcome {
         val base = endpoint.baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
@@ -304,8 +350,15 @@ class FdbSseClient(
                 if (code == 401 || code == 403) {
                     return StreamAttemptOutcome.AuthTerminated(code)
                 }
+                if (terminateOnNotFound && (code == 404 || code == 501)) {
+                    return StreamAttemptOutcome.PluginUnavailable(code)
+                }
                 if (!response.isSuccessful) {
                     return StreamAttemptOutcome.Disconnected("HTTP $code")
+                }
+
+                response.header("X-Last-Event-ID")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                    onHeaderLastEventId(it)
                 }
 
                 val reader = BufferedReader(response.body.charStream())
@@ -413,9 +466,16 @@ class FdbSseClient(
         private const val TAG = "FdbSseClient"
         const val DEFAULT_EVENT_TYPE = "message"
         const val DEFAULT_BACKGROUND_GRACE_MS = 15_000L
+        const val MAX_PLUGIN_WAIT_MS = 5_000
         const val EVENT_AUTH_REVOKED = "auth_revoked"
         const val EVENT_SESSION_REVOKED = "session_revoked"
         const val EVENT_KILL_SWITCH = "kill_switch"
-        val TERMINAL_EVENTS = setOf(EVENT_AUTH_REVOKED, EVENT_SESSION_REVOKED, EVENT_KILL_SWITCH)
+        const val EVENT_PLUGIN_UNAVAILABLE = "plugin_unavailable"
+        val TERMINAL_EVENTS = setOf(
+            EVENT_AUTH_REVOKED,
+            EVENT_SESSION_REVOKED,
+            EVENT_KILL_SWITCH,
+            EVENT_PLUGIN_UNAVAILABLE,
+        )
     }
 }

@@ -32,14 +32,18 @@ import com.fdbase.mobile.core.model.UiManifest
 import com.fdbase.mobile.core.network.ActiveAuthSession
 import com.fdbase.mobile.core.network.ApprovalCountSummary
 import com.fdbase.mobile.core.network.CachedResponse
+import com.fdbase.mobile.core.network.CancelAgentRunResult
 import com.fdbase.mobile.core.network.CaptureSessionSyncClient
 import com.fdbase.mobile.core.network.ConversationUnreadSummary
+import com.fdbase.mobile.core.network.CreateAgentRunRequest
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.DecideApprovalResponse
 import com.fdbase.mobile.core.network.DesktopExchangeRequest
 import com.fdbase.mobile.core.network.FdbHttpClientFactory
 import com.fdbase.mobile.core.network.FdbSseClient
 import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.GetAgentRunResult
+import com.fdbase.mobile.core.network.HeadlessAgentRun
 import com.fdbase.mobile.core.network.LoginRequest
 import com.fdbase.mobile.core.network.LoginResponse
 import com.fdbase.mobile.core.network.MutableAppForegroundState
@@ -52,6 +56,9 @@ import com.fdbase.mobile.core.network.SendMessageResult
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.ServerHealthResponse
 import com.fdbase.mobile.core.network.SpaceFileContent
+import com.fdbase.mobile.core.network.StartAgentRunResult
+import com.fdbase.mobile.core.network.TriggerConversationRunRequest
+import com.fdbase.mobile.core.network.TriggerConversationRunResult
 import com.fdbase.mobile.core.security.CredentialVault
 import com.fdbase.mobile.core.security.OidcPkceCoordinator
 import com.fdbase.mobile.core.security.TinkCredentialVault
@@ -387,6 +394,13 @@ private class HostRoutingFdbaseApiClient(
     ): AppResult<SendMessageResult> =
         clientFor(endpoint.baseUrl).sendMessage(endpoint, conversationId, request)
 
+    override suspend fun triggerConversationRun(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: TriggerConversationRunRequest,
+    ): AppResult<TriggerConversationRunResult> =
+        clientFor(endpoint.baseUrl).triggerConversationRun(endpoint, conversationId, request)
+
     override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> =
         clientFor(endpoint.baseUrl).stopConversation(endpoint, conversationId)
 
@@ -396,6 +410,35 @@ private class HostRoutingFdbaseApiClient(
         lastReadSeq: Long,
     ): AppResult<Boolean> =
         clientFor(endpoint.baseUrl).markConversationRead(endpoint, conversationId, lastReadSeq)
+
+    override suspend fun createAgentRun(
+        endpoint: ServerEndpoint,
+        request: CreateAgentRunRequest,
+    ): AppResult<StartAgentRunResult> =
+        clientFor(endpoint.baseUrl).createAgentRun(endpoint, request)
+
+    override suspend fun listAgentRuns(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        conversationId: String?,
+        status: String?,
+        limit: Int?,
+        offset: Int?,
+    ): AppResult<List<HeadlessAgentRun>> =
+        clientFor(endpoint.baseUrl).listAgentRuns(endpoint, spaceSlug, conversationId, status, limit, offset)
+
+    override suspend fun getAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+    ): AppResult<GetAgentRunResult> =
+        clientFor(endpoint.baseUrl).getAgentRun(endpoint, runId)
+
+    override suspend fun cancelAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+        reason: String?,
+    ): AppResult<CancelAgentRunResult> =
+        clientFor(endpoint.baseUrl).cancelAgentRun(endpoint, runId, reason)
 
     override suspend fun listApprovals(
         endpoint: ServerEndpoint,
@@ -439,4 +482,25 @@ private class HostRoutingFdbaseApiClient(
 
     override suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest> =
         clientFor(endpoint.baseUrl).fetchUiManifest(endpoint)
+
+    override suspend fun invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String,
+        queryParams: Map<String, String>,
+        bodyJson: String?,
+        idempotencyKey: String?,
+        extraHeaders: Map<String, String>,
+    ): AppResult<String> =
+        clientFor(endpoint.baseUrl).invokeExtensionRoute(
+            endpoint = endpoint,
+            slug = slug,
+            path = path,
+            method = method,
+            queryParams = queryParams,
+            bodyJson = bodyJson,
+            idempotencyKey = idempotencyKey,
+            extraHeaders = extraHeaders,
+        )
 }

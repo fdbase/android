@@ -150,7 +150,7 @@ fdbase-android/
 │   ├── spaces/                  # 空间总览、L1 Tone IR 空间看板、模板视图浏览
 │   ├── kb/                      # 资料库文件树、文档解析内容与只读预览、全文检索
 │   ├── tables/                  # 多维表移动端卡片/网格视图、FilterBar、只读/轻量编辑
-│   ├── calendar/                # 日程、待办与会议纪要摘要
+│   ├── calendar/                # [可选插件消费] 经 ui-manifest + /api/v1/ext/routes/workspace-calendar/* 与 Tone IR 渲染日程与待办
 │   ├── ontology/                # 企业本体对象图谱浏览与 Action 触发卡片
 │   └── settings/                # 日常设置（服务器切换/外观皮肤/隐私锁）与可折叠 L2 工程诊断
 ├── benchmark/                   # Macrobenchmark（冷启 TTID + 帧率回归）
@@ -344,8 +344,9 @@ Android 16（API 36）已彻底移除 `windowOptOutEdgeToEdgeEnforcement` 逃生
 | **交互与动作（5）** | `FilterBarBlock`、`FormBlock`、`ApprovalActionCard`、`ExportDocButton`、`RunAgentButton` | `FilterBarBlock` → 横向可滚动筛选 Pill 芯片条；`FormBlock` → 原生校验表单（L0 默认可见字段 `<= 4` 项，高级字段折入 `ToneL2Disclosure`）；`ApprovalActionCard` → 单一主 CTA + 可选生物识别确认；`ExportDocButton` → 走 SAF（Storage Access Framework）保存/系统分享；`RunAgentButton` → 触发 SSE 执行流并展示温和进度。 |
 | **9 种原生图表** | `LineArea`、`Bar`、`Combo`、`Donut`、`Funnel`、`Heatmap`、`MatrixHeatmap`、`RadialGauge`、`BreakdownBar` | 全部基于 **Compose `Canvas`（零 WebView / 零臃肿图表库）**绘制，统一消费 Tone 8 阶图表色板（`chart-1`..`chart-8`）、序列色板（`chart-seq-1..5`）与发散色板（`chart-div-*`）；浅色模式下 `chart-6 (#FFC53D)` 强制加中性描边保证 WCAG 对比度；内置触摸拖拽十字准线（`pointerInput` + 触觉反馈）与无障碍语义播报。 |
 
-**`ui-manifest` `platforms` 优雅降级规则**：
-- 客户端解析 `GET /api/v1/extensions/ui-manifest` 返回的 `slots[]`；
+**`ui-manifest` 能力发现与 `platforms` 优雅降级规则**：
+- 客户端解析 `GET /api/v1/extensions/ui-manifest` 返回的 `extensions[]`、`capabilities` 与 `slots[]`；
+- 所有可选办公套件插件（`workspace-hub-chat`、`workspace-meetings`、`workspace-calendar`、`workspace-projects`）一律先经 `ui-manifest` 发现，再严格通过控制面扩展代理 `/api/v1/ext/routes/<slug>/*`（以及宿主 Headless Agent Run API `/api/v1/agent/runs`）调用；在未安装对应插件的精简 `fde` 服务端上，客户端自动隐藏入口或渲染温和 L0 降级态，严禁硬编码遗留内置工作区路由；
 - 若某槽位 `render_tier == "l1"`（Tone IR），直接交由 `:core:toneir` 原生渲染；
 - 若某槽位 `render_tier == "l2"`（Sandboxed iframe，如重型 ONLYOFFICE/桌面表单编辑器）且 `meta.platforms` **不含 `"mobile"`**，在导航列表中默认隐藏；若用户通过深链/引用直达该资源，渲染原生**降级摘要卡片**（展示 L0 人话标题、核心元数据与「在桌面端/浏览器中打开」安全外链按钮），**绝不强行嵌入不可控的移动端 iframe**。
 
@@ -409,9 +410,9 @@ FDBase 原生支持用户同时连接多个私有化/团队/个人服务端实�
    - **401 刷新防风暴**：OkHttp `Authenticator` 内部通过 `Mutex` 实现单飞（Single-Flight）刷新，并发 401 请求仅触发 1 次凭据刷新，失败即原子清退至当前服务器重新认证态。
    - **RFC 9457 与 Huma 422 解析**：统一拦截非 2xx 响应，优先解析 `application/problem+json` 中的 `code`、`status`、`detail`、`params` 与 Huma `errors: [{ location, message }]`，封装为强类型 `ApiProblemException` 交由 `:core:common` `HumanError.present(...)` 翻译为 L0 业务人话 + 字段级错误提示。
 2. **生命周期感知 SSE 流式引擎**：
-   - 消费 `/api/v1/conversations/{id}/events`、审批/系统事件等 SSE 流，封装为冷流 `Flow<SseFrame>`：
-     - **断点续传**：实时持久化最新 `id` 字段，每次重连自动注入 `Last-Event-ID` Header，保证断网/切网不丢字、不重复；
-     - **退避与优雅停机**：按 Jitter 指数退避（`1s → 2s → 4s → 8s → max 30s`）重连；识别服务端 `event: shutdown` 后等待安全窗口再探活；
+   - 消费 `/api/v1/ext/routes/workspace-hub-chat/conversations/{id}/events`（经 `ui-manifest` 发现并严格校验路径段防穿越）、`/api/v1/auth/events`、系统更新事件等 SSE 流，封装为冷流 `Flow<SseFrame>`：
+     - **断点续传**：实时持久化最新 `id` / `X-Last-Event-ID` 与 `after_seq`，每次重连自动注入 `Last-Event-ID` Header 与 `after_seq`，保证断网/切网不丢字、不重复；
+     - **退避与优雅停机**：按 Jitter 指数退避（`1s → 2s → 4s → 8s → max 30s`）重连；遇到 `401`/`403`、`auth_revoked`/`kill_switch` 或可选插件路由 `404`/`501`（`plugin_unavailable`）立即终止不重试；识别服务端 `event: shutdown` 后等待安全窗口再探活；
      - **前台保活 / 后台省电**：结合 `ProcessLifecycleOwner` 与 `ConnectivityManager.NetworkCallback`，退到后台超过 15 秒自动优雅关闭长连接以保护电量，返回前台或网络切换（Wi-Fi ↔ 5G）时即刻带 `Last-Event-ID` 恢复。
 
 ### 5.4 离线只读缓存、幂等 Outbox 与双轨推送边界
@@ -481,5 +482,5 @@ FDBase 原生支持用户同时连接多个私有化/团队/个人服务端实�
 | :--- | :--- | :--- |
 | **M0：工程骨架与绿色 CI 基线** | 建立根目录 Gradle 9 + `libs.versions.toml` + `build-logic/` + `:app` + `:core:*` 骨架；接入生成的 `ToneTokens.kt`、`ToneTheme`（Light/Dark + G² 圆角 + Spring）、`HumanError` 与 `ToneIR` 校验器；落地 Konsist + Detekt + Spotless + Roborazzi 首张截图。 | 1. 本机与 GitHub Actions `ubuntu-latest` 执行 **`./gradlew check` 100% 绿灯**；<br>2. `tone-ir-golden.json` 14 积木 + 9 图表校验全通过；<br>3. `TONE-ANDROID-001..012` 全部生效并有正反单测验证。 |
 | **M1：核心闭环 MVP（接入 · 指挥中心 · 审批）** | 交付 `feature:onboarding`（`/api/v1/capabilities` + `fdb://pair` 两步配对 + OIDC PKCE Custom Tabs + Tink Keystore + SPKI Pinning）、`feature:hub`、`feature:chat`（SSE `Last-Event-ID` 流式渲染）、`feature:approvals`（`ApprovalActionCard` + 生物识别可选确认）；首批高频 Tone IR 原生积木渲染。 | 1. Layer 1/2/3 CI 门禁全绿；<br>2. Layer 4 本地 `adb reverse` 直连真实 `fdbased` + PG17 跑通全链路黑盒 E2E（配对 → 对话流式 → 审批拍板）；<br>3. 全界面零 Material 3 渗漏、零裸 `err.message`。 |
-| **M2：全工作区能力、14+9 Tone IR 与离线增强** | 交付 `feature:{spaces,kb,tables,calendar,ontology,settings}`；补齐全部 **14 种 Tone IR 积木 + 9 种 Canvas 原生图表**与 `ui-manifest` `platforms` 降级；落地 Room 多服务器离线缓存 + WorkManager Outbox 幂等回放 + 企业白标/个人皮肤 JSON 加载；建立 `:baselineprofile` 与 `:benchmark`。 | 1. 14 积木 + 9 图表 Roborazzi Light/Dark/1.5x 字体截图回归 100% 通过；<br>2. 断网可读缓存 + 联网幂等回放单测与真机验证通过；<br>3. Release 冷启 TTID `< 400ms`、掉帧率 `< 1%`。 |
+| **M2：全工作区能力、14+9 Tone IR 与离线增强** | 交付 `feature:{spaces,kb,tables,ontology,settings}` 与按 `ui-manifest` 发现的插件消费视图（`/api/v1/ext/routes/<slug>/*` + Tone IR，零内置办公路由耦合）；补齐全部 **14 种 Tone IR 积木 + 9 种 Canvas 原生图表**与 `ui-manifest` `platforms` 降级；落地 Room 多服务器离线缓存 + WorkManager Outbox 幂等回放 + 企业白标/个人皮肤 JSON 加载；建立 `:baselineprofile` 与 `:benchmark`。 | 1. 14 积木 + 9 图表 Roborazzi Light/Dark/1.5x 字体截图回归 100% 通过；<br>2. 断网可读缓存 + 联网幂等回放单测与真机验证通过；<br>3. Release 冷启 TTID `< 400ms`、掉帧率 `< 1%`。 |
 | **M3：生产发布、大屏自适应与双轨分发** | 落地 Navigation 3 `Scenes` 折叠屏/平板双栏自适应；落地 `play`（FCM）与 `foss`（UnifiedPush）零内容泄漏双轨推送；R8 Full Mode 压包、LeakCanary 零泄漏审计与自动化发版流水线（Play AAB + GitHub Releases 签名 APK + `SHA256SUMS.txt`）。 | 1. `arm64-v8a` Release 包体 `<= 18 MB`；<br>2. `play` 与 `foss` 双变体在 `ubuntu-latest` 全绿构建；<br>3. 推送载荷审计确认零明文业务数据，完成首个正式版 Tag 发布。 |

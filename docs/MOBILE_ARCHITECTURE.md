@@ -105,14 +105,17 @@ FDBase OpenAPI `securitySchemes` 声明两套并列标准凭据：
 
 FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`，带 `X-Accel-Buffering: no` 与 `: ping` 心跳），移动端**不依赖非标准私有长连接框架**：
 
-1. **AI 对话与多 Agent 实时轨迹流**：
-   - 发起消息：`POST /api/v1/conversations/{id}/messages` → 返回 `202 Accepted`（`{ conversation, run, user_message }`）；
-   - 订阅实时流：`GET /api/v1/conversations/{id}/events`（等价别名 `/api/v1/conversations/{id}/stream`），支持 `Last-Event-ID` 请求头或 `?after_seq=<seq>&run_id=<id>` 精确断点续传；
-   - 真实服务端事件枚举（`server/internal/modules/conversations/types.go`）：
-     - 消息与运行生命周期：`message.created`、`run.started`、`run.completed`、`run.aborted`、`run.failed`、`status`、`context_compacted`
+1. **AI 对话与多 Agent 实时轨迹流（经 `ui-manifest` 发现的 `workspace-hub-chat` 插件代理 + 宿主 Headless Agent Run API）**：
+   - 能力发现：客户端先检查 `GET /api/v1/extensions/ui-manifest`（或 `/api/v1/shell/bootstrap` 内嵌 `ui_manifest`）中的 `extensions[]` / `slots[]` / `capabilities`，确认 `workspace-hub-chat`（能力标识 `cap.workspace.hub-chat/v1`）已安装并启用；若在精简 `fde` 服务端未安装该插件，移动端自动隐藏/降级对话入口，绝不请求遗留内置路径；
+   - 发送消息与触发推理：
+     - `POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/messages`（请求体携带 `content_md`，严禁客户端伪造 `sender_type`/`sender_id`/`run_id`/`status`）→ 返回 `201 Created`（`Message`）；
+     - `POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/trigger-run`（或直接调用宿主 Headless Agent Run API `POST /api/v1/agent/runs`）→ 返回 `202 Accepted`（`{ run, visibility_scope, message }`，遵循 `DECISIONS #20` 公开频道最小可见性交集）；
+   - 订阅实时流：`GET /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/events`（等价别名 `/stream`），支持 `Last-Event-ID` 请求头、`X-Last-Event-ID` 响应头以及 `?after_seq=<seq>&run_id=<id>&wait_ms=<ms>` 断点续传；若返回 HTTP `404`/`501`（插件未挂载），SSE 客户端立即终止不重试并通知 UI 优雅降级；
+   - 真实事件枚举（`workspace-hub-chat/sse.go` 与宿主 Agent Kernel）：
+     - 消息与运行生命周期：`message.created`、`message.updated`、`message.retracted`、`run.started`、`run.completed`、`run.aborted`、`run.failed`、`status`、`context_compacted`
      - 增量输出与工具轨迹：`thinking_delta`、`text_delta`、`tool_start`、`tool_update`、`tool_end`（L0 界面按《人机交互宪法》聚合为「已查阅 N 份资料」，原始工具名与耗时收拢入 L2 折叠层）
-     - 安全控制事件：`auth_revoked`、`kill_switch`
-   - 停止与中止：`POST /api/v1/conversations/{id}/stop` 或 `/abort`。
+     - 安全控制事件：`auth_revoked`、`kill_switch`、`plugin_unavailable`
+   - 停止与中止：`POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/stop`（或 `/room-stop` / `/abort`）以及宿主 Headless Agent Run 取消端点 `POST /api/v1/agent/runs/{run_id}/cancel`。
 2. **其他标准 SSE 端点**：
    - `GET /api/v1/auth/events`：账号/会话吊销实时推送；
    - `GET /api/v1/system/update/events`（管理员，支持 `Last-Event-ID`）：系统升级进度流；
@@ -129,13 +132,13 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
 | :--- | :--- | :--- | :--- |
 | **MVP（核心闭环）** | 接入、白标与壳层 | `GET /api/v1/capabilities`<br>`GET /api/v1/shell/bootstrap`<br>`GET /api/v1/brand`<br>`GET /api/v1/extensions/ui-manifest` | 多服务器管理、版本偏移检查、企业白标与个人皮肤加载、12 槽位与 L1 Tone IR 发现 |
 | **MVP** | 认证与会话安全 | `POST /api/v1/auth/pair-codes/{preview,redeem}`<br>`POST /api/v1/auth/login`<br>`GET /api/v1/auth/oidc/{providers,{slug}/login,{slug}/callback}`<br>`POST /api/v1/auth/desktop/exchange`<br>`GET /api/v1/auth/events` · `POST /api/v1/auth/logout` | 扫码免密登录、OIDC PKCE、账号密码、设备会话管理与实时吊销 |
-| **MVP** | AI 指挥中心与会话 | `GET\|POST /api/v1/conversations`<br>`GET /api/v1/conversations/unread-summary`<br>`GET\|POST /api/v1/conversations/{id}/messages`<br>`GET /api/v1/conversations/{id}/events`<br>`POST /api/v1/conversations/{id}/{stop,abort,read,compact}` | 流式 AI 对话、群组频道、上下文整理、随时中止生成、未读汇总 |
+| **MVP** | AI 指挥中心与会话（插件代理 + 无头运行核） | `GET\|POST /api/v1/ext/routes/workspace-hub-chat/conversations`<br>`GET /api/v1/ext/routes/workspace-hub-chat/conversations/unread-summary`<br>`GET\|POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/messages`<br>`POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/{trigger-run,stop,read,compact}`<br>`GET /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/events`<br>`GET\|POST /api/v1/agent/runs` · `GET /api/v1/agent/runs/{run_id}` · `POST /api/v1/agent/runs/{run_id}/cancel` | 经 `ui-manifest` 发现 `workspace-hub-chat` 后启用流式 AI 对话、群组频道、未读汇总与随时中止；插件未安装时优雅隐藏/降级，无头推理直连宿主 `/api/v1/agent/runs` |
 | **MVP** | HITL 人工审批总闸 | `GET /api/v1/approvals` · `GET /api/v1/approvals/count`<br>`GET /api/v1/approvals/inbox-summary`<br>`GET /api/v1/approvals/{id}` · `.../timeline`<br>`POST /api/v1/approvals/{id}/decide` · `/cancel`<br>`POST /api/v1/approvals/batch-decide` | 移动最高频刚需：L0–L3 高危动作差异预览、一键批准/拒绝与备注、时间线审计 |
 | **MVP** | 空间、文件与全局检索 | `GET /api/v1/spaces` · `GET /api/v1/spaces/{slug}/tree`<br>`GET\|PUT /api/v1/spaces/{slug}/file`<br>`POST /api/v1/spaces/{slug}/uploads/{init,{upload_id}/complete}`<br>`GET /api/v1/search` · `GET /api/v1/resources/resolve` | 空间浏览、文档/图片只读预览与相册拍照直传（分片/预签名）、`fdb://` 统一门牌跳转、跨全库权限优先检索 |
 | **V1（专业工作台）** | L1 Tone IR 原生积木 & 本体行动 | `POST /api/v1/ontology/spaces/{slug}/namespaces/{ns}/objects/{type}/query`<br>`GET /api/v1/ontology/spaces/{slug}/namespaces/{ns}/objects/{type}/{id}`<br>`POST /api/v1/ontology/spaces/{slug}/namespaces/{ns}/actions/{action}/execute`<br>`GET /api/v1/ontology/spaces/{slug}/actions/executions`<br>`GET /api/v1/dashboard/{overview,brief,widgets}` | 完整渲染全部 **14 种 L1 Tone IR 积木 + 9 种原生图表**，直绑 `ontology://` 对象（自动处理 PSP 掩码 `••••`）与 `action://` 行动（含 Dry-Run 模拟与 HITL 审批跳转） |
 | **V1** | 多维表移动视图 | `GET /api/v1/spaces/{slug}/tables`<br>`GET /api/v1/tables/{id}`<br>`POST /api/v1/tables/{id}/records/query`<br>`GET\|POST\|PATCH\|DELETE /api/v1/tables/{id}/records/{record_id}`<br>`GET /api/v1/spaces/{slug}/preview/sheet` | 卡片流/列表式多维表查阅、单条记录编辑、扫码录入与电子表格只读分页预览 |
-| **V1** | 语音会议与移动端录音 | `GET\|POST /api/v1/spaces/{slug}/meetings`<br>`POST /api/v1/meetings/{id}/audio` · `/transcribe` · `/enhance`<br>`GET /api/v1/meetings/{id}` · `/speakers` · `/action-items`<br>`PATCH /api/v1/meetings/{id}/notes` | 原生后台录音（抗来电中断、本地落盘断点续传）、转写纪要查阅与待办推送 |
-| **V2（全场景协同）** | 日历、项目、协作与只读运维 | `GET\|POST /api/v1/calendar/{calendars,events,find-slots,freebusy}`<br>`GET /api/v1/spaces/{slug}/projects` · `GET /api/v1/projects/{id}/memories`<br>`GET /api/v1/collab/mentions` · `GET\|POST /api/v1/spaces/{slug}/comments`<br>`GET /api/v1/dashboard/governance-health` · `GET /api/v1/system/info` | 日程与空档查询、项目记忆审批、@提及收件箱、管理员只读健康总览与移动端快捷触发工作流（`POST /api/v1/workflows/{id}/trigger`） |
+| **V1** | 语音会议与移动端录音（插件代理 + ADR-0011 录制） | `GET\|POST /api/v1/ext/routes/workspace-meetings/*`（经 `ui-manifest` 发现）<br>原生采集同步：`POST /api/v1/meetings/capture-sessions*`（ADR-0011 Step 2） | 原生后台录音（抗来电中断、本地落盘断点续传）、转写纪要查阅与待办推送；未安装 `workspace-meetings` 时自动隐藏/降级 |
+| **V2（全场景协同）** | 扩展工作区套件（日历 / 项目）、协作与只读运维 | `GET\|POST /api/v1/ext/routes/workspace-calendar/*`（经 `ui-manifest` + Tone IR 发现）<br>`GET\|POST /api/v1/ext/routes/workspace-projects/*`（经 `ui-manifest` + Tone IR 发现）<br>`GET /api/v1/collab/mentions` · `GET\|POST /api/v1/spaces/{slug}/comments`<br>`GET /api/v1/dashboard/governance-health` · `GET /api/v1/system/info` | 所有可选办公套件统一通过 `/api/v1/ext/routes/<slug>/*` 与 L1 Tone IR 消费（零遗留内置路由耦合）；支持 @提及收件箱、管理员只读健康总览与移动端快捷触发工作流（`POST /api/v1/workflows/{id}/trigger`） |
 
 ---
 

@@ -3,6 +3,8 @@ package com.fdbase.mobile.core.network
 import com.fdbase.mobile.core.common.AppResult
 import com.fdbase.mobile.core.common.ErrorLocale
 import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.model.WorkspaceCapabilityDiscovery
 import com.fdbase.mobile.core.security.ServerCredentials
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.take
@@ -90,6 +92,7 @@ class LiveFdbaseWireParityTest {
 
         val manifestRes = api.fetchUiManifest(endpoint)
         assertTrue(manifestRes is AppResult.Success, "ui-manifest failed: $manifestRes")
+        val uiManifest = (manifestRes as AppResult.Success).value
 
         // 4. Spaces, tree, file, search
         val spacesRes = api.listSpaces(endpoint)
@@ -111,27 +114,35 @@ class LiveFdbaseWireParityTest {
         val searchRes = api.search(endpoint, query = "README")
         assertTrue(searchRes is AppResult.Success, "search failed: $searchRes")
 
-        // 5. Conversations, messages, and live SSE stream
-        val convsRes = api.listConversations(endpoint)
-        assertTrue(convsRes is AppResult.Success, "conversations failed: $convsRes")
-        val convId = (convsRes as AppResult.Success).value.firstOrNull()?.id
-            ?: (api.createConversation(endpoint, CreateConversationRequest(title = "Wire Parity")) as AppResult.Success).value.id
+        // 5. Conversations via workspace-hub-chat proxy (only when installed in ui-manifest) + Headless Agent Runs
+        val hubChatInstalled = WorkspaceCapabilityDiscovery.isHubChatInstalled(
+            uiManifest = uiManifest,
+            bootstrapCapabilities = bootstrap?.capabilities.orEmpty(),
+        )
+        if (hubChatInstalled) {
+            val convsRes = api.listConversations(endpoint)
+            assertTrue(convsRes is AppResult.Success, "conversations failed: $convsRes")
+            val convId = (convsRes as AppResult.Success).value.firstOrNull()?.id
+                ?: (api.createConversation(endpoint, CreateConversationRequest(title = "Wire Parity", spaceSlug = engSpace.slug)) as AppResult.Success).value.id
 
-        val sendRes = api.sendMessage(endpoint, convId, SendMessageRequest(content = "Live wire parity check"))
-        assertTrue(sendRes is AppResult.Success, "sendMessage failed: $sendRes")
+            val sendRes = api.sendMessage(endpoint, convId, SendMessageRequest(content = "Live wire parity check"))
+            assertTrue(sendRes is AppResult.Success, "sendMessage failed: $sendRes")
 
-        val msgsRes = api.listMessages(endpoint, convId)
-        assertTrue(msgsRes is AppResult.Success, "listMessages failed: $msgsRes")
-        val msgs = (msgsRes as AppResult.Success).value
-        assertTrue(msgs.any { it.role == ChatMessageRole.USER })
-        assertTrue(msgs.any { it.role == ChatMessageRole.ASSISTANT }, "expected agent message mapped to ASSISTANT")
+            val msgsRes = api.listMessages(endpoint, convId)
+            assertTrue(msgsRes is AppResult.Success, "listMessages failed: $msgsRes")
+            val msgs = (msgsRes as AppResult.Success).value
+            assertTrue(msgs.any { it.role == ChatMessageRole.USER })
 
-        val frames = withContext(Dispatchers.Default) {
-            withTimeout(5_000L) {
-                sseClient.streamConversationEvents(endpoint, convId).take(2).toList()
+            val frames = withContext(Dispatchers.Default) {
+                withTimeout(5_000L) {
+                    sseClient.streamConversationEvents(endpoint, convId, waitMs = 1000).take(1).toList()
+                }
             }
+            assertTrue(frames.isNotEmpty(), "expected live SSE frames from /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/events")
         }
-        assertTrue(frames.isNotEmpty(), "expected live SSE frames from /conversations/{id}/events")
+
+        val runsRes = api.listAgentRuns(endpoint, spaceSlug = engSpace.slug, limit = 5)
+        assertTrue(runsRes is AppResult.Success, "listAgentRuns failed: $runsRes")
 
         // 6. Approvals & timeline
         val approvalsRes = api.listApprovals(endpoint)

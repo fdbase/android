@@ -294,6 +294,87 @@ class CoreModelSerializationTest {
         }
     }
 
+    @Test
+    fun `WorkspaceCapabilityDiscovery detects workspace-hub-chat from ui-manifest and degrades when absent or disabled`() {
+        val liveManifestJson = """
+            {
+              "version": 4,
+              "profile": "full",
+              "etag": "\"m-4\"",
+              "capabilities": {"fts": true, "wire_v2": true},
+              "extensions": [
+                {
+                  "slug": "workspace-hub-chat",
+                  "enabled": true,
+                  "status": "ready",
+                  "capabilities": ["cap.workspace.hub-chat/v1", "nav.workspace"]
+                }
+              ],
+              "slots": [
+                {
+                  "id": "workspace-hub-chat-nav",
+                  "slot": "nav.workspace",
+                  "extension": "workspace-hub-chat",
+                  "title": "Hub Chat",
+                  "title_zh": "协作频道",
+                  "nav_key": "workspace-hub-chat",
+                  "render_tier": "l2_iframe",
+                  "entry_url": "/apps/workspace-hub-chat/index.html"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = json.decodeFromString(UiManifest.serializer(), liveManifestJson)
+        val discovered = WorkspaceCapabilityDiscovery.discoverHubChat(parsed)
+        assertTrue(discovered.installed)
+        assertEquals("workspace-hub-chat", discovered.pluginSlug)
+
+        // Minimal fde server without workspace-hub-chat installed
+        val minimalFde = UiManifest(
+            version = 1,
+            profile = "fde",
+            capabilities = mapOf("fts" to true, "native_tools" to true),
+            extensions = emptyList(),
+            slots = emptyList(),
+        )
+        val absent = WorkspaceCapabilityDiscovery.discoverHubChat(minimalFde)
+        assertFalse(absent.installed)
+        assertNull(absent.pluginSlug)
+
+        // Explicitly disabled / offline extension must degrade even if slot exists
+        val disabledExt = UiManifest(
+            extensions = listOf(
+                UiManifestExtension(slug = "workspace-hub-chat", enabled = false, status = "stopped"),
+            ),
+            slots = parsed.slots,
+        )
+        assertFalse(WorkspaceCapabilityDiscovery.isHubChatInstalled(disabledExt))
+
+        // Discovered via slot when extensions array is omitted
+        val slotOnly = UiManifest(slots = parsed.slots)
+        assertTrue(WorkspaceCapabilityDiscovery.isHubChatInstalled(slotOnly))
+
+        // Discovered via capability flag
+        assertTrue(
+            WorkspaceCapabilityDiscovery.isHubChatInstalled(
+                UiManifest(),
+                bootstrapCapabilities = mapOf("cap.workspace.hub-chat/v1" to true),
+            ),
+        )
+
+        // Traversal/invalid extension slug must be rejected fail-closed
+        val evilSlug = UiManifest(
+            extensions = listOf(
+                UiManifestExtension(
+                    slug = "../admin",
+                    enabled = true,
+                    capabilities = listOf("cap.workspace.hub-chat/v1"),
+                ),
+            ),
+        )
+        assertFalse(WorkspaceCapabilityDiscovery.isHubChatInstalled(evilSlug))
+    }
+
     private fun locateGoldenFixture(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".")
         while (dir != null) {

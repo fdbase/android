@@ -65,11 +65,12 @@ data class ChatUiState(
     val isStreaming: Boolean = false,
     val activeRunId: String? = null,
     val isOffline: Boolean = false,
+    val isChatUnavailable: Boolean = false,
     val sessionRevoked: Boolean = false,
     val error: HumanError? = null,
 ) {
     val canSend: Boolean
-        get() = composerInput.isNotBlank() && !isSending && !isOffline && !sessionRevoked
+        get() = composerInput.isNotBlank() && !isSending && !isOffline && !sessionRevoked && !isChatUnavailable
 }
 
 sealed interface ChatEffect {

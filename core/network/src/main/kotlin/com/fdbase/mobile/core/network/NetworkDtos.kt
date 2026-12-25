@@ -167,12 +167,20 @@ data class CreateConversationRequest(
     val spaceSlug: String? = null,
     val kind: String? = null,
     val mode: String? = null,
+    val visibility: String? = null,
 )
 
 @Serializable
 data class ConversationUnreadItem(
     @SerialName("conversation_id")
     val conversationId: String,
+    @SerialName("space_slug")
+    val spaceSlug: String? = null,
+    val title: String? = null,
+    @SerialName("last_seq")
+    val lastSeq: Long? = null,
+    @SerialName("last_read_seq")
+    val lastReadSeq: Long? = null,
     @SerialName("unread_count")
     val unreadCount: Int = 0,
     @SerialName("unread_mentions_count")
@@ -191,7 +199,15 @@ data class ConversationUnreadSummary(
 @Serializable
 data class SendMessageRequest(
     val content: String,
+    @SerialName("content_md")
+    val contentMd: String? = null,
     val message: String? = null,
+    @SerialName("message_kind")
+    val messageKind: String? = null,
+    @SerialName("parent_message_id")
+    val parentMessageId: Long? = null,
+    @SerialName("broadcast_to_channel")
+    val broadcastToChannel: Boolean? = null,
     val mentions: List<String> = emptyList(),
     @SerialName("model_alias")
     val modelAlias: String? = null,
@@ -204,6 +220,8 @@ data class AgentRunSummary(
     val status: String = "running",
     @SerialName("started_at")
     val startedAt: String? = null,
+    val summary: String? = null,
+    val output: String? = null,
 )
 
 @Serializable
@@ -220,7 +238,117 @@ data class SendMessageResult(
 data class MarkReadRequest(
     @SerialName("last_read_seq")
     val lastReadSeq: Long? = null,
+    @SerialName("root_message_id")
+    val rootMessageId: Long? = null,
     val seq: Long? = null,
+)
+
+@Serializable
+data class TriggerConversationRunRequest(
+    val prompt: String,
+    @SerialName("agent_slug")
+    val agentSlug: String? = null,
+)
+
+@Serializable
+data class VisibilityScopeDto(
+    @SerialName("conversation_visibility")
+    val conversationVisibility: String = "",
+    @SerialName("guard_policy")
+    val guardPolicy: String = "",
+    @SerialName("effective_principals")
+    val effectivePrincipals: List<String> = emptyList(),
+    @SerialName("stripped_private_acl")
+    val strippedPrivateAcl: Boolean = false,
+)
+
+@Serializable
+data class TriggerConversationRunResult(
+    val run: AgentRunSummary? = null,
+    @SerialName("visibility_scope")
+    val visibilityScope: VisibilityScopeDto? = null,
+    val message: ChatMessage? = null,
+)
+
+// --- Host Headless Agent Run API (`/api/v1/agent/runs`) ---
+
+@Serializable
+data class CreateAgentRunRequest(
+    @SerialName("space_id")
+    val spaceId: String? = null,
+    @SerialName("space_slug")
+    val spaceSlug: String? = null,
+    @SerialName("conversation_id")
+    val conversationId: String? = null,
+    val prompt: String,
+    val engine: String? = null,
+    @SerialName("model_alias")
+    val modelAlias: String? = null,
+    val mode: String? = null,
+    @SerialName("execution_locality")
+    val executionLocality: String? = null,
+    @SerialName("billing_mode")
+    val billingMode: String? = null,
+    @SerialName("agent_profile_id")
+    val agentProfileId: String? = null,
+    @SerialName("approval_mode")
+    val approvalMode: String? = null,
+    val locale: String? = null,
+    val wait: Boolean? = null,
+    @SerialName("timeout_seconds")
+    val timeoutSeconds: Int? = null,
+)
+
+@Serializable
+data class HeadlessAgentRun(
+    val id: String,
+    @SerialName("org_id")
+    val orgId: String? = null,
+    @SerialName("space_id")
+    val spaceId: String? = null,
+    @SerialName("conversation_id")
+    val conversationId: String? = null,
+    val engine: String? = null,
+    @SerialName("model_alias")
+    val modelAlias: String? = null,
+    val mode: String? = null,
+    val status: String = "queued",
+    @SerialName("execution_locality")
+    val executionLocality: String? = null,
+    @SerialName("billing_mode")
+    val billingMode: String? = null,
+    @SerialName("started_at")
+    val startedAt: String? = null,
+    @SerialName("finished_at")
+    val finishedAt: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class StartAgentRunResult(
+    val run: HeadlessAgentRun,
+    val output: String? = null,
+    @SerialName("timed_out")
+    val timedOut: Boolean = false,
+    @SerialName("lease_epoch")
+    val leaseEpoch: Long = 0L,
+)
+
+@Serializable
+data class GetAgentRunResult(
+    val run: HeadlessAgentRun,
+    val output: String? = null,
+)
+
+@Serializable
+data class CancelAgentRunRequest(
+    val reason: String? = null,
+)
+
+@Serializable
+data class CancelAgentRunResult(
+    val run: HeadlessAgentRun? = null,
+    val canceled: Boolean = true,
 )
 
 @Serializable

@@ -32,6 +32,7 @@ import com.fdbase.mobile.core.model.UiManifest
 import com.fdbase.mobile.core.network.ActiveAuthSession
 import com.fdbase.mobile.core.network.ApprovalCountSummary
 import com.fdbase.mobile.core.network.CachedResponse
+import com.fdbase.mobile.core.network.CaptureSessionSyncClient
 import com.fdbase.mobile.core.network.ConversationUnreadSummary
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.DecideApprovalResponse
@@ -42,6 +43,7 @@ import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.LoginRequest
 import com.fdbase.mobile.core.network.LoginResponse
 import com.fdbase.mobile.core.network.MutableAppForegroundState
+import com.fdbase.mobile.core.network.OkHttpCaptureSessionSyncClient
 import com.fdbase.mobile.core.network.OkHttpFdbaseApiClient
 import com.fdbase.mobile.core.network.PairCodeRedeemRequest
 import com.fdbase.mobile.core.network.PairCodeRedeemResponse
@@ -53,10 +55,17 @@ import com.fdbase.mobile.core.network.SpaceFileContent
 import com.fdbase.mobile.core.security.CredentialVault
 import com.fdbase.mobile.core.security.OidcPkceCoordinator
 import com.fdbase.mobile.core.security.TinkCredentialVault
+import com.fdbase.mobile.core.voicecapture.AndroidAudioFocusController
+import com.fdbase.mobile.core.voicecapture.AndroidAudioRecordInputSource
+import com.fdbase.mobile.core.voicecapture.AndroidAudioRouteMonitor
+import com.fdbase.mobile.core.voicecapture.AndroidHardwareAudioEffectsController
+import com.fdbase.mobile.core.voicecapture.AndroidMicrophoneForegroundController
+import com.fdbase.mobile.core.voicecapture.VoiceCaptureEngine
 import com.fdbase.mobile.feature.chat.ChatEventStreamSource
 import com.fdbase.mobile.feature.settings.DataStoreThemePreferenceStore
 import com.fdbase.mobile.feature.settings.ThemePreferenceStore
 import okhttp3.OkHttpClient
+import java.io.File
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 
@@ -134,6 +143,7 @@ class FdbAppContainer(
     private val httpClientsByHost = ConcurrentHashMap<String, OkHttpClient>()
     private val apiClientsByHost = ConcurrentHashMap<String, OkHttpFdbaseApiClient>()
     private val sseClientsByHost = ConcurrentHashMap<String, FdbSseClient>()
+    private val captureSyncClientsByHost = ConcurrentHashMap<String, OkHttpCaptureSessionSyncClient>()
 
     fun registerSpkiPin(host: String, pin: String, replace: Boolean = false) {
         val cleanHost = host.trim().lowercase()
@@ -171,6 +181,27 @@ class FdbAppContainer(
         val sseClient = sseClientForBaseUrl(baseUrl)
         return ChatEventStreamSource.from(sseClient)
     }
+
+    fun captureSessionSyncClient(baseUrl: String): CaptureSessionSyncClient {
+        val host = extractHost(baseUrl) ?: DEFAULT_HOST_KEY
+        return captureSyncClientsByHost.computeIfAbsent(host) {
+            OkHttpCaptureSessionSyncClient(
+                httpClient = httpClientForBaseUrl(baseUrl),
+                credentialVault = credentialVault,
+                dispatchers = dispatchers,
+            )
+        }
+    }
+
+    fun createVoiceCaptureEngine(baseUrl: String): VoiceCaptureEngine = VoiceCaptureEngine(
+        storageRootDir = File(appContext.filesDir, "voice-capture"),
+        foregroundController = AndroidMicrophoneForegroundController(appContext),
+        audioFocusController = AndroidAudioFocusController(appContext),
+        audioRouteMonitor = AndroidAudioRouteMonitor(appContext),
+        hardwareEffectsController = AndroidHardwareAudioEffectsController(),
+        audioInputSource = AndroidAudioRecordInputSource(),
+        syncClient = captureSessionSyncClient(baseUrl),
+    )
 
     private fun httpClientForBaseUrl(baseUrl: String): OkHttpClient {
         val host = extractHost(baseUrl) ?: return baseHttpClient

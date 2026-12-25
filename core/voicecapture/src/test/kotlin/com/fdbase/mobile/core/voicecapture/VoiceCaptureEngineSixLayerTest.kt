@@ -566,4 +566,61 @@ class VoiceCaptureEngineSixLayerTest {
             AndroidMicrophoneForegroundService.resolveStartDisposition(AndroidMicrophoneForegroundService.ACTION_UPDATE),
         )
     }
+
+    @Test
+    fun `concurrent onPcmFrame and abortAndPurgeStorage leaves zero WAV or queue files on disk`(@TempDir tempDir: File) =
+        runTest {
+            val serverDir = VoiceCaptureEngine.serverStorageDir(tempDir, "srv-race")
+            val engine = VoiceCaptureEngine(
+                storageRootDir = serverDir,
+                foregroundController = FakeForegroundController(),
+                audioFocusController = FakeAudioFocusController(),
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = FakeAudioInputSource(), // stop() returns immediately without joining producer thread
+                syncClient = RecordingSyncClient(offline = true),
+                writerConfig = SegmentWriterConfig(
+                    sampleRateHz = 16_000,
+                    minSegmentDurationMs = 1_000L,
+                    maxSegmentDurationMs = 1_000L,
+                    minFreeStorageBytes = 1024L,
+                ),
+                storageSpaceProvider = object : StorageSpaceProvider {
+                    override fun usableBytes(directory: File): Long = 500L * 1024L * 1024L
+                },
+            )
+
+            assertTrue(
+                engine.startCapture(
+                    VoiceCaptureStartRequest(
+                        endpoint = ServerEndpoint("srv-race", "https://race.example.com"),
+                        deviceId = "android-race",
+                    ),
+                ),
+            )
+
+            val startedLatch = java.util.concurrent.CountDownLatch(1)
+            val stopProducer = java.util.concurrent.atomic.AtomicBoolean(false)
+            val chunk = pcmChunk(500, amplitude = 4000)
+
+            val audioThread = Thread {
+                startedLatch.countDown()
+                while (!stopProducer.get()) {
+                    engine.onPcmFrame(chunk)
+                }
+            }
+            audioThread.start()
+            assertTrue(startedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            Thread.sleep(25)
+
+            // Concurrently abort & purge while zombie audio thread continues invoking onPcmFrame
+            engine.abortAndPurgeStorage(reason = "logout_race")
+            Thread.sleep(25)
+            stopProducer.set(true)
+            audioThread.join(2_000)
+
+            assertEquals(CaptureSessionState.IDLE, engine.snapshot.value.state)
+            assertEquals(0, engine.uploadQueue.pendingCount())
+            assertFalse(serverDir.exists(), "Concurrent onPcmFrame must never recreate WAV or queue files after purge")
+        }
 }

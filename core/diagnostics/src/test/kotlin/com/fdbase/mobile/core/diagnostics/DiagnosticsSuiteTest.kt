@@ -47,9 +47,9 @@ class DiagnosticsSuiteTest {
     }
 
     @Test
-    fun `DiagnosticsRedactor passes 100 percent of shared diagnostics-redaction-golden json vectors`() {
+    fun `DiagnosticsRedactor passes 100 percent of contracts diagnostics-redaction-golden json vectors`() {
         val goldenFile = locateGoldenFile()
-        assertTrue(goldenFile.isFile, "Expected shared/contracts/diagnostics-redaction-golden.json at ${goldenFile.absolutePath}")
+        assertTrue(goldenFile.isFile, "Expected contracts/diagnostics-redaction-golden.json at ${goldenFile.absolutePath}")
 
         val parsed = Json { ignoreUnknownKeys = true }.decodeFromString<GoldenFile>(goldenFile.readText(Charsets.UTF_8))
         assertEquals("fdbase.diagnostics.redaction.golden/v1", parsed.schemaVersion)
@@ -233,10 +233,10 @@ class DiagnosticsSuiteTest {
     private fun locateGoldenFile(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".")
         while (dir != null) {
-            val candidate = File(dir, "shared/contracts/diagnostics-redaction-golden.json")
+            val candidate = File(dir, "contracts/diagnostics-redaction-golden.json")
             if (candidate.isFile) return candidate
             dir = dir.parentFile
         }
-        error("Could not locate shared/contracts/diagnostics-redaction-golden.json from ${System.getProperty("user.dir")}")
+        error("Could not locate contracts/diagnostics-redaction-golden.json from ${System.getProperty("user.dir")}")
     }
 }

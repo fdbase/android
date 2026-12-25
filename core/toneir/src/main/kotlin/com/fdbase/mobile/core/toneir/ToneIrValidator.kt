@@ -31,7 +31,7 @@ sealed interface ToneIrParseResult {
 
 /**
  * Static security & schema validator for L1 Tone IR (`tone.blocks/v1`), isomorphic with
- * `server/pkg/extsdk/tone_ir.go` and `shared/contracts/tone-ir-golden.json`.
+ * `server/pkg/extsdk/tone_ir.go` and `contracts/tone-ir-golden.json`.
  */
 object DefaultToneIrValidator : ToneIrValidator {
     val FIELD_KEY_REGEX: Regex = Regex("^fld_[a-zA-Z0-9_]{1,60}$")

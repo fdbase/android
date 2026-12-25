@@ -1,45 +1,49 @@
-# FDBase 原生移动端架构总纲（`github.com/fdbase/mobile`）
+# FDBase 原生 Android 客户端架构总纲（`github.com/fdbase/android`）
 
-> **文档定位**：本规范落地 `fdbase/fdbase` 的 [ADR-0005](https://github.com/fdbase/fdbase/blob/main/docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md) §2.3（`github.com/fdbase`「1 底座 + 2 客户端 + 3 生态仓」拓扑），定义 `github.com/fdbase/mobile` 仓库（`android/` + `ios/` + `shared/`）的系统边界、真实 FDBase L2 服务端契约映射、安全与数据主权红线，以及与上游 `fdbase/fdbase` 的契约一致性 CI 门禁。
+> **文档定位**：本规范承接 `fdbase/fdbase` 的 [ADR-0005](https://github.com/fdbase/fdbase/blob/main/docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md) 与 `docs/DECISIONS.md` 移动端双纯原生独立仓决策（`fdbase/android` 与兄弟仓 [`fdbase/ios`](https://github.com/fdbase/ios) 各自独立构建与发版，共享契约 SSOT 统一收敛在 `fdbase/fdbase:docs/contracts/mobile/`），定义 `github.com/fdbase/android` 仓库的系统边界、真实 FDBase L2 服务端契约映射、安全与数据主权红线，以及与上游 `fdbase/fdbase` 的契约一致性 CI 门禁。
 >
 > **上游真源**：
 > - OpenAPI 3.1.0 契约：`fdbase/fdbase:docs/openapi.json`（实测 343 条路径、48 个路由分组）
-> - 架构总纲：`fdbase/fdbase:docs/ARCHITECTURE.md`、`docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md`
+> - 共享移动契约 SSOT：`fdbase/fdbase:docs/contracts/mobile/`（经 [upstream-lock.json](../contracts/upstream-lock.json) 锁定 SHA 与 SHA-256）
+> - 架构总纲：`fdbase/fdbase:docs/ARCHITECTURE.md`、`docs/DECISIONS.md`、`docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md`
 > - 人机交互宪法：`fdbase/fdbase:docs/FRONTEND_DESIGN_PRINCIPLES.md`（v2.0）
-> - 视觉与交互设计真源：[TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md) · [tone-tokens.json](../shared/tokens/tone-tokens.json) · [tone-ir-golden.json](../shared/contracts/tone-ir-golden.json)
+> - 视觉与交互设计真源：[TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md) · [tone-tokens.json](../contracts/tone-tokens.json) · [tone-ir-golden.json](../contracts/tone-ir-golden.json)
 
 ---
 
-## 1. 为什么采用「单仓双纯原生 + 共享 L2 契约与 Token SSOT」
+## 1. 为什么采用「独立纯原生 Android 仓 + 上游契约 SSOT 锁」
 
-`ADR-0005 §2.3` 明确规定：官方原生移动端在 `github.com/fdbase/mobile` 单仓内统一覆盖 iOS 与 Android，严禁按 OS 拆碎仓，也严禁把重型服务端底座或数据库塞进客户端。在技术路线选择上，我们做出如下不可动摇的架构拍板：
+FDBase 官方移动端采用 **Android（`github.com/fdbase/android`）与 iOS（`github.com/fdbase/ios`）双纯原生独立仓 + 上游 `fdbase/fdbase:docs/contracts/mobile/` 共享声明式契约 SSOT** 的拓扑：两端彻底消除 CI Runner / 版本号 / Issue 队列 / 依赖生态的互相干扰，同时通过 `contracts/upstream-lock.json` 保持 100% 协议与视觉零漂移。在技术路线选择上，我们做出如下不可动摇的架构拍板：
 
 1. **100% 纯原生 UI 与平台运行时（零跨端 UI 折中）**：
-   - **Android（`android/`）**：100% **Kotlin 2 + Jetpack Compose**（OpenJDK 21 / `compileSdk = targetSdk = 36` / `minSdk = 26`，自定义 `ToneTheme` 剥离默认 Material 3 色彩与水波纹污染、Kotlin Coroutines / Flow、Room SQLite WAL 离线缓存、**Android Keystore + Google Tink + Proto DataStore**（禁用已废弃的 `EncryptedSharedPreferences`）、OkHttp 5 + SSE、Chrome Custom Tabs OIDC PKCE）。
-   - **iOS（`ios/`）**：100% **Swift 6（Strict Concurrency，Xcode 27.3 / Swift 6.4.4 基线）+ SwiftUI**（原生 `.rect(cornerRadius:, style: .continuous)` G² 连续圆角、URLSession `AsyncBytes` SSE、**GRDB.swift SQLite WAL** 离线缓存与 Outbox、Keychain Services + Secure Enclave、`ASWebAuthenticationSession` OIDC PKCE、原生 Dynamic Type 与 VoiceOver）。
+   - **Android（`github.com/fdbase/android`）**：100% **Kotlin 2 + Jetpack Compose**（OpenJDK 21 / `compileSdk = targetSdk = 36` / `minSdk = 26`，自定义 `ToneTheme` 剥离默认 Material 3 色彩与水波纹污染、Kotlin Coroutines / Flow、Room SQLite WAL 离线缓存、**Android Keystore + Google Tink + Proto DataStore**（禁用已废弃的 `EncryptedSharedPreferences`）、OkHttp 5 + SSE、Chrome Custom Tabs OIDC PKCE）。
+   - **兄弟原生客户端（`github.com/fdbase/ios`）**：100% **Swift 6 + SwiftUI**，消费同一份上游 `fdbase/fdbase:docs/contracts/mobile/` 契约真源。
    - **明确拒绝 React Native / Flutter / KMP Compose Multiplatform UI**：
-     - 避免 JS Bridge / Skia / Impeller 渲染管线在中文 IME 选词（`isComposing`）、系统级安全键盘、Biometric Prompt、后台音频录制/上传、Share Extension、Display P3 广色域与 120Hz ProMotion 物理弹簧阻尼上产生次等体验；
-     - 规避跨端框架升级滞后于 iOS / Android 新系统特性（如系统级 Predictive Back、Live Activities / 通知审批快捷动作、硬件级 Keystore/Secure Enclave 绑定）的长期维护税。
-2. **用「共享声明式契约（`shared/`）」而非「共享渲染引擎」消除双端漂移**：
-   - `shared/tokens/tone-tokens.json`：Tone UI v1.3 (`TN-BRAND-111`) 唯一语义 Token 真源，通过确定性代码生成分别输出 Kotlin `ToneTokens.kt` 与 Swift `ToneTokens.swift`；
-   - `shared/contracts/tone-ir-golden.json`：同步自 `fdbase/fdbase:server/pkg/extsdk/testdata_parity_vectors.json` 与 `tone_ir.go` 的 14 种 L1 Tone IR 积木、9 种图表、12 标准槽位、XSS 负样本及 `platforms` 移动端降级黄金校验向量，Android JUnit 与 iOS Swift Testing 共用同一份 JSON 执行 100% 契约一致性测试；
-   - `shared/openapi/`（或上游 OpenAPI 3.1 锁定快照）：作为 Kotlin / Swift DTO 与接口测试的契约锚点。
+     - 避免 JS Bridge / Skia / Impeller 渲染管线在中文 IME 选词（`isComposing`）、系统级安全键盘、Biometric Prompt、后台音频录制/上传、Display P3 广色域与 120Hz 物理弹簧阻尼上产生次等体验；
+     - 规避跨端框架升级滞后于 Android 新系统特性（如系统级 Predictive Back、Android 16 Edge-to-Edge、硬件级 Keystore/StrongBox 绑定）的长期维护税。
+2. **用「上游声明式契约锁（`contracts/`）」而非「共享渲染引擎」消除双端漂移**：
+   - `contracts/tone-tokens.json`：同步自 `fdbase/fdbase:docs/contracts/mobile/tone-tokens.json` 的 Tone UI v1.3 (`TN-BRAND-111`) 唯一语义 Token 真源，通过 `scripts/generate-tone-tokens.py` 确定性生成 `contracts/generated/ToneTokens.kt`；
+   - `contracts/tone-ir-golden.json`：同步自 `fdbase/fdbase:docs/contracts/mobile/tone-ir-golden.json` 的 14 种 L1 Tone IR 积木、9 种图表、12 标准槽位、XSS 负样本及 `platforms` 移动端降级黄金校验向量；
+   - `contracts/diagnostics-redaction-golden.json`：同步自 `fdbase/fdbase:docs/contracts/mobile/diagnostics-redaction-golden.json` 的 ADR-0009 确定性脱敏黄金向量；
+   - `contracts/upstream-lock.json`：锁定上游 `fdbase/fdbase` Commit SHA 与三份契约文件的 SHA-256，由 `scripts/check-android-repo.py` 在每次 CI 强校验。
 3. **绝对无状态薄客户端定位（Zero Embedded Backend）**：
-   - 与 `fdbase/desktop`（仅 Electron 薄壳 + 本地 Rust `edge/` 算力节点，零内嵌 PG）一脉相承，`fdbase/mobile` **绝不内嵌 PostgreSQL、绝不内嵌 Docker/S3、绝不在手机端运行服务端云端插件代码**。所有业务真源留在客户私有化部署的 `fdbased` 控制面与 PG17 / S3 中。
+   - 与 `fdbase/desktop`（仅 Electron 薄壳 + 本地 Rust `edge/` 算力节点，零内嵌 PG）一脉相承，`fdbase/android` **绝不内嵌 PostgreSQL、绝不内嵌 Docker/S3、绝不在手机端运行服务端云端插件代码**。所有业务真源留在客户私有化部署的 `fdbased` 控制面与 PG17 / S3 中。
 
 ```text
-github.com/fdbase/mobile
-├── docs/                                  # 架构总纲、Tone UI 移动规范、Android & iOS 原生宪法
-├── shared/
-│   ├── tokens/tone-tokens.json            # Tone UI v1.3 (TN-BRAND-111) SSOT -> Kotlin/Swift Codegen
-│   ├── contracts/tone-ir-golden.json      # L1 Tone IR (14 blocks + 9 charts) + ui-manifest 黄金向量
-│   ├── generated/
-│   │   ├── android/ToneTokens.kt          # 确定性生成的 Compose Token 文件（禁止手改）
-│   │   └── ios/ToneTokens.swift           # 确定性生成的 Swift 6 Sendable Token 文件（禁止手改）
-│   └── openapi/                           # （M0 接入）上游 fdbase/fdbase docs/openapi.json 版本锁
-├── scripts/                               # Token Codegen、单测与仓内架构/契约 CI 门禁（纯 stdlib）
-├── android/                               # 100% Pure Kotlin 2 + Jetpack Compose（M0 落地）
-└── ios/                                   # 100% Pure Swift 6 + SwiftUI（M0 落地）
+github.com/fdbase/android
+├── app/                                      # 薄 Android 应用壳与宪法架构测试
+├── build-logic/                              # Gradle Convention Plugins
+├── core/                                     # 8 个核心模块（model/common/tone/toneir/security/network/database/diagnostics）
+├── feature/                                  # 6 个垂直 Feature（onboarding/hub/chat/approvals/spaces/settings）
+├── gradle/                                   # Gradle Wrapper + libs.versions.toml
+├── contracts/
+│   ├── tone-tokens.json                      # Tone UI v1.3 (TN-BRAND-111) SSOT -> ToneTokens.kt
+│   ├── tone-ir-golden.json                   # L1 Tone IR (14 blocks + 9 charts) + ui-manifest 黄金向量
+│   ├── diagnostics-redaction-golden.json     # ADR-0009 诊断脱敏黄金向量
+│   ├── upstream-lock.json                    # 锁定 fdbase/fdbase Commit SHA 与 SHA-256
+│   └── generated/ToneTokens.kt               # 确定性生成的 Compose Token 文件（禁止手改）
+├── docs/                                     # 架构总纲、Tone UI 移动规范、Android 原生宪法
+└── scripts/                                  # Kotlin Token Codegen、单测与仓内架构/契约锁 CI 门禁
 ```
 
 ---
@@ -167,18 +171,17 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
 
 ## 4. 与上游 `fdbase/fdbase` 的契约同步与 CI/CD 流水线
 
-为确保 `fdbase/mobile` 独立高频发版且永远不与 `fdbase/fdbase` 发生协议或设计漂移，CI 设立 4 条硬门禁：
+为确保 `fdbase/android` 独立高频发版且永远不与 `fdbase/fdbase` 发生协议或设计漂移，CI 设立 4 条硬门禁：
 
-1. **上游 OpenAPI 契约漂移检测（`ci/contract-parity`）**：
-   - 锁定上游 `fdbase/fdbase:docs/openapi.json` 的 Release Tag 与 SHA-256；每周及每次 PR 自动校验移动端引用的全部 Endpoint、HTTP Method、关键请求/响应字段及 RFC 9457 错误码在上游 OpenAPI 中存在且类型兼容。
-2. **Tone IR 跨语言黄金向量测试（`shared/contracts/tone-ir-golden.json`）**：
-   - Android（JUnit 5）与 iOS（Swift Testing）在每次 PR 上必须用同一份 `tone-ir-golden.json` 跑绿：
+1. **上游契约锁校验（`contracts/upstream-lock.json`）**：
+   - 锁定上游 `fdbase/fdbase:docs/contracts/mobile/` 的精确 Commit SHA 与 SHA-256；每次 PR 与主干构建由 `scripts/check-android-repo.py` 自动核验零篡改与零漂移。
+2. **Tone IR 黄金向量测试（`contracts/tone-ir-golden.json`）**：
+   - Android JUnit 5 在每次 PR 上必须用 `contracts/tone-ir-golden.json` 跑绿：
      - 14 种合法积木 + 9 种合法图表全量解析通过；
      - 全部 9 类安全负样本（XSS / 非 `fld_*` / 非法 `ontology://` / 非法 `action://` / 非法 `chart_type` / 非法 `paper_size`）100% 拒绝；
-     - 3 类 `ui-manifest` 移动端 `platforms` 降级用例行为完全一致。
-3. **Tone UI v1.3 Token Codegen & 静态设计门禁（`TONE-MOBILE-001..012`）**：
-   - 从 `shared/tokens/tone-tokens.json` 生成 `ToneTokens.kt` 与 `ToneTokens.swift` 并执行 `git diff --exit-code` 漂移检查（禁止手改生成文件）；
-   - 运行静态规则扫描（详见 [TONE_UI_MOBILE_SPEC.md §6](TONE_UI_MOBILE_SPEC.md)）：拦截硬编码颜色、`< 12sp/pt` 字号、静息无限动画、非媒体玻璃效果、L0 黑话与原始报错直透。
-4. **双端独立构建与分发**：
-   - **Android**：Gradle Release 构建（R8 + ShrinkResources）+ Detekt / Compose Compiler Metrics + 单元测试 + Instrumented Smoke → 签名 `.aab` / `.apk`（GitHub Releases + Google Play Internal）；
-   - **iOS**：Xcode / SwiftPM Strict Concurrency（Swift 6）构建 + SwiftLint + XCTest / Swift Testing → 签名 `.ipa`（TestFlight + App Store / 企业内网 MDM 分发）。
+     - 全部 `ui-manifest` 移动端 `platforms` 降级用例行为完全一致。
+3. **Tone UI v1.3 Token Codegen & 静态设计门禁（`TONE-ANDROID-001..012`）**：
+   - 从 `contracts/tone-tokens.json` 生成 `contracts/generated/ToneTokens.kt` 并执行 `python3 scripts/generate-tone-tokens.py --check` 漂移检查（禁止手改生成文件）；
+   - 运行静态规则扫描（详见 [TONE_UI_MOBILE_SPEC.md §6](TONE_UI_MOBILE_SPEC.md)）：拦截硬编码颜色、`< 12sp` 字号、静息无限动画、非媒体玻璃效果、L0 黑话与原始报错直透。
+4. **纯 `ubuntu-latest` Android 独立构建与分发**：
+   - Gradle 9 + OpenJDK 21 执行 `./gradlew check :app:assembleDebug`、Release R8 Full Mode + ShrinkResources → 签名 `.aab` / `.apk`（GitHub Releases + Google Play Internal）。

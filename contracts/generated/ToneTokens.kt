@@ -1,5 +1,5 @@
 // GENERATED FILE — DO NOT HAND-EDIT.
-// Source: shared/tokens/tone-tokens.json (Tone UI v1.3.0 / TN-BRAND-111)
+// Source: contracts/tone-tokens.json (Tone UI v1.3.0 / TN-BRAND-111)
 // Regenerate with: python3 scripts/generate-tone-tokens.py
 
 package com.fdbase.mobile.core.tone.tokens

@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""FDBase Mobile repository hygiene, Tone UI contract & CI gate (stdlib only).
+"""FDBase Android repository hygiene, contract lock, Tone UI & CI gate (stdlib only).
 
 Enforces:
-  1. Governance docs: AGENTS.md budget (<= 75 lines / <= 8192 bytes), required core
-     documents present, and valid relative Markdown links across README.md, AGENTS.md,
-     and docs/**.
-  2. Shared Tone UI v1.3 SSOT & L1 Tone IR golden fixtures:
-     - Valid JSON in shared/tokens/tone-tokens.json (colors light+dark, spacing, radii,
+  1. Governance & layout: AGENTS.md budget (<= 75 lines / <= 8192 bytes), required
+     standalone Android files present, zero nested android/ or sibling-platform directories,
+     and valid relative Markdown links across README.md, AGENTS.md, and docs/**.
+  2. Synced upstream contracts & upstream-lock verification:
+     - Valid JSON in contracts/tone-tokens.json (colors light+dark, spacing, radii,
        typography, motion/springs).
-     - Valid JSON in shared/contracts/tone-ir-golden.json covering all 14 canonical L1
+     - Valid JSON in contracts/tone-ir-golden.json covering all 14 canonical L1
        Tone IR block kinds and all 9 canonical chart kinds.
+     - Valid JSON in contracts/diagnostics-redaction-golden.json (ADR-0009).
+     - Valid contracts/upstream-lock.json pinning a 40-char fdbase/fdbase commit SHA
+       and matching exact SHA-256 checksums for all locked contract files.
   3. Deterministic token codegen parity: runs scripts/generate-tone-tokens.py --check
-     against shared/generated/android/ToneTokens.kt and shared/generated/ios/ToneTokens.swift.
+     against contracts/generated/ToneTokens.kt.
   4. Workflow & supply-chain security: 100% 40-char lowercase SHA-pinned GitHub Actions
-     in .github/workflows/*.yml and valid YAML (enforced when --require-yaml is passed).
-  5. Public-repo sanitization: zero workstation home paths and zero private keys /
-     high-confidence secret tokens across all tracked/untracked non-ignored text files.
+     in .github/workflows/*.yml, valid YAML (enforced when --require-yaml is passed),
+     and pure ubuntu-latest Android CI (zero macOS runners).
+  5. Public-repo sanitization & standalone hygiene: zero workstation home paths, zero
+     private keys / high-confidence secret tokens, and zero stale sibling-platform paths.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -32,21 +37,34 @@ from urllib.parse import unquote, urlsplit
 MAX_AGENTS_LINES = 75
 MAX_AGENTS_BYTES = 8192
 
-REQUIRED_DOCS = (
+REQUIRED_FILES = (
     "README.md",
     "AGENTS.md",
     "VERSION",
     "LICENSE",
+    "COMMERCIAL_LICENSE.md",
     "NOTICE",
+    "TRADEMARK.md",
+    "settings.gradle.kts",
+    "build.gradle.kts",
+    "gradle.properties",
+    "gradlew",
+    "gradle/libs.versions.toml",
     "docs/MOBILE_ARCHITECTURE.md",
     "docs/TONE_UI_MOBILE_SPEC.md",
     "docs/ANDROID_CONSTITUTION.md",
-    "docs/IOS_CONSTITUTION.md",
-    "shared/tokens/tone-tokens.json",
-    "shared/contracts/tone-ir-golden.json",
-    "shared/generated/android/ToneTokens.kt",
-    "shared/generated/ios/ToneTokens.swift",
+    "contracts/tone-tokens.json",
+    "contracts/tone-ir-golden.json",
+    "contracts/diagnostics-redaction-golden.json",
+    "contracts/upstream-lock.json",
+    "contracts/generated/ToneTokens.kt",
 )
+
+REQUIRED_LOCKED_CONTRACTS = frozenset({
+    "contracts/tone-tokens.json",
+    "contracts/tone-ir-golden.json",
+    "contracts/diagnostics-redaction-golden.json",
+})
 
 CANONICAL_TONE_BLOCK_KINDS = frozenset({
     "AppPage",
@@ -99,6 +117,7 @@ SECRET_TOKEN_RE = re.compile(
     + r"|" + r"sk" + r"-(?!ant-xxx|proj-xxx|live-xxx|test-xxx)[A-Za-z0-9]{28,}"
     + r")\b"
 )
+STALE_IOS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])" + r"i" + r"os/")
 
 BINARY_SUFFIXES = {
     ".png", ".icns", ".ico", ".jpg", ".jpeg", ".gif", ".webp",
@@ -106,6 +125,13 @@ BINARY_SUFFIXES = {
     ".apk", ".aab", ".ipa", ".jar", ".dex", ".so", ".dylib", ".bin",
 }
 
+SANITIZATION_ALLOWLIST = frozenset({
+    # Intentional cross-platform redaction golden test vectors (ADR-0009)
+    "contracts/diagnostics-redaction-golden.json",
+})
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 USES_LINE_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*([^\s#]+)")
 SHA_PIN_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -113,13 +139,28 @@ INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+[\"'][^\"']*[\"'])?\s*\)")
 
 
-def check_required_files_and_agents(repo_root: Path, errors: list[str]) -> None:
-    missing = [rel for rel in REQUIRED_DOCS if not (repo_root / rel).is_file()]
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_required_files_and_layout(repo_root: Path, errors: list[str]) -> None:
+    missing = [rel for rel in REQUIRED_FILES if not (repo_root / rel).is_file()]
     if missing:
         for rel in missing:
             errors.append(f"Missing required repository file: {rel}")
     else:
-        print(f"PASS: all {len(REQUIRED_DOCS)} required core files present")
+        print(f"PASS: all {len(REQUIRED_FILES)} required standalone Android files present")
+
+    if (repo_root / "android").exists():
+        errors.append("Forbidden nested android/ directory found (Gradle project must live at repo root)")
+    if (repo_root / ("i" + "os")).exists():
+        errors.append("Forbidden sibling platform directory found in standalone Android repo")
+    if (repo_root / "shared").exists():
+        errors.append("Forbidden legacy shared/ directory found (contracts belong under contracts/)")
 
     agents = repo_root / "AGENTS.md"
     if agents.is_file():
@@ -181,7 +222,7 @@ def check_markdown_links(repo_root: Path, errors: list[str]) -> None:
 
 def _collect_tone_ir_kinds(obj: Any, found_blocks: set[str], found_charts: set[str]) -> None:
     if isinstance(obj, dict):
-        for k, v in obj.items():
+        for v in obj.values():
             if isinstance(v, str):
                 if v in CANONICAL_TONE_BLOCK_KINDS:
                     found_blocks.add(v)
@@ -200,13 +241,13 @@ def _collect_tone_ir_kinds(obj: Any, found_blocks: set[str], found_charts: set[s
                 _collect_tone_ir_kinds(item, found_blocks, found_charts)
 
 
-def check_shared_contracts_and_tokens(repo_root: Path, errors: list[str]) -> None:
-    tokens_path = repo_root / "shared" / "tokens" / "tone-tokens.json"
+def check_contracts_lock_and_tokens(repo_root: Path, errors: list[str]) -> None:
+    tokens_path = repo_root / "contracts" / "tone-tokens.json"
     if tokens_path.is_file():
         try:
             tokens_data = json.loads(tokens_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            errors.append(f"Invalid JSON in shared/tokens/tone-tokens.json: {exc}")
+            errors.append(f"Invalid JSON in contracts/tone-tokens.json: {exc}")
             tokens_data = None
 
         if isinstance(tokens_data, dict):
@@ -223,19 +264,19 @@ def check_shared_contracts_and_tokens(repo_root: Path, errors: list[str]) -> Non
                 missing_sections.append("motion/springs")
             if missing_sections:
                 errors.append(
-                    f"shared/tokens/tone-tokens.json missing required section(s): {', '.join(missing_sections)}"
+                    f"contracts/tone-tokens.json missing required section(s): {', '.join(missing_sections)}"
                 )
             else:
-                print("PASS: shared/tokens/tone-tokens.json schema valid")
+                print("PASS: contracts/tone-tokens.json schema valid")
         elif tokens_data is not None:
-            errors.append("shared/tokens/tone-tokens.json root must be a JSON object")
+            errors.append("contracts/tone-tokens.json root must be a JSON object")
 
-    golden_path = repo_root / "shared" / "contracts" / "tone-ir-golden.json"
+    golden_path = repo_root / "contracts" / "tone-ir-golden.json"
     if golden_path.is_file():
         try:
             golden_data = json.loads(golden_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            errors.append(f"Invalid JSON in shared/contracts/tone-ir-golden.json: {exc}")
+            errors.append(f"Invalid JSON in contracts/tone-ir-golden.json: {exc}")
             golden_data = None
 
         if golden_data is not None:
@@ -246,20 +287,91 @@ def check_shared_contracts_and_tokens(repo_root: Path, errors: list[str]) -> Non
             missing_charts = sorted(CANONICAL_TONE_CHART_KINDS - found_charts)
             if missing_blocks:
                 errors.append(
-                    "shared/contracts/tone-ir-golden.json missing L1 Tone IR block kind(s): "
+                    "contracts/tone-ir-golden.json missing L1 Tone IR block kind(s): "
                     + ", ".join(missing_blocks)
                 )
             if missing_charts:
                 errors.append(
-                    "shared/contracts/tone-ir-golden.json missing L1 Tone IR chart kind(s): "
+                    "contracts/tone-ir-golden.json missing L1 Tone IR chart kind(s): "
                     + ", ".join(missing_charts)
                 )
             if not missing_blocks and not missing_charts:
                 print(
-                    f"PASS: shared/contracts/tone-ir-golden.json covers all "
+                    f"PASS: contracts/tone-ir-golden.json covers all "
                     f"{len(CANONICAL_TONE_BLOCK_KINDS)} L1 Tone IR blocks & "
                     f"{len(CANONICAL_TONE_CHART_KINDS)} chart kinds"
                 )
+
+    diag_path = repo_root / "contracts" / "diagnostics-redaction-golden.json"
+    if diag_path.is_file():
+        try:
+            diag_data = json.loads(diag_path.read_text(encoding="utf-8"))
+            if not isinstance(diag_data, dict) or not isinstance(diag_data.get("cases"), list) or not diag_data["cases"]:
+                errors.append("contracts/diagnostics-redaction-golden.json missing non-empty 'cases' list")
+            else:
+                print(f"PASS: contracts/diagnostics-redaction-golden.json valid ({len(diag_data['cases'])} cases)")
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid JSON in contracts/diagnostics-redaction-golden.json: {exc}")
+
+    lock_path = repo_root / "contracts" / "upstream-lock.json"
+    if lock_path.is_file():
+        try:
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid JSON in contracts/upstream-lock.json: {exc}")
+            lock_data = None
+
+        if isinstance(lock_data, dict):
+            if lock_data.get("upstream_repo") != "fdbase/fdbase":
+                errors.append("contracts/upstream-lock.json upstream_repo must be 'fdbase/fdbase'")
+            commit_sha = str(lock_data.get("upstream_commit", ""))
+            if not SHA40_RE.match(commit_sha):
+                errors.append(
+                    f"contracts/upstream-lock.json upstream_commit must be a 40-char lowercase SHA, got {commit_sha!r}"
+                )
+            files_list = lock_data.get("files")
+            if not isinstance(files_list, list) or not files_list:
+                errors.append("contracts/upstream-lock.json must contain a non-empty 'files' list")
+            else:
+                locked_paths: set[str] = set()
+                for entry in files_list:
+                    if not isinstance(entry, dict):
+                        errors.append("contracts/upstream-lock.json file entry must be an object")
+                        continue
+                    local_rel = str(entry.get("local_path", ""))
+                    upstream_rel = str(entry.get("upstream_path", ""))
+                    expected_sha = str(entry.get("sha256", ""))
+                    locked_paths.add(local_rel)
+                    if not upstream_rel.startswith("docs/contracts/mobile/"):
+                        errors.append(
+                            f"contracts/upstream-lock.json invalid upstream_path {upstream_rel!r} "
+                            "(expected under docs/contracts/mobile/)"
+                        )
+                    if not SHA256_RE.match(expected_sha):
+                        errors.append(f"contracts/upstream-lock.json invalid sha256 for {local_rel!r}")
+                        continue
+                    local_file = repo_root / local_rel
+                    if not local_file.is_file():
+                        errors.append(f"contracts/upstream-lock.json references missing file: {local_rel}")
+                        continue
+                    actual_sha = sha256_file(local_file)
+                    if actual_sha != expected_sha:
+                        errors.append(
+                            f"SHA-256 mismatch for {local_rel}: expected {expected_sha}, got {actual_sha}"
+                        )
+                missing_locked = sorted(REQUIRED_LOCKED_CONTRACTS - locked_paths)
+                if missing_locked:
+                    errors.append(
+                        "contracts/upstream-lock.json missing required contract entries: "
+                        + ", ".join(missing_locked)
+                    )
+                if not any("upstream-lock" in e or "SHA-256 mismatch" in e for e in errors):
+                    print(
+                        f"PASS: contracts/upstream-lock.json verified ({len(files_list)} files pinned to "
+                        f"fdbase/fdbase@{commit_sha[:12]})"
+                    )
+        elif lock_data is not None:
+            errors.append("contracts/upstream-lock.json root must be a JSON object")
 
     gen_script = repo_root / "scripts" / "generate-tone-tokens.py"
     if gen_script.is_file() and tokens_path.is_file():
@@ -273,7 +385,7 @@ def check_shared_contracts_and_tokens(repo_root: Path, errors: list[str]) -> Non
             msg = (proc.stderr or proc.stdout).strip()
             errors.append(f"Tone token drift check failed: {msg}")
         else:
-            print(proc.stdout.strip() or "PASS: Tone UI generated Kotlin & Swift tokens in sync")
+            print(proc.stdout.strip() or "PASS: Tone UI generated Kotlin tokens in sync")
 
 
 def list_repo_files(repo_root: Path) -> list[Path]:
@@ -297,12 +409,6 @@ def list_repo_files(repo_root: Path) -> list[Path]:
     return [repo_root / rel for rel in rels if (repo_root / rel).is_file()]
 
 
-SANITIZATION_ALLOWLIST = frozenset({
-    # Intentional cross-platform redaction golden test vectors (ADR-0009)
-    "shared/contracts/diagnostics-redaction-golden.json",
-})
-
-
 def check_sanitization(repo_root: Path, errors: list[str]) -> None:
     checked = 0
     for path in list_repo_files(repo_root):
@@ -323,7 +429,9 @@ def check_sanitization(repo_root: Path, errors: list[str]) -> None:
                 errors.append(f"Private key material detected in {rel}:{lineno}")
             if SECRET_TOKEN_RE.search(line):
                 errors.append(f"High-confidence secret token detected in {rel}:{lineno}")
-    print(f"PASS: sanitization scan checked {checked} text file(s)")
+            if STALE_IOS_PATH_RE.search(line):
+                errors.append(f"Stale sibling-platform path reference detected in {rel}:{lineno}")
+    print(f"PASS: sanitization & standalone hygiene scan checked {checked} text file(s)")
 
 
 def check_workflows_and_yaml(repo_root: Path, require_yaml: bool, errors: list[str]) -> None:
@@ -349,6 +457,16 @@ def check_workflows_and_yaml(repo_root: Path, require_yaml: bool, errors: list[s
                 parsed = yaml.safe_load(text)
                 if parsed is None:
                     errors.append(f"Empty YAML document: {rel}")
+                elif isinstance(parsed, dict):
+                    jobs = parsed.get("jobs", {})
+                    if isinstance(jobs, dict):
+                        for job_name, job_cfg in jobs.items():
+                            if isinstance(job_cfg, dict):
+                                runs_on = str(job_cfg.get("runs-on", ""))
+                                if "macos" in runs_on.lower():
+                                    errors.append(
+                                        f"Workflow {rel} job {job_name!r} uses forbidden macOS runner {runs_on!r}"
+                                    )
             except Exception as exc:
                 errors.append(f"Invalid YAML in {rel}: {exc}")
 
@@ -368,13 +486,13 @@ def check_workflows_and_yaml(repo_root: Path, require_yaml: bool, errors: list[s
                 )
 
     print(
-        f"PASS: verified {len(workflow_files)} workflow(s) (100% 40-char SHA-pinned"
+        f"PASS: verified {len(workflow_files)} workflow(s) (100% 40-char SHA-pinned, ubuntu-latest only"
         + (", YAML parsed)" if yaml is not None else ", PyYAML not installed)")
     )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="FDBase Mobile repo hygiene & contract gate")
+    parser = argparse.ArgumentParser(description="FDBase Android repo hygiene, contract lock & CI gate")
     parser.add_argument(
         "--require-yaml",
         action="store_true",
@@ -385,19 +503,19 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     errors: list[str] = []
 
-    check_required_files_and_agents(repo_root, errors)
+    check_required_files_and_layout(repo_root, errors)
     check_markdown_links(repo_root, errors)
-    check_shared_contracts_and_tokens(repo_root, errors)
+    check_contracts_lock_and_tokens(repo_root, errors)
     check_workflows_and_yaml(repo_root, args.require_yaml, errors)
     check_sanitization(repo_root, errors)
 
     if errors:
-        print("\nFAILED mobile repository hygiene checks:", file=sys.stderr)
+        print("\nFAILED Android repository hygiene checks:", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("\nALL mobile repository hygiene, contract & CI gates PASSED.")
+    print("\nALL Android repository hygiene, contract lock & CI gates PASSED.")
     return 0
 
 

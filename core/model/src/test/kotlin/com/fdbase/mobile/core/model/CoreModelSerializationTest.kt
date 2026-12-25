@@ -297,10 +297,10 @@ class CoreModelSerializationTest {
     private fun locateGoldenFixture(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".")
         while (dir != null) {
-            val candidate = File(dir, "shared/contracts/tone-ir-golden.json")
+            val candidate = File(dir, "contracts/tone-ir-golden.json")
             if (candidate.isFile) return candidate
             dir = dir.parentFile
         }
-        return File("shared/contracts/tone-ir-golden.json")
+        return File("contracts/tone-ir-golden.json")
     }
 }

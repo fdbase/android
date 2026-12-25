@@ -2,7 +2,7 @@ package com.fdbase.mobile.core.diagnostics
 
 /**
  * Cross-platform deterministic redactor passing all 8 golden vectors in
- * `shared/contracts/diagnostics-redaction-golden.json` (ADR-0009).
+ * `contracts/diagnostics-redaction-golden.json` (ADR-0009).
  */
 object DiagnosticsRedactor {
     private data class Rule(

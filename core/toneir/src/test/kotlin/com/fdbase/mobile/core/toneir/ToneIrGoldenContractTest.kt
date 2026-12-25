@@ -403,11 +403,11 @@ class ToneIrGoldenContractTest {
     }
 
     private fun locateGoldenContractFile(): File {
-        val direct = File("../../../shared/contracts/tone-ir-golden.json")
+        val direct = File("../../contracts/tone-ir-golden.json")
         if (direct.isFile) return direct
         var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
         while (dir != null) {
-            val candidate = File(dir, "shared/contracts/tone-ir-golden.json")
+            val candidate = File(dir, "contracts/tone-ir-golden.json")
             if (candidate.isFile) return candidate
             dir = dir.parentFile
         }

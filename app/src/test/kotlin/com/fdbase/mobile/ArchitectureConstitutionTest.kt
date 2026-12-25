@@ -45,7 +45,7 @@ class ArchitectureConstitutionTest {
     fun `TONE-ANDROID-012 feature modules MUST NOT import or depend on other feature modules`() {
         val featureRoot = File(androidRoot, "feature")
         val featureDirs = featureRoot.listFiles()?.filter { it.isDirectory }.orEmpty()
-        assertTrue(featureDirs.isNotEmpty(), "Expected feature modules under android/feature/")
+        assertTrue(featureDirs.isNotEmpty(), "Expected feature modules under feature/")
 
         val violations = mutableListOf<String>()
         val featureDepRegex = Regex("""projects\.feature\.(\w+)|project\(["']:feature:([^"']+)["']\)""")
@@ -194,13 +194,9 @@ class ArchitectureConstitutionTest {
             if (File(dir, "settings.gradle.kts").isFile && File(dir, "build-logic").isDirectory) {
                 return dir
             }
-            val nested = File(dir, "android")
-            if (File(nested, "settings.gradle.kts").isFile && File(nested, "build-logic").isDirectory) {
-                return nested
-            }
             dir = dir.parentFile
         }
-        error("Could not locate android/ root directory from ${System.getProperty("user.dir")}")
+        error("Could not locate repository root directory from ${System.getProperty("user.dir")}")
     }
 
     private fun collectAllMainKotlinFiles(): List<File> =

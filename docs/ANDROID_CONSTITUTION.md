@@ -1,13 +1,13 @@
 # FDBase Android 原生客户端最佳实践与工程宪法（Android Constitution · v1.0）
 
-> 本文件适用于 [`github.com/fdbase/mobile`](https://github.com/fdbase/mobile) 仓库的 `android/` 纯原生 Android 客户端，是面向人类工程师与 AI 编程助手的**最高工程宪法与可执行实现规范**。
+> 本文件适用于 [`github.com/fdbase/android`](https://github.com/fdbase/android) 纯原生 Android 客户端仓库，是面向人类工程师与 AI 编程助手的**最高工程宪法与可执行实现规范**。
 >
 > **关联真源（按需加载）**：
-> - 全仓跨端总控与红线 → [AGENTS.md](../AGENTS.md)
+> - 全仓总控与红线 → [AGENTS.md](../AGENTS.md)
 > - 共享架构与 FDBase L2 服务端契约 → [MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md)
 > - Tone UI v1.3（`TN-BRAND-111`）移动端设计规范与 14+9 Tone IR → [TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md)
-> - iOS 对等原生宪法 → [IOS_CONSTITUTION.md](IOS_CONSTITUTION.md)
-> - 单源 Design Token 与黄金契约 → [tone-tokens.json](../shared/tokens/tone-tokens.json)、[ToneTokens.kt](../shared/generated/android/ToneTokens.kt)、[tone-ir-golden.json](../shared/contracts/tone-ir-golden.json)
+> - iOS 兄弟纯原生仓库 → [`github.com/fdbase/ios`](https://github.com/fdbase/ios)
+> - 单源 Design Token 与黄金契约 → [tone-tokens.json](../contracts/tone-tokens.json)、[ToneTokens.kt](../contracts/generated/ToneTokens.kt)、[tone-ir-golden.json](../contracts/tone-ir-golden.json)、[upstream-lock.json](../contracts/upstream-lock.json)
 
 ---
 
@@ -19,7 +19,7 @@ FDBase Android 客户端是 FDBase 开放控制面（`github.com/fdbase/fdbase`�
 | :--- | :--- | :--- |
 | **RED-01** | **100% 纯原生 Kotlin 2 + Jetpack Compose** | 严禁引入 React Native、Flutter、Capacitor、Cordova、Compose Multiplatform UI 或用 `WebView` 包装主流程（含登录与主工作台）。 |
 | **RED-02** | **零内嵌 PostgreSQL / `pgvector` / Docker 运行时** | 移动端绝不打包数据库引擎或容器运行时；本地 Room（SQLite WAL）**仅作离线只读缓存与幂等写队列（Outbox）**，远端 `fdbased` 控制面永远是唯一真源。 |
-| **RED-03** | **纯 Tone UI v1.3（`TN-BRAND-111`），零默认 Material 3 视觉污染** | 严禁启用 Material You Dynamic Color（`dynamicLightColorScheme`）、严禁在业务代码使用 `MaterialTheme.colorScheme` 或默认紫色/水波纹、严禁硬编码 `Color(0x...)`；全部视觉 Token 唯一源自 `shared/generated/android/ToneTokens.kt`。 |
+| **RED-03** | **纯 Tone UI v1.3（`TN-BRAND-111`），零默认 Material 3 视觉污染** | 严禁启用 Material You Dynamic Color（`dynamicLightColorScheme`）、严禁在业务代码使用 `MaterialTheme.colorScheme` 或默认紫色/水波纹、严禁硬编码 `Color(0x...)`；全部视觉 Token 唯一源自 `contracts/generated/ToneTokens.kt`。 |
 | **RED-04** | **零 Feature 间横向依赖（对齐主仓 L3 积木隔离）** | `feature:*` 模块之间严禁任何直接依赖或 import；跨 Feature 跳转与传参仅允许经由 `:core:model` 定义的强类型 `NavKey` 与 `fdb://` 深链由 `:app` 统一路由，由 **Konsist** 测试锁死。 |
 | **RED-05** | **硬件 Android Keystore + Tink 零明文凭据** | **永久禁用已废弃的 `androidx.security:security-crypto`（`EncryptedSharedPreferences` / `EncryptedFile`）**；严禁在 `SharedPreferences`、未加密文件、Room 明文字段或 `Log.*` 中存储/打印任何 Token、Cookie、Session、私钥或 SPKI 绕过凭证；全面接入 **Jetpack DataStore + Google Tink + Android Keystore (`AES256_GCM`)**。 |
 | **RED-06** | **零裸 `err.message` 与技术黑话（对齐 FDBase HCI 宪法 v2.0）** | 严禁将 `Throwable.message`、HTTP 状态码拼接串、JSON 解析报错、Go 原文错误或堆栈直接暴露给 L0 UI（Toast / Alert / Snackbar / 页面文案）；全部错误强制走 `:core:common` 中央 `HumanError` 翻译（含 Huma 422 字段级人话纠错），技术诊断仅收纳于可折叠的 L2 诊断抽屉（`ToneL2Disclosure`）。 |
@@ -42,10 +42,10 @@ FDBase Android 客户端是 FDBase 开放控制面（`github.com/fdbase/fdbase`�
 
 ### 2.2 统一版本目录与 `build-logic/` Convention Plugins
 
-严禁在任何子模块的 `build.gradle.kts` 中硬编码依赖版本号或重复粘贴 `android { compileSdk ... }` 模板。所有版本号统一收敛至 `android/gradle/libs.versions.toml`，所有构建规约统一沉淀至复合构建 `android/build-logic/`：
+严禁在任何子模块的 `build.gradle.kts` 中硬编码依赖版本号或重复粘贴 `android { compileSdk ... }` 模板。所有版本号统一收敛至 `gradle/libs.versions.toml`，所有构建规约统一沉淀至复合构建 `build-logic/`：
 
 ```text
-android/
+fdbase-android/
 ├── gradle/
 │   ├── wrapper/gradle-wrapper.properties
 │   └── libs.versions.toml                 # 唯一版本真源（禁止子模块硬编码版本）
@@ -66,7 +66,7 @@ android/
 └── gradle.properties                      # R8 Full Mode、Configuration Cache、Non-Transitive R
 ```
 
-`android/gradle.properties` 核心强制开关：
+`gradle.properties` 核心强制开关：
 
 ```properties
 org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
@@ -80,7 +80,7 @@ android.enableR8.fullMode=true
 kotlin.code.style=official
 ```
 
-`android/gradle/libs.versions.toml` 关键选型锚点（M0 建仓时锁定当期最新稳定补丁号）：
+`gradle/libs.versions.toml` 关键选型锚点（M0 建仓时锁定当期最新稳定补丁号）：
 
 ```toml
 [versions]
@@ -118,12 +118,12 @@ spotless = "8.0.0"
 
 ## 3. 多模块分层架构（AI-Native 零撞车 DAG）
 
-为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，`android/` 严格实行「1 个薄 App 壳 + 7 个核心基座 + 10 个垂直 Feature + 2 个性能测试模块」的分层拓扑。
+为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，本仓库根目录严格实行「1 个薄 App 壳 + 8 个核心基座 + 垂直 Feature + 性能测试模块」的分层拓扑。
 
 ### 3.1 精确模块目录树
 
 ```text
-android/
+fdbase-android/
 ├── app/                         # 极薄应用壳：FDBaseApplication、Single-Activity MainActivity、
 │                                # NavDisplay 顶层路由聚合、fdb:// Intent 入口、DI 根图
 ├── core/
@@ -278,8 +278,8 @@ Android 默认模板极易泄漏 Material 3 的紫灰底色、Dynamic Color 取�
    - 严禁在 `:app` 或 `:feature:*` 中调用 `MaterialTheme(...)`、`dynamicLightColorScheme(...)`、`dynamicDarkColorScheme(...)` 或 `MaterialTheme.colorScheme.*`。
    - `:core:tone` **优先依赖 `androidx.compose.foundation` + `androidx.compose.ui`**（`BasicText`、`BasicTextField`、`clickable`、`Canvas`、`Popup`）构建 Tone 原语；如在 M0 阶段极克制借用少量 `compose.material3` 底层无障碍/ModalBottomSheet 容器，必须将其严格隔离在 `:core:tone` 内部并用 Tone 颜色/圆角/边框 100% 覆盖，**绝不向外暴露任何 `material3` 符号**。
 2. **单源 Token 自动生成流水线**：
-   - 唯一真源：[shared/tokens/tone-tokens.json](../shared/tokens/tone-tokens.json)
-   - 确定性生成：`python3 scripts/generate-tone-tokens.py` → [shared/generated/android/ToneTokens.kt](../shared/generated/android/ToneTokens.kt)（CI 运行 `--check` 校验零漂移，严禁手改生成文件）。
+   - 唯一真源：[contracts/tone-tokens.json](../contracts/tone-tokens.json)（通过 [contracts/upstream-lock.json](../contracts/upstream-lock.json) 锁定上游 `fdbase/fdbase`）
+   - 确定性生成：`python3 scripts/generate-tone-tokens.py` → [contracts/generated/ToneTokens.kt](../contracts/generated/ToneTokens.kt)（CI 运行 `--check` 校验零漂移，严禁手改生成文件）。
    - `:core:tone` 将生成常量封装为不可变 `@Immutable data class ToneColors` / `ToneTypography` / `ToneShapes` / `ToneSpacing` / `ToneMotion`，通过 `CompositionLocalProvider` 注入整棵 Compose 树，并通过 `LocalIndication provides TonePressIndication` 替换默认水波纹为克制的按压微缩与中性态叠层。
 3. **企业白标与个人皮肤运行时叠加（ADR-0005 物种 3）**：
    - `ToneTheme(darkTheme = ..., brandOverride = ...)` 支持服务端下发的企业白标/个人皮肤纯 JSON Token 覆盖（仅允许覆写合法的 `--tone-accent`、`--tone-bg-*`、圆角密度等有限白名单字段，并经 WCAG AA 对比度防呆校验），**零可执行脚本注入**。
@@ -335,7 +335,7 @@ Android 16（API 36）已彻底移除 `windowOptOutEdgeToEdgeEnforcement` 逃生
 
 ### 4.4 L1 Tone IR（14 积木 + 9 图表）原生渲染映射与 `platforms` 降级
 
-`:core:toneir` 必须在渲染前执行与服务端 `server/pkg/extsdk/tone_ir.go` 完全等价的**静态守卫校验**（`schema_version == "tone.blocks/v1"`、最大嵌套深度 `<= 16`、最大总节点数 `<= 200`、字段键满足 `^fld_[a-zA-Z0-9_]{1,60}$`、零 `<script`/`javascript:`/`on*=` 等 XSS 载荷），并通过 `shared/contracts/tone-ir-golden.json` 黄金单测验证 100% 一致性：
+`:core:toneir` 必须在渲染前执行与服务端 `server/pkg/extsdk/tone_ir.go` 完全等价的**静态守卫校验**（`schema_version == "tone.blocks/v1"`、最大嵌套深度 `<= 16`、最大总节点数 `<= 200`、字段键满足 `^fld_[a-zA-Z0-9_]{1,60}$`、零 `<script`/`javascript:`/`on*=` 等 XSS 载荷），并通过 `contracts/tone-ir-golden.json` 黄金单测验证 100% 一致性：
 
 | 分类 | Tone IR 类型（SSOT） | Android 原生 Jetpack Compose 渲染策略 |
 | :--- | :--- | :--- |
@@ -366,7 +366,7 @@ Android 16（API 36）已彻底移除 `windowOptOutEdgeToEdgeEnforcement` 逃生
 | **`TONE-ANDROID-009`** | 禁静息无限动画 | 非加载态组件调用 `rememberInfiniteTransition()`（仅允许在显式 `ToneSpinner` / 活跃骨架屏白名单内使用，且须响应减少动态效果） | Detekt |
 | **`TONE-ANDROID-010`** | 禁反射 JSON 库与不安全 TLS | 引入 `com.google.gson`、`moshi-reflect` 或实现空 `checkServerTrusted {}` / `HostnameVerifier { _, _ -> true }` | Konsist + Lint |
 | **`TONE-ANDROID-011`** | 禁 S0/S1 界面技术黑话与多段串烧 | `strings.xml` 的非 `l2_*`/`dev_*` 键中出现黑话词表（`localhost`、`SPKI`、`PG17`、`OIDC`、`Slug`、`tok`、`ms` 等）或 3 段以上 `·` 拼接 | JUnit 资源单测 |
-| **`TONE-ANDROID-012`** | Token 零漂移与跨 Feature 零互引 | `shared/generated/android/ToneTokens.kt` 与 `tone-tokens.json` 哈希不一致，或 `feature:*` 存在横向 import | `check-mobile-repo.py` + Konsist |
+| **`TONE-ANDROID-012`** | Token 零漂移与跨 Feature 零互引 | `contracts/generated/ToneTokens.kt` 与 `tone-tokens.json` 哈希不一致，或 `feature:*` 存在横向 import | `check-android-repo.py` + Konsist |
 
 ---
 
@@ -442,7 +442,7 @@ FDBase 原生支持用户同时连接多个私有化/团队/个人服务端实�
 
 1. **Layer 1 — JVM 契约与逻辑单测（毫秒级，零模拟器）**：
    - 工具栈：**JUnit 5** + `kotlinx-coroutines-test` + **Turbine**（`StateFlow` / `Channel` 状态机逐帧断言）+ **OkHttp `MockWebServer`**。
-   - 必测范围：OpenAPI 3.1 DTO 序列化向前兼容、RFC 9457 & Huma 422 → `HumanError` 翻译表、SSE `Last-Event-ID` 断线续传与退避逻辑、`fdb://pair` 两步反 CSRF 状态机、Tink + DataStore 加密序列化、**`shared/contracts/tone-ir-golden.json` 全量 14 积木 + 9 图表解析与 XSS 拒绝测试**。
+   - 必测范围：OpenAPI 3.1 DTO 序列化向前兼容、RFC 9457 & Huma 422 → `HumanError` 翻译表、SSE `Last-Event-ID` 断线续传与退避逻辑、`fdb://pair` 两步反 CSRF 状态机、Tink + DataStore 加密序列化、**`contracts/tone-ir-golden.json` 全量 14 积木 + 9 图表解析与 XSS 拒绝测试**。
 2. **Layer 2 — Tone UI 视觉截图回归（CI 无模拟器可跑）**：
    - 工具栈：**Roborazzi**（优先，基于 Robolectric + Compose UI Test，支持真实交互状态与跨模块预览；可与 Paparazzi 互补）。
    - 必测范围：`:core:tone` 全部设计系统原语、`:core:toneir` 全部 14 积木 + 9 图表、核心 Feature 首屏，均覆盖 **Light + Dark + `fontScale = 1.5f`** 黄金截图比对，阻断任何样式回归或 Material 3 视觉渗透。
@@ -461,13 +461,13 @@ FDBase 原生支持用户同时连接多个私有化/团队/个人服务端实�
 1. **100% `ubuntu-latest` 零昂贵 Runner 依赖**：
    - Android 构建、JUnit 5 单测、Konsist 架构门禁、Detekt/Spotless/Lint 与 Roborazzi 截图回归**全部在 `ubuntu-latest` + OpenJDK 21 上高速跑通**，无需 macOS Runner。
    - **安全与卫生硬红线**：
-     - 全部 GitHub Actions 必须锁定 **40 位完整 Commit SHA**（由 `scripts/check-mobile-repo.py` 强制校验）；
+     - 全部 GitHub Actions 必须锁定 **40 位完整 Commit SHA**（由 `scripts/check-android-repo.py` 强制校验）；
      - Workflow 默认声明最小权限 `permissions: { contents: read }` 与 `concurrency: { group: ..., cancel-in-progress: true }`；
      - 使用 `gradle/actions/setup-gradle` 开启只读/受控依赖缓存与校验。
    - **标准 PR 门禁命令**（自 M0 脚手架落地起即在 `ubuntu-latest` 全绿运行）：
      ```bash
-     python3 scripts/check-mobile-repo.py
-     cd android && ./gradlew check verifyRoborazziDebug assembleDebug
+     python3 scripts/check-android-repo.py
+     ./gradlew check :app:assembleDebug --stacktrace
      ```
 2. **三轨分发与签名规范**：
    - **Google Play 轨道**：CI 构建 R8 Full Mode + Baseline Profile 签名 **AAB（Android App Bundle）**，按 Tag 自动推送至 Internal Testing → Production；
@@ -479,7 +479,7 @@ FDBase 原生支持用户同时连接多个私有化/团队/个人服务端实�
 
 | 里程碑 | 核心交付目标 | 机器可验证验收标准（DoD） |
 | :--- | :--- | :--- |
-| **M0：工程骨架与绿色 CI 基线** | 建立 `android/` Gradle 9 + `libs.versions.toml` + `build-logic/` + `:app` + 7 个 `:core:*` 骨架；接入生成的 `ToneTokens.kt`、`ToneTheme`（Light/Dark + G² 圆角 + Spring）、`HumanError` 与 `ToneIR` 校验器；落地 Konsist + Detekt + Spotless + Roborazzi 首张截图。 | 1. 本机与 GitHub Actions `ubuntu-latest` 执行 **`(cd android && ./gradlew check)` 100% 绿灯**；<br>2. `tone-ir-golden.json` 14 积木 + 9 图表校验全通过；<br>3. `TONE-ANDROID-001..012` 全部生效并有正反单测验证。 |
+| **M0：工程骨架与绿色 CI 基线** | 建立根目录 Gradle 9 + `libs.versions.toml` + `build-logic/` + `:app` + `:core:*` 骨架；接入生成的 `ToneTokens.kt`、`ToneTheme`（Light/Dark + G² 圆角 + Spring）、`HumanError` 与 `ToneIR` 校验器；落地 Konsist + Detekt + Spotless + Roborazzi 首张截图。 | 1. 本机与 GitHub Actions `ubuntu-latest` 执行 **`./gradlew check` 100% 绿灯**；<br>2. `tone-ir-golden.json` 14 积木 + 9 图表校验全通过；<br>3. `TONE-ANDROID-001..012` 全部生效并有正反单测验证。 |
 | **M1：核心闭环 MVP（接入 · 指挥中心 · 审批）** | 交付 `feature:onboarding`（`/api/v1/capabilities` + `fdb://pair` 两步配对 + OIDC PKCE Custom Tabs + Tink Keystore + SPKI Pinning）、`feature:hub`、`feature:chat`（SSE `Last-Event-ID` 流式渲染）、`feature:approvals`（`ApprovalActionCard` + 生物识别可选确认）；首批高频 Tone IR 原生积木渲染。 | 1. Layer 1/2/3 CI 门禁全绿；<br>2. Layer 4 本地 `adb reverse` 直连真实 `fdbased` + PG17 跑通全链路黑盒 E2E（配对 → 对话流式 → 审批拍板）；<br>3. 全界面零 Material 3 渗漏、零裸 `err.message`。 |
 | **M2：全工作区能力、14+9 Tone IR 与离线增强** | 交付 `feature:{spaces,kb,tables,calendar,ontology,settings}`；补齐全部 **14 种 Tone IR 积木 + 9 种 Canvas 原生图表**与 `ui-manifest` `platforms` 降级；落地 Room 多服务器离线缓存 + WorkManager Outbox 幂等回放 + 企业白标/个人皮肤 JSON 加载；建立 `:baselineprofile` 与 `:benchmark`。 | 1. 14 积木 + 9 图表 Roborazzi Light/Dark/1.5x 字体截图回归 100% 通过；<br>2. 断网可读缓存 + 联网幂等回放单测与真机验证通过；<br>3. Release 冷启 TTID `< 400ms`、掉帧率 `< 1%`。 |
 | **M3：生产发布、大屏自适应与双轨分发** | 落地 Navigation 3 `Scenes` 折叠屏/平板双栏自适应；落地 `play`（FCM）与 `foss`（UnifiedPush）零内容泄漏双轨推送；R8 Full Mode 压包、LeakCanary 零泄漏审计与自动化发版流水线（Play AAB + GitHub Releases 签名 APK + `SHA256SUMS.txt`）。 | 1. `arm64-v8a` Release 包体 `<= 18 MB`；<br>2. `play` 与 `foss` 双变体在 `ubuntu-latest` 全绿构建；<br>3. 推送载荷审计确认零明文业务数据，完成首个正式版 Tag 发布。 |

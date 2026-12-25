@@ -8,7 +8,7 @@ android {
 
     sourceSets {
         getByName("main") {
-            kotlin.directories.add("../../../shared/generated/android")
+            kotlin.directories.add("../../contracts/generated")
         }
     }
 }

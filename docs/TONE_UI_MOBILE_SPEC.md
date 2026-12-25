@@ -1,7 +1,7 @@
 # Tone UI v1.3 (`TN-BRAND-111`) 原生移动端设计规范（Android Compose & iOS SwiftUI）
 
 > **真源锁定**：本规范严格派生自 **Tone UI v1.3**（`systemId: TN-BRAND-111`，SSOT Hash `9fe8c8befb601248`，通过 `tone.mjs` 官方 CLI 导出）及 FDBase《前端与人机交互宪法 v2.0》。
-> **配套机器真源**：[tone-tokens.json](../shared/tokens/tone-tokens.json)（双端 Codegen 输入）· [tone-ir-golden.json](../shared/contracts/tone-ir-golden.json)（14 积木 + 9 图表校验向量）。
+> **配套机器真源**：[tone-tokens.json](../contracts/tone-tokens.json)（Codegen 输入）· [tone-ir-golden.json](../contracts/tone-ir-golden.json)（14 积木 + 9 图表校验向量）。
 > **核心信条**：**简约不简单，克制不放肆（Simple, not simplistic; restrained, not loud）**；第一眼永远说人话，工程复杂性精准收纳于 L2 折叠层。
 
 ---
@@ -33,7 +33,7 @@
 
 ## 2. 全量 Token 映射表（Light / Dark · OKLCH → Display P3 → sRGB）
 
-> 所有色值均经 `tone.mjs` 导出并由确定性 D65 色域矩阵换算，与 [tone-tokens.json](../shared/tokens/tone-tokens.json) 保持 4 位小数完全一致。
+> 所有色值均经 `tone.mjs` 导出并由确定性 D65 色域矩阵换算，与 [tone-tokens.json](../contracts/tone-tokens.json) 保持 4 位小数完全一致。
 
 ### 2.1 表面（Surfaces）与单调深色海拔
 
@@ -177,7 +177,7 @@
 
 ## 6. 机器可执行静态机审规则集（`TONE-MOBILE-001` .. `TONE-MOBILE-012`）
 
-以下 12 条规则在 `fdbase/mobile` CI 中通过 Kotlin Lint / Detekt + SwiftLint / AST 脚本强制执行（任何 `ERROR` 级别直接阻断合码）：
+以下 12 条规则在 `fdbase/android` CI 中通过 Kotlin 静态宪法门禁与脚本强制执行（任何 `ERROR` 级别直接阻断合码）：
 
 | 规则 ID | 级别 | 检查目标 | 违规判定条件（双端静态扫描） |
 | :--- | :---: | :--- | :--- |
@@ -192,4 +192,4 @@
 | **`TONE-MOBILE-009`** | `ERROR` | 禁止卡片套卡片与粗左彩条 | `ToneCard` 内部直接嵌套 `ToneCard`；内联提示卡出现 `3.dp`/`4.dp` 彩色左竖条修饰 |
 | **`TONE-MOBILE-010`** | `WARN` | 数值等宽数字 | KPI、金额、表格数值与倒计时 `Text` 缺少 `.monospacedDigit()`（iOS）或 `fontFeatureSettings = "tnum"`（Android） |
 | **`TONE-MOBILE-011`** | `ERROR` | 纯图标无障碍语义 | 无文本 `IconButton` / `Button` 缺少非空 `contentDescription`（Android）或 `.accessibilityLabel(...)`（iOS） |
-| **`TONE-MOBILE-012`** | `ERROR` | Tone Tokens 漂移与生成锁 | `ToneTokens.kt` / `ToneTokens.swift` 与 `shared/tokens/tone-tokens.json` 经 Codegen 校验产生 diff 时直接失败 |
+| **`TONE-MOBILE-012`** | `ERROR` | Tone Tokens 漂移与生成锁 | `contracts/generated/ToneTokens.kt` 与 `contracts/tone-tokens.json` 经 Codegen 校验产生 diff 时直接失败 |

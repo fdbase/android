@@ -98,19 +98,29 @@ jobs:
         working-directory: android
         run: ./gradlew check assembleDebug --stacktrace
 
-  # ---------------------------------------------------------------------------
-  # Future iOS Native Platform Gate (activated when ios/ lands)
-  # All actions added here MUST be pinned to full 40-char lowercase commit SHAs
-  # (Node 24 / composite only; zero Node 20 deprecation annotations).
-  #
-  # ios:
-  #   name: iOS Native (Swift 6/SwiftUI — Xcode)
-  #   needs: [plan, hygiene]
-  #   if: needs.plan.outputs.ios == 'true'
-  #   runs-on: macos-latest
-  #   timeout-minutes: 25
-  #   steps:
-  #     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-  #     - working-directory: ios
-  #       run: swift test --enable-code-coverage
-  # ---------------------------------------------------------------------------
+  ios:
+    name: iOS Native (Swift 6/SwiftUI — Xcode)
+    needs: [plan, hygiene]
+    if: needs.plan.outputs.ios == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Run iOS constitution, DAG, token parity & manifest checks
+        run: |
+          set -euo pipefail
+          python3 ios/Scripts/check-ios-constitution.py
+
+      - name: Run Swift 6 package tests (Swift Testing, warnings-as-errors)
+        working-directory: ios
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Build thin iOS Xcode app shell (generic iOS Simulator, target warnings-as-errors via project.pbxproj)
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project ios/FDBase.xcodeproj \
+            -scheme FDBase \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO

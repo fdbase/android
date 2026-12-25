@@ -9,6 +9,8 @@ import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.tone.ToneErrorUiModel
 import com.fdbase.mobile.core.tone.ToneErrorView
 
+import com.fdbase.mobile.core.model.ToneIrDocument
+
 @Immutable
 data class ToneIrCallbacks(
     val onAction: (actionUri: String, params: Map<String, String>) -> Unit = { _, _ -> },
@@ -19,6 +21,26 @@ data class ToneIrCallbacks(
     val onFilterChange: (blockId: String, activeFilters: Map<String, String>) -> Unit = { _, _ -> },
     val onOpenDeepLink: (uri: String) -> Unit = {},
 )
+
+@Immutable
+sealed interface ToneIrActionStatus {
+    data object Idle : ToneIrActionStatus
+    data object Running : ToneIrActionStatus
+    data class Succeeded(val message: String) : ToneIrActionStatus
+    data class PendingApproval(
+        val message: String,
+        val approvalId: String? = null,
+    ) : ToneIrActionStatus
+
+    data class Failed(val error: HumanError) : ToneIrActionStatus
+}
+
+@Immutable
+sealed interface DynamicToneIrLoadState {
+    data object Loading : DynamicToneIrLoadState
+    data class Ready(val document: ToneIrDocument) : DynamicToneIrLoadState
+    data class Failed(val error: HumanError) : DynamicToneIrLoadState
+}
 
 /**
  * Maps a domain [HumanError] (from `:core:common`) into a calm L0 [ToneErrorUiModel]

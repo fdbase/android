@@ -32,6 +32,12 @@ sealed interface FdbRoute {
     data object Settings : FdbRoute
 
     @Serializable
+    data class ExtensionView(
+        val pluginSlug: String,
+        val slotId: String? = null,
+    ) : FdbRoute
+
+    @Serializable
     data class PairConfirm(val origin: String, val code: String) : FdbRoute {
         override fun toString(): String = "PairConfirm(origin=$origin, code=[REDACTED])"
     }
@@ -66,6 +72,11 @@ object FdbDeepLinkParser {
                 if (slug != null) FdbRoute.SpaceDetail(slug = slug) else FdbRoute.Spaces
             }
             "settings" -> FdbRoute.Settings
+            "ext" -> {
+                val slug = segments.firstOrNull()?.takeIf { it.matches(Regex("^[a-z][a-z0-9-]{0,63}$")) } ?: return null
+                val slotId = segments.getOrNull(1)
+                FdbRoute.ExtensionView(pluginSlug = slug, slotId = slotId)
+            }
             else -> null
         }
     }

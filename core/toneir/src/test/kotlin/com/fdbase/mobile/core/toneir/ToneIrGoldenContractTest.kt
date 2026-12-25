@@ -9,6 +9,7 @@ import com.fdbase.mobile.core.model.ToneIrBlock
 import com.fdbase.mobile.core.model.ToneIrBlockKind
 import com.fdbase.mobile.core.model.ToneIrChartKind
 import com.fdbase.mobile.core.model.ToneIrDocument
+import com.fdbase.mobile.core.model.ToneIrEndpointValidationResult
 import com.fdbase.mobile.core.model.ToneIrValidationResult
 import com.fdbase.mobile.core.model.UiManifestSlot
 import com.fdbase.mobile.core.model.UiManifestSlotMeta
@@ -315,6 +316,155 @@ class ToneIrGoldenContractTest {
 
         val nonStandardSlot = unsafeSlot.copy(slot = "custom.unknownSlot", entryUrl = "/safe/path.html")
         assertTrue(UiManifestMobileResolver.resolve(nonStandardSlot, allowedOrigins) is UiManifestSlotDecision.Rejected)
+    }
+
+    @Test
+    fun `missing render_tier with render_mode iframe resolves as l2_iframe preserving safe entry and tone_ir_endpoint`() {
+        val rawJson = """
+            {
+              "id": "pm-resource-drawer",
+              "slot": "resource.drawer",
+              "extension": "ext-pm",
+              "title": "Project Drawer",
+              "title_zh": "项目详情",
+              "entry": "/apps/ext-pm/drawer.html",
+              "meta": {
+                "render_mode": "iframe",
+                "platforms": ["web", "desktop"],
+                "mobile_fallback": "summary_card",
+                "tone_ir_endpoint": "/api/v1/ext/routes/ext-pm/mobile/summary"
+              }
+            }
+        """.trimIndent()
+
+        val slot = json.decodeFromString<UiManifestSlot>(rawJson)
+        val decision = UiManifestMobileResolver.resolve(slot)
+        assertTrue(
+            decision is UiManifestSlotDecision.RenderSummaryCard,
+            "Expected render_mode=iframe without render_tier to resolve as RenderSummaryCard, got $decision",
+        )
+        val card = decision as UiManifestSlotDecision.RenderSummaryCard
+        assertEquals("/apps/ext-pm/drawer.html", card.safeEntryUrl)
+        assertEquals("/api/v1/ext/routes/ext-pm/mobile/summary", card.toneIrEndpoint)
+        assertEquals("ext-pm", card.pluginSlug)
+        assertEquals("mobile/summary", card.subpath)
+    }
+
+    @Test
+    fun `l1_block with dynamic tone_ir_endpoint resolves RenderDynamicL1 and rejects cross-plugin or unsafe endpoints`() {
+        val dynamicL1 = UiManifestSlot(
+            id = "pm.milestones.timeline",
+            slot = "view.route",
+            extension = "ext-pm",
+            title = "Milestones",
+            titleZh = "项目里程碑",
+            renderTier = "l1_block",
+            meta = UiManifestSlotMeta(
+                platforms = listOf("web", "desktop", "mobile"),
+                toneIrEndpoint = "/api/v1/ext/routes/ext-pm/mobile/milestones",
+            ),
+        )
+        val decision = UiManifestMobileResolver.resolve(dynamicL1)
+        assertTrue(decision is UiManifestSlotDecision.RenderDynamicL1)
+        val dyn = decision as UiManifestSlotDecision.RenderDynamicL1
+        assertEquals("ext-pm", dyn.pluginSlug)
+        assertEquals("mobile/milestones", dyn.subpath)
+        assertEquals("/api/v1/ext/routes/ext-pm/mobile/milestones", dyn.toneIrEndpoint)
+
+        // Cross-plugin endpoint on L1 slot must be rejected fail-closed
+        val crossPluginL1 = dynamicL1.copy(
+            meta = dynamicL1.meta?.copy(toneIrEndpoint = "/api/v1/ext/routes/workspace-calendar/mobile/summary"),
+        )
+        assertTrue(UiManifestMobileResolver.resolve(crossPluginL1) is UiManifestSlotDecision.Rejected)
+
+        // Absolute URL on L1 slot must be rejected fail-closed
+        val absoluteUrlL1 = dynamicL1.copy(
+            meta = dynamicL1.meta?.copy(toneIrEndpoint = "https://evil.example/api/v1/ext/routes/ext-pm/mobile/milestones"),
+        )
+        assertTrue(UiManifestMobileResolver.resolve(absoluteUrlL1) is UiManifestSlotDecision.Rejected)
+
+        // Cross-plugin endpoint on L2 summary card must be stripped fail-closed (never passed through)
+        val crossPluginL2 = UiManifestSlot(
+            id = "cal-nav",
+            slot = "nav.workspace",
+            extension = "workspace-calendar",
+            title = "Calendar",
+            renderTier = "l2_iframe",
+            entryUrl = "/apps/workspace-calendar/index.html",
+            meta = UiManifestSlotMeta(
+                platforms = listOf("web", "desktop"),
+                mobileFallback = MobileFallbackPolicy(mode = MobileFallbackMode.SUMMARY_CARD),
+                toneIrEndpoint = "/api/v1/ext/routes/ext-pm/mobile/summary",
+            ),
+        )
+        val l2Decision = UiManifestMobileResolver.resolve(crossPluginL2)
+        assertTrue(l2Decision is UiManifestSlotDecision.RenderSummaryCard)
+        assertEquals(null, (l2Decision as UiManifestSlotDecision.RenderSummaryCard).toneIrEndpoint)
+        assertTrue(
+            UiManifestMobileResolver.validateToneIrEndpoint(
+                "/api/v1/ext/routes/workspace-calendar/mobile/summary",
+                expectedPluginSlug = "workspace-calendar",
+            ) is ToneIrEndpointValidationResult.Valid,
+        )
+    }
+
+    @Test
+    fun `live ext-pm mobile milestones tone_blocks_v1 wire payload validates cleanly`() {
+        val wirePayload = """
+            {
+              "schema_version": "tone.blocks/v1",
+              "title": "里程碑时间轴",
+              "description": "实时追踪当前权限范围内各项目板的里程碑交付节奏与风险状态。",
+              "root": {
+                "id": "ext_pm_mobile_milestones",
+                "type": "AppPage",
+                "title": "里程碑时间轴",
+                "children": [
+                  {
+                    "id": "pm_milestones_metrics",
+                    "type": "MetricStrip",
+                    "binding": {
+                      "ontology_uri": "ontology://pm/pm_milestone",
+                      "metrics": [{"field_key": "fld_milestone_total", "aggregate": "count", "label": "里程碑总数"}]
+                    },
+                    "items": [{"field_key": "fld_milestone_total", "label": "里程碑总数", "value": "1"}]
+                  },
+                  {
+                    "id": "pm_milestones_progress_chart",
+                    "type": "ChartBlock",
+                    "chart": {"chart_type": "Bar", "data": [{"label": "Beta Freeze", "value": 50}]},
+                    "binding": {"x_field_key": "fld_milestone_title", "y_field_key": "fld_progress_pct"}
+                  },
+                  {
+                    "id": "pm_milestones_timeline_grid",
+                    "type": "DataGridBlock",
+                    "binding": {
+                      "ontology_uri": "ontology://pm/pm_milestone",
+                      "field_keys": ["fld_milestone_title", "fld_board_name", "fld_target_date", "fld_milestone_status", "fld_progress_pct"]
+                    },
+                    "columns": [{"field_key": "fld_milestone_title", "label": "里程碑"}],
+                    "rows": [["Beta Freeze", "Mobile Launch", "2026-12-30", "存在风险", "50%"]]
+                  },
+                  {
+                    "id": "pm_reschedule_risk_milestone",
+                    "type": "RunAgentButton",
+                    "title": "发起风险里程碑调期审批",
+                    "action": {
+                      "action_uri": "action://pm/reschedule_milestone",
+                      "target": "action://pm/reschedule_milestone",
+                      "context_fields": ["fld_milestone_title", "fld_target_date", "fld_milestone_status"]
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsed = DefaultToneIrValidator.parseAndValidate(wirePayload)
+        assertTrue(parsed is ToneIrParseResult.Valid, "Expected ext-pm mobile milestones wire payload to validate cleanly, got $parsed")
+        val valid = parsed as ToneIrParseResult.Valid
+        assertEquals("里程碑时间轴", valid.document.title)
+        assertEquals(5, valid.validation.blockCount)
     }
 
     @Test

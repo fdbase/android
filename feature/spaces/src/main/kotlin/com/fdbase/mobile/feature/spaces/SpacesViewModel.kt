@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
 import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.database.OfflineCacheStore
 import com.fdbase.mobile.core.model.FileTreeNode
 import com.fdbase.mobile.core.model.FileTreeNodeKind
@@ -12,11 +13,19 @@ import com.fdbase.mobile.core.model.SpaceSummary
 import com.fdbase.mobile.core.model.UiManifest
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.network.ToneIrActionExecutor
+import com.fdbase.mobile.core.network.ToneIrActionOutcome
+import com.fdbase.mobile.core.toneir.DefaultToneIrValidator
+import com.fdbase.mobile.core.toneir.DynamicToneIrLoadState
+import com.fdbase.mobile.core.toneir.ToneIrActionStatus
+import com.fdbase.mobile.core.toneir.ToneIrParseResult
 import com.fdbase.mobile.core.toneir.UiManifestMobileResolver
 import com.fdbase.mobile.core.toneir.UiManifestSlotDecision
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +40,7 @@ class SpacesViewModel(
     private val endpoint: ServerEndpoint,
     private val apiClient: FdbaseApiClient,
     private val offlineCacheStore: OfflineCacheStore,
+    private val actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient),
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SpacesUiState())
@@ -52,15 +62,20 @@ class SpacesViewModel(
                 is AppResult.Success -> {
                     val spaces = spacesResult.value
                     offlineCacheStore.cacheSpaces(endpoint.serverId, spaces)
-                    val fallbacks = manifestResult.getOrNull()?.let(::resolveSpaceFallbacks).orEmpty()
+                    val resolved = manifestResult.getOrNull()?.let(::resolveSpaceSlots) ?: ResolvedSpaceSlots()
                     _uiState.update {
                         it.copy(
                             spaces = spaces.toImmutableList(),
-                            fallbackCards = fallbacks.toImmutableList(),
+                            nativeWidgets = resolved.nativeWidgets.toImmutableList(),
+                            dynamicSlots = resolved.dynamicSlots.toImmutableList(),
+                            fallbackCards = resolved.fallbackCards.toImmutableList(),
                             isLoading = false,
                             isOffline = false,
                             error = null,
                         )
+                    }
+                    if (resolved.dynamicSlots.isNotEmpty()) {
+                        fetchAllDynamicSlots(resolved.dynamicSlots)
                     }
                 }
 
@@ -225,6 +240,248 @@ class SpacesViewModel(
         }
     }
 
+    fun onOpenDeepLink(uri: String) {
+        viewModelScope.launch {
+            _effects.send(SpacesEffect.OpenDeepLink(uri))
+        }
+    }
+
+    fun onOpenApprovalBanner(approvalId: String?) {
+        viewModelScope.launch {
+            _effects.send(SpacesEffect.OpenApprovalDetail(approvalId))
+        }
+    }
+
+    fun retryDynamicSlot(slotId: String) {
+        val target = _uiState.value.dynamicSlots.firstOrNull { it.slot.id == slotId } ?: return
+        viewModelScope.launch {
+            updateDynamicSlotState(slotId, DynamicToneIrLoadState.Loading)
+            val next = fetchSingleDynamicSlot(target)
+            updateDynamicSlotState(slotId, next)
+        }
+    }
+
+    fun executeToneAction(
+        slotId: String,
+        pluginSlug: String?,
+        actionUri: String,
+        params: Map<String, String> = emptyMap(),
+    ) {
+        viewModelScope.launch {
+            setSlotActionStatus(slotId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.executeAction(
+                endpoint = endpoint,
+                actionUri = actionUri,
+                params = params,
+                spaceSlug = currentSpaceSlug(),
+                expectedPluginSlug = pluginSlug,
+            )
+            handleActionOutcome(slotId, outcome)
+        }
+    }
+
+    fun submitToneForm(
+        slotId: String,
+        pluginSlug: String?,
+        actionUri: String?,
+        values: Map<String, String>,
+    ) {
+        viewModelScope.launch {
+            setSlotActionStatus(slotId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.submitForm(
+                endpoint = endpoint,
+                actionUri = actionUri,
+                values = values,
+                spaceSlug = currentSpaceSlug(),
+                expectedPluginSlug = pluginSlug,
+            )
+            handleActionOutcome(slotId, outcome)
+        }
+    }
+
+    fun decideToneApproval(
+        slotId: String,
+        pluginSlug: String?,
+        blockId: String,
+        actionUri: String?,
+        approve: Boolean,
+        note: String? = null,
+    ) {
+        viewModelScope.launch {
+            setSlotActionStatus(slotId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.decideApprovalCard(
+                endpoint = endpoint,
+                blockId = blockId,
+                actionUri = actionUri,
+                approve = approve,
+                note = note,
+                spaceSlug = currentSpaceSlug(),
+                expectedPluginSlug = pluginSlug,
+            )
+            handleActionOutcome(slotId, outcome)
+        }
+    }
+
+    fun dismissActionStatus(slotId: String) {
+        _uiState.update { state ->
+            val updated = state.actionStatusBySlotId.toMutableMap().apply { remove(slotId) }
+            state.copy(actionStatusBySlotId = updated.toImmutableMap())
+        }
+    }
+
+    private suspend fun handleActionOutcome(slotId: String, outcome: ToneIrActionOutcome) {
+        when (outcome) {
+            is ToneIrActionOutcome.OpenDeepLink -> {
+                setSlotActionStatus(slotId, ToneIrActionStatus.Idle)
+                _effects.send(SpacesEffect.OpenDeepLink(outcome.uri))
+            }
+
+            is ToneIrActionOutcome.Succeeded -> {
+                val updatedJson = outcome.updatedToneIrJson
+                if (updatedJson != null) {
+                    when (val parsed = DefaultToneIrValidator.parseAndValidate(updatedJson)) {
+                        is ToneIrParseResult.Valid -> {
+                            updateSlotDocumentInPlace(slotId, parsed.document)
+                            setSlotActionStatus(slotId, ToneIrActionStatus.Succeeded(outcome.message))
+                        }
+
+                        is ToneIrParseResult.Invalid -> {
+                            setSlotActionStatus(
+                                slotId,
+                                ToneIrActionStatus.Failed(
+                                    HumanError(
+                                        title = "此视图暂时无法展示",
+                                        message = "扩展返回的新视图未通过安全校验，已自动保护拦截。",
+                                        recoveryAction = ErrorRecoveryAction.DISMISS,
+                                        diagnostic = parsed.validation.issues.firstOrNull()?.let { "${it.code} @ ${it.path}" },
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    return
+                }
+                setSlotActionStatus(slotId, ToneIrActionStatus.Succeeded(outcome.message))
+                if (outcome.shouldRefresh) {
+                    val slot = _uiState.value.dynamicSlots.firstOrNull { it.slot.id == slotId }
+                    if (slot != null) {
+                        val refreshed = fetchSingleDynamicSlot(slot)
+                        if (refreshed is DynamicToneIrLoadState.Ready) {
+                            updateDynamicSlotState(slotId, refreshed)
+                        }
+                    }
+                }
+            }
+
+            is ToneIrActionOutcome.PendingApproval -> {
+                setSlotActionStatus(
+                    slotId,
+                    ToneIrActionStatus.PendingApproval(
+                        message = outcome.message,
+                        approvalId = outcome.approvalId,
+                    ),
+                )
+            }
+
+            is ToneIrActionOutcome.Failed -> {
+                setSlotActionStatus(slotId, ToneIrActionStatus.Failed(outcome.error))
+                if (outcome.error.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                    _effects.send(SpacesEffect.SessionExpired)
+                }
+            }
+        }
+    }
+
+    private fun currentSpaceSlug(): String? =
+        _uiState.value.activeSpace?.slug?.takeIf { it.isNotBlank() }
+            ?: _uiState.value.spaces.firstOrNull()?.slug?.takeIf { it.isNotBlank() }
+
+    private fun setSlotActionStatus(slotId: String, status: ToneIrActionStatus) {
+        _uiState.update { state ->
+            val updated = state.actionStatusBySlotId.toMutableMap()
+            if (status == ToneIrActionStatus.Idle) {
+                updated.remove(slotId)
+            } else {
+                updated[slotId] = status
+            }
+            state.copy(actionStatusBySlotId = updated.toImmutableMap())
+        }
+    }
+
+    private suspend fun fetchAllDynamicSlots(items: List<SpaceDynamicSlotItem>) = coroutineScope {
+        val results = items.map { item ->
+            async { item.slot.id to fetchSingleDynamicSlot(item) }
+        }.awaitAll().toMap()
+        _uiState.update { state ->
+            state.copy(
+                dynamicSlots = state.dynamicSlots.map { current ->
+                    val next = results[current.slot.id]
+                    if (next != null) current.copy(loadState = next) else current
+                }.toImmutableList(),
+            )
+        }
+    }
+
+    private suspend fun fetchSingleDynamicSlot(item: SpaceDynamicSlotItem): DynamicToneIrLoadState {
+        return when (
+            val rawResult = apiClient.fetchDynamicToneIrJson(
+                endpoint = endpoint,
+                toneIrEndpoint = item.toneIrEndpoint,
+                expectedPluginSlug = item.pluginSlug,
+            )
+        ) {
+            is AppResult.Success -> {
+                when (val parsed = DefaultToneIrValidator.parseAndValidate(rawResult.value)) {
+                    is ToneIrParseResult.Valid -> DynamicToneIrLoadState.Ready(parsed.document)
+                    is ToneIrParseResult.Invalid -> DynamicToneIrLoadState.Failed(
+                        HumanError(
+                            title = "此扩展视图暂时无法展示",
+                            message = "扩展返回的内容未通过安全校验，已自动切换为摘要视图。",
+                            recoveryAction = ErrorRecoveryAction.RETRY,
+                            diagnostic = parsed.validation.issues.firstOrNull()?.let { "${it.code} @ ${it.path}" },
+                        ),
+                    )
+                }
+            }
+
+            is AppResult.Failure -> DynamicToneIrLoadState.Failed(rawResult.error)
+        }
+    }
+
+    private fun updateDynamicSlotState(slotId: String, loadState: DynamicToneIrLoadState) {
+        _uiState.update { state ->
+            state.copy(
+                dynamicSlots = state.dynamicSlots.map { current ->
+                    if (current.slot.id == slotId) current.copy(loadState = loadState) else current
+                }.toImmutableList(),
+            )
+        }
+    }
+
+    private fun updateSlotDocumentInPlace(
+        slotId: String,
+        document: com.fdbase.mobile.core.model.ToneIrDocument,
+    ) {
+        _uiState.update { state ->
+            state.copy(
+                dynamicSlots = state.dynamicSlots.map { current ->
+                    if (current.slot.id == slotId) {
+                        current.copy(loadState = DynamicToneIrLoadState.Ready(document))
+                    } else {
+                        current
+                    }
+                }.toImmutableList(),
+                nativeWidgets = state.nativeWidgets.map { widget ->
+                    if (widget.slot.id == slotId) {
+                        widget.copy(document = document)
+                    } else {
+                        widget
+                    }
+                }.toImmutableList(),
+            )
+        }
+    }
+
     private fun loadTree(
         space: SpaceSummary,
         path: String,
@@ -306,20 +563,74 @@ class SpacesViewModel(
         }
     }
 
-    private fun resolveSpaceFallbacks(manifest: UiManifest): List<SpaceFallbackCardItem> {
-        return manifest.slots
+    private data class ResolvedSpaceSlots(
+        val nativeWidgets: List<SpaceNativeWidgetItem> = emptyList(),
+        val dynamicSlots: List<SpaceDynamicSlotItem> = emptyList(),
+        val fallbackCards: List<SpaceFallbackCardItem> = emptyList(),
+    )
+
+    private fun resolveSpaceSlots(manifest: UiManifest): ResolvedSpaceSlots {
+        val native = mutableListOf<SpaceNativeWidgetItem>()
+        val dynamic = mutableListOf<SpaceDynamicSlotItem>()
+        val fallbacks = mutableListOf<SpaceFallbackCardItem>()
+
+        val sortedSlots = manifest.slots
             .filter { it.slot in SPACE_SLOTS }
             .sortedBy { it.order }
-            .mapNotNull { slot ->
-                when (val decision = UiManifestMobileResolver.resolve(slot, manifest.allowedEntryOrigins)) {
-                    is UiManifestSlotDecision.RenderSummaryCard -> SpaceFallbackCardItem(
-                        slot = decision.slot,
-                        fallback = decision.fallback,
-                        safeEntryUrl = decision.safeEntryUrl,
-                    )
-                    else -> null
+
+        for (slot in sortedSlots) {
+            when (val decision = UiManifestMobileResolver.resolve(slot, manifest.allowedEntryOrigins)) {
+                is UiManifestSlotDecision.RenderNativeL1 -> {
+                    native.add(SpaceNativeWidgetItem(slot = decision.slot, document = decision.document))
                 }
+
+                is UiManifestSlotDecision.RenderDynamicL1 -> {
+                    dynamic.add(
+                        SpaceDynamicSlotItem(
+                            slot = decision.slot,
+                            toneIrEndpoint = decision.toneIrEndpoint,
+                            pluginSlug = decision.pluginSlug,
+                            fallback = decision.fallback,
+                            safeEntryUrl = decision.safeEntryUrl,
+                            loadState = DynamicToneIrLoadState.Loading,
+                        ),
+                    )
+                }
+
+                is UiManifestSlotDecision.RenderSummaryCard -> {
+                    val liveEndpoint = decision.toneIrEndpoint
+                    val liveSlug = decision.pluginSlug
+                    if (!liveEndpoint.isNullOrBlank() && !liveSlug.isNullOrBlank()) {
+                        dynamic.add(
+                            SpaceDynamicSlotItem(
+                                slot = decision.slot,
+                                toneIrEndpoint = liveEndpoint,
+                                pluginSlug = liveSlug,
+                                fallback = decision.fallback,
+                                safeEntryUrl = decision.safeEntryUrl,
+                                loadState = DynamicToneIrLoadState.Loading,
+                            ),
+                        )
+                    } else {
+                        fallbacks.add(
+                            SpaceFallbackCardItem(
+                                slot = decision.slot,
+                                fallback = decision.fallback,
+                                safeEntryUrl = decision.safeEntryUrl,
+                            ),
+                        )
+                    }
+                }
+
+                UiManifestSlotDecision.HideSlot,
+                is UiManifestSlotDecision.Rejected -> Unit
             }
+        }
+        return ResolvedSpaceSlots(
+            nativeWidgets = native,
+            dynamicSlots = dynamic,
+            fallbackCards = fallbacks,
+        )
     }
 
     companion object {

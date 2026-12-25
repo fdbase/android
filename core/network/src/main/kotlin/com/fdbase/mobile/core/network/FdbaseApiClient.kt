@@ -1,6 +1,8 @@
 package com.fdbase.mobile.core.network
 
 import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalItem
 import com.fdbase.mobile.core.model.ApprovalTimelineEntry
@@ -16,6 +18,8 @@ import com.fdbase.mobile.core.model.ServerCapabilities
 import com.fdbase.mobile.core.model.ShellAuthMe
 import com.fdbase.mobile.core.model.ShellBootstrap
 import com.fdbase.mobile.core.model.SpaceSummary
+import com.fdbase.mobile.core.model.ToneIrEndpointValidationResult
+import com.fdbase.mobile.core.model.ToneIrEndpointValidator
 import com.fdbase.mobile.core.model.UiManifest
 import com.fdbase.mobile.core.model.VersionSkewEvaluator
 import com.fdbase.mobile.core.model.VersionSkewState
@@ -226,4 +230,51 @@ interface FdbaseApiClient : CapabilitiesApi {
         idempotencyKey: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
     ): AppResult<String>
+
+    /**
+     * Fetches a live `tone.blocks/v1` JSON document from a strictly validated relative
+     * `tone_ir_endpoint` (`/api/v1/ext/routes/<slug>/<subpath>`), enforcing single-plugin isolation.
+     */
+    suspend fun fetchDynamicToneIrJson(
+        endpoint: ServerEndpoint,
+        toneIrEndpoint: String,
+        expectedPluginSlug: String? = null,
+    ): AppResult<String> {
+        return when (val checked = ToneIrEndpointValidator.validate(toneIrEndpoint, expectedPluginSlug)) {
+            is ToneIrEndpointValidationResult.Valid -> invokeExtensionRoute(
+                endpoint = endpoint,
+                slug = checked.pluginSlug,
+                path = checked.subpath,
+                method = "GET",
+                queryParams = checked.queryParams,
+            )
+
+            is ToneIrEndpointValidationResult.Invalid -> AppResult.Failure(
+                HumanError(
+                    title = "无法加载扩展视图",
+                    message = "扩展视图地址未通过安全校验，已自动拦截。",
+                    recoveryAction = ErrorRecoveryAction.DISMISS,
+                    diagnostic = checked.reason,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Executes a Kinetic Ontology ActionType (`POST /api/v1/ontology/spaces/{slug}/namespaces/{namespace}/actions/{actionType}/execute`).
+     */
+    suspend fun executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        request: ExecuteOntologyActionRequest = ExecuteOntologyActionRequest(),
+        idempotencyKey: String? = null,
+    ): AppResult<OntologyActionExecuteResponse> = AppResult.Failure(
+        HumanError(
+            title = "当前环境暂不支持执行此操作",
+            message = "请升级客户端或联系管理员确认服务配置。",
+            recoveryAction = ErrorRecoveryAction.DISMISS,
+        ),
+    )
 }

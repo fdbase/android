@@ -40,6 +40,8 @@ import com.fdbase.mobile.core.model.BrandConfig
 import com.fdbase.mobile.core.model.FdbDeepLinkParser
 import com.fdbase.mobile.core.model.FdbRoute
 import com.fdbase.mobile.core.model.ServerProfile
+import com.fdbase.mobile.core.model.ShellNavigationPolicy
+import com.fdbase.mobile.core.model.ShellTabKind
 import com.fdbase.mobile.core.model.ThemeMode
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.tone.LocalToneContentColor
@@ -72,14 +74,25 @@ import kotlinx.coroutines.withContext
 import java.net.URI
 
 private enum class MainTab(
+    val kind: ShellTabKind,
     val id: String,
     val label: String,
     val route: FdbRoute,
 ) {
-    HUB("hub", "指挥中心", FdbRoute.Hub),
-    APPROVALS("approvals", "审批", FdbRoute.Approvals),
-    SPACES("spaces", "空间", FdbRoute.Spaces),
-    SETTINGS("settings", "设置", FdbRoute.Settings),
+    HUB(ShellTabKind.HUB, "hub", "指挥中心", FdbRoute.Hub),
+    APPROVALS(ShellTabKind.APPROVALS, "approvals", "审批", FdbRoute.Approvals),
+    SPACES(ShellTabKind.SPACES, "spaces", "空间", FdbRoute.Spaces),
+    SETTINGS(ShellTabKind.SETTINGS, "settings", "设置", FdbRoute.Settings),
+    ;
+
+    companion object {
+        fun fromKind(kind: ShellTabKind): MainTab = when (kind) {
+            ShellTabKind.HUB -> HUB
+            ShellTabKind.APPROVALS -> APPROVALS
+            ShellTabKind.SPACES -> SPACES
+            ShellTabKind.SETTINGS -> SETTINGS
+        }
+    }
 }
 
 @Composable
@@ -99,6 +112,7 @@ fun FdbShellApp(
     var activeServer by remember { mutableStateOf<ServerProfile?>(null) }
     var isAddingServer by remember { mutableStateOf(false) }
     var brandConfig by remember { mutableStateOf<BrandConfig?>(null) }
+    var orgMode by remember { mutableStateOf<String?>(null) }
     var pendingApprovalsCount by remember { mutableIntStateOf(0) }
     var pendingCrashReport by remember { mutableStateOf<PendingCrashReport?>(null) }
     var crashNoteInput by remember { mutableStateOf("") }
@@ -190,7 +204,8 @@ fun FdbShellApp(
                 is FdbRoute.ApprovalDetail,
                 is FdbRoute.Spaces,
                 is FdbRoute.SpaceDetail,
-                is FdbRoute.Settings -> {
+                is FdbRoute.Settings,
+                is FdbRoute.ExtensionView -> {
                     if (activeServer != null) {
                         isAddingServer = false
                         navigateToRoute(backStack, route)
@@ -227,6 +242,7 @@ fun FdbShellApp(
                     onAuthenticated = { newProfile ->
                         activeServer = newProfile
                         brandConfig = null
+                        orgMode = null
                         pendingApprovalsCount = 0
                         isAddingServer = false
                         backStack.clear()
@@ -265,12 +281,14 @@ fun FdbShellApp(
                     if (nextActive != null) {
                         activeServer = nextActive.first
                         brandConfig = nextActive.second
+                        orgMode = null
                         pendingApprovalsCount = 0
                         backStack.clear()
                         backStack.add(FdbRoute.Hub)
                     } else {
                         activeServer = null
                         brandConfig = null
+                        orgMode = null
                         pendingApprovalsCount = 0
                         backStack.clear()
                         backStack.add(FdbRoute.Hub)
@@ -281,7 +299,9 @@ fun FdbShellApp(
                     container = container,
                     server = server,
                     backStack = backStack,
+                    orgMode = orgMode,
                     pendingApprovalsCount = pendingApprovalsCount,
+                    onOrgModeChanged = { orgMode = it },
                     onPendingApprovalsCountChanged = { pendingApprovalsCount = it },
                     onBrandUpdated = { brandConfig = it },
                     onOpenExternalUrl = { url ->
@@ -310,6 +330,7 @@ fun FdbShellApp(
                                 container.offlineCacheStore.readBrand(switched.id)
                             }
                             brandConfig = nextBrand
+                            orgMode = null
                             pendingApprovalsCount = 0
                             activeServer = switched
                             backStack.clear()
@@ -452,7 +473,9 @@ private fun AuthenticatedShell(
     container: FdbAppContainer,
     server: ServerProfile,
     backStack: MutableList<FdbRoute>,
+    orgMode: String?,
     pendingApprovalsCount: Int,
+    onOrgModeChanged: (String?) -> Unit,
     onPendingApprovalsCountChanged: (Int) -> Unit,
     onBrandUpdated: (BrandConfig) -> Unit,
     onOpenExternalUrl: (String) -> Unit,
@@ -548,20 +571,34 @@ private fun AuthenticatedShell(
             onNavigateBack = popBack,
             onSessionRevoked = onSessionExpired,
             onOpenDeepLink = onOpenDeepLink,
+            onOpenApprovalDetail = { approvalId ->
+                if (!approvalId.isNullOrBlank()) {
+                    navigateToRoute(backStack, FdbRoute.ApprovalDetail(approvalId))
+                } else {
+                    selectTopTab(backStack, MainTab.APPROVALS)
+                }
+            },
         )
         return
     }
 
+    val visibleTabs = remember(orgMode, pendingApprovalsCount) {
+        ShellNavigationPolicy.visibleTabs(
+            orgMode = orgMode,
+            pendingApprovalsCount = pendingApprovalsCount,
+        ).map(MainTab::fromKind)
+    }
+
     val selectedTab = when (currentRoute) {
-        FdbRoute.Hub -> MainTab.HUB
+        FdbRoute.Hub, is FdbRoute.ExtensionView -> MainTab.HUB
         FdbRoute.Approvals, is FdbRoute.ApprovalDetail -> MainTab.APPROVALS
         FdbRoute.Spaces, is FdbRoute.SpaceDetail -> MainTab.SPACES
         FdbRoute.Settings -> MainTab.SETTINGS
         else -> MainTab.HUB
     }
 
-    val bottomItems = remember(pendingApprovalsCount) {
-        MainTab.entries.map { tab ->
+    val bottomItems = remember(visibleTabs, pendingApprovalsCount) {
+        visibleTabs.map { tab ->
             ToneBottomBarItem(
                 id = tab.id,
                 label = tab.label,
@@ -577,6 +614,8 @@ private fun AuthenticatedShell(
         }
     }
 
+    val selectedBottomIndex = visibleTabs.indexOf(selectedTab).coerceAtLeast(0)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -584,7 +623,8 @@ private fun AuthenticatedShell(
     ) {
         Box(modifier = Modifier.weight(1f)) {
             when (currentRoute) {
-                FdbRoute.Hub -> {
+                FdbRoute.Hub, is FdbRoute.ExtensionView -> {
+                    val requestedPluginSlug = (currentRoute as? FdbRoute.ExtensionView)?.pluginSlug
                     HubRoute(
                         viewModel = hubViewModel,
                         onOpenConversation = { convId ->
@@ -593,14 +633,19 @@ private fun AuthenticatedShell(
                         onOpenApprovals = {
                             selectTopTab(backStack, MainTab.APPROVALS)
                         },
+                        onOpenApprovalDetail = { approvalId ->
+                            backStack.add(FdbRoute.ApprovalDetail(approvalId = approvalId))
+                        },
                         onOpenSpace = { slug ->
                             backStack.add(FdbRoute.SpaceDetail(slug = slug))
                         },
                         onOpenExternalUrl = onOpenExternalUrl,
                         onOpenDeepLink = onOpenDeepLink,
                         onBrandUpdated = onBrandUpdated,
+                        onOrgModeChanged = onOrgModeChanged,
                         onPendingApprovalsCountChanged = onPendingApprovalsCountChanged,
                         onSessionExpired = onSessionExpired,
+                        initialPluginSlug = requestedPluginSlug,
                     )
                 }
 
@@ -623,6 +668,14 @@ private fun AuthenticatedShell(
                         onOpenExternalUrl = onOpenExternalUrl,
                         onSessionExpired = onSessionExpired,
                         initialSpaceSlug = slug,
+                        onOpenDeepLink = onOpenDeepLink,
+                        onOpenApprovalDetail = { approvalId ->
+                            if (!approvalId.isNullOrBlank()) {
+                                backStack.add(FdbRoute.ApprovalDetail(approvalId = approvalId))
+                            } else {
+                                selectTopTab(backStack, MainTab.APPROVALS)
+                            }
+                        },
                     )
                 }
 
@@ -642,9 +695,9 @@ private fun AuthenticatedShell(
 
         ToneBottomBar(
             items = bottomItems,
-            selectedIndex = selectedTab.ordinal,
+            selectedIndex = selectedBottomIndex,
             onSelect = { index ->
-                MainTab.entries.getOrNull(index)?.let { tab ->
+                visibleTabs.getOrNull(index)?.let { tab ->
                     selectTopTab(backStack, tab)
                 }
             },

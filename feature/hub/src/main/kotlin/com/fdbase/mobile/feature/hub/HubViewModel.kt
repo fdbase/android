@@ -7,16 +7,28 @@ import com.fdbase.mobile.core.common.ErrorRecoveryAction
 import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.database.OfflineCacheStore
 import com.fdbase.mobile.core.model.ApprovalStatus
+import com.fdbase.mobile.core.model.InstalledPluginDiscovery
 import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.model.UiManifestSlot
 import com.fdbase.mobile.core.model.WorkspaceCapabilityDiscovery
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.network.ToneIrActionExecutor
+import com.fdbase.mobile.core.network.ToneIrActionOutcome
+import com.fdbase.mobile.core.toneir.DefaultToneIrValidator
+import com.fdbase.mobile.core.toneir.DynamicToneIrLoadState
+import com.fdbase.mobile.core.toneir.ToneIrActionStatus
+import com.fdbase.mobile.core.toneir.ToneIrParseResult
 import com.fdbase.mobile.core.toneir.UiManifestMobileResolver
 import com.fdbase.mobile.core.toneir.UiManifestSlotDecision
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +42,7 @@ class HubViewModel(
     private val apiClient: FdbaseApiClient,
     private val offlineCacheStore: OfflineCacheStore,
     private val fallbackWorkspaceName: String = "",
+    private val actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient),
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HubUiState(workspaceName = fallbackWorkspaceName))
@@ -39,6 +52,7 @@ class HubViewModel(
     val effects: Flow<HubEffect> = _effects.receiveAsFlow()
 
     private var lastBootstrapEtag: String? = null
+    private var lastManifest: UiManifest = UiManifest()
 
     fun load() {
         viewModelScope.launch {
@@ -54,9 +68,14 @@ class HubViewModel(
                     val bootstrap = cached.value
 
                     if (bootstrap != null) {
+                        lastManifest = bootstrap.uiManifest
                         offlineCacheStore.cacheSpaces(endpoint.serverId, bootstrap.spaces)
                         offlineCacheStore.cacheBrand(endpoint.serverId, bootstrap.brand, cached.etag)
-                        val (widgets, fallbacks) = resolveHubManifestSlots(bootstrap.uiManifest)
+
+                        val resolvedOrgMode = bootstrap.me?.org?.mode?.takeIf { it.isNotBlank() }
+                            ?: bootstrap.setup.mode?.takeIf { it.isNotBlank() }
+                        val resolvedSlots = resolveHubManifestSlots(bootstrap.uiManifest)
+                        val installedPlugins = InstalledPluginDiscovery.discover(bootstrap.uiManifest)
                         val resolvedWorkspace = bootstrap.me?.org?.name?.takeIf { it.isNotBlank() }
                             ?: bootstrap.brand.brandNameZh?.takeIf { it.isNotBlank() }
                             ?: bootstrap.brand.brandName.takeIf { it.isNotBlank() }
@@ -72,25 +91,39 @@ class HubViewModel(
                             HubChatAvailability.UNAVAILABLE to emptyList()
                         }
 
+                        val currentSelected = _uiState.value.selectedPluginSlug
+                        val retainedSelected = currentSelected?.takeIf { slug ->
+                            installedPlugins.any { it.slug.equals(slug, ignoreCase = true) }
+                        }
+
                         _uiState.update {
                             it.copy(
                                 workspaceName = resolvedWorkspace,
                                 userDisplayName = bootstrap.me?.user?.displayName.orEmpty(),
+                                orgMode = resolvedOrgMode,
                                 pendingApprovalsCount = bootstrap.pendingApprovalsCount,
                                 chatAvailability = chatAvailability,
                                 conversations = conversations.toImmutableList(),
                                 spaces = bootstrap.spaces.toImmutableList(),
-                                nativeWidgets = widgets.toImmutableList(),
-                                fallbackCards = fallbacks.toImmutableList(),
+                                installedPlugins = installedPlugins.toImmutableList(),
+                                selectedPluginSlug = retainedSelected,
+                                nativeWidgets = resolvedSlots.nativeWidgets.toImmutableList(),
+                                dynamicSlots = resolvedSlots.dynamicSlots.toImmutableList(),
+                                fallbackCards = resolvedSlots.fallbackCards.toImmutableList(),
                                 isLoading = false,
                                 isOffline = false,
                                 error = null,
                             )
                         }
                         _effects.send(HubEffect.BrandUpdated(bootstrap.brand))
+                        _effects.send(HubEffect.OrgModeChanged(resolvedOrgMode))
                         _effects.send(HubEffect.PendingApprovalsCountChanged(bootstrap.pendingApprovalsCount))
+
+                        if (resolvedSlots.dynamicSlots.isNotEmpty()) {
+                            fetchAllDynamicSlots(resolvedSlots.dynamicSlots)
+                        }
                     } else {
-                        // 304 Not Modified: keep current workspace data and refresh conversations only if Chat is enabled
+                        // 304 Not Modified: keep current workspace data and refresh conversations + dynamic Tone IR slots
                         val (chatAvailability, conversations) = if (_uiState.value.chatAvailability == HubChatAvailability.UNAVAILABLE) {
                             HubChatAvailability.UNAVAILABLE to emptyList()
                         } else {
@@ -104,6 +137,10 @@ class HubViewModel(
                                 isOffline = false,
                                 error = null,
                             )
+                        }
+                        val existingDynamic = _uiState.value.dynamicSlots
+                        if (existingDynamic.isNotEmpty()) {
+                            fetchAllDynamicSlots(existingDynamic)
                         }
                     }
                 }
@@ -120,6 +157,306 @@ class HubViewModel(
             }
         }
     }
+
+    fun openPlugin(slug: String) {
+        val normalized = slug.trim().lowercase()
+        val plugin = _uiState.value.installedPlugins.firstOrNull {
+            it.slug.equals(normalized, ignoreCase = true)
+        } ?: return
+
+        _uiState.update { it.copy(selectedPluginSlug = plugin.slug) }
+
+        // Ensure any plugin slots not already in hub dynamicSlots (e.g. resource.drawer) are resolved & loaded
+        val existingIds = _uiState.value.dynamicSlots.mapTo(mutableSetOf()) { it.slot.id }
+        val additionalDynamic = resolveSlotsList(plugin.slots, lastManifest.allowedEntryOrigins)
+            .dynamicSlots
+            .filter { it.slot.id !in existingIds }
+
+        if (additionalDynamic.isNotEmpty()) {
+            _uiState.update { state ->
+                state.copy(dynamicSlots = (state.dynamicSlots + additionalDynamic).toImmutableList())
+            }
+            viewModelScope.launch {
+                fetchAllDynamicSlots(additionalDynamic)
+            }
+        } else {
+            val failedPluginSlots = _uiState.value.dynamicSlots.filter {
+                it.pluginSlug.equals(plugin.slug, ignoreCase = true) && it.loadState is DynamicToneIrLoadState.Failed
+            }
+            if (failedPluginSlots.isNotEmpty()) {
+                viewModelScope.launch {
+                    fetchAllDynamicSlots(failedPluginSlots)
+                }
+            }
+        }
+    }
+
+    fun closePlugin() {
+        _uiState.update { it.copy(selectedPluginSlug = null) }
+    }
+
+    fun retryDynamicSlot(slotId: String) {
+        val target = _uiState.value.dynamicSlots.firstOrNull { it.slot.id == slotId } ?: return
+        viewModelScope.launch {
+            updateDynamicSlotState(slotId, DynamicToneIrLoadState.Loading)
+            val nextState = fetchSingleDynamicSlot(target)
+            updateDynamicSlotState(slotId, nextState)
+        }
+    }
+
+    fun executeToneAction(
+        slotId: String,
+        pluginSlug: String?,
+        actionUri: String,
+        params: Map<String, String> = emptyMap(),
+    ) {
+        viewModelScope.launch {
+            setSlotActionStatus(slotId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.executeAction(
+                endpoint = endpoint,
+                actionUri = actionUri,
+                params = params,
+                spaceSlug = defaultSpaceSlug(),
+                expectedPluginSlug = pluginSlug,
+            )
+            handleActionOutcome(slotId, outcome)
+        }
+    }
+
+    fun submitToneForm(
+        slotId: String,
+        pluginSlug: String?,
+        actionUri: String?,
+        values: Map<String, String>,
+    ) {
+        viewModelScope.launch {
+            setSlotActionStatus(slotId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.submitForm(
+                endpoint = endpoint,
+                actionUri = actionUri,
+                values = values,
+                spaceSlug = defaultSpaceSlug(),
+                expectedPluginSlug = pluginSlug,
+            )
+            handleActionOutcome(slotId, outcome)
+        }
+    }
+
+    fun decideToneApproval(
+        slotId: String,
+        pluginSlug: String?,
+        blockId: String,
+        actionUri: String?,
+        approve: Boolean,
+        note: String? = null,
+    ) {
+        viewModelScope.launch {
+            setSlotActionStatus(slotId, ToneIrActionStatus.Running)
+            val outcome = actionExecutor.decideApprovalCard(
+                endpoint = endpoint,
+                blockId = blockId,
+                actionUri = actionUri,
+                approve = approve,
+                note = note,
+                spaceSlug = defaultSpaceSlug(),
+                expectedPluginSlug = pluginSlug,
+            )
+            handleActionOutcome(slotId, outcome)
+        }
+    }
+
+    fun dismissActionStatus(slotId: String) {
+        _uiState.update { state ->
+            val updated = state.actionStatusBySlotId.toMutableMap().apply { remove(slotId) }
+            state.copy(actionStatusBySlotId = updated.toImmutableMap())
+        }
+    }
+
+    fun onOpenApprovalFromBanner(approvalId: String?) {
+        viewModelScope.launch {
+            if (!approvalId.isNullOrBlank()) {
+                _effects.send(HubEffect.OpenApprovalDetail(approvalId))
+            } else {
+                _effects.send(HubEffect.OpenApprovals)
+            }
+        }
+    }
+
+    private suspend fun handleActionOutcome(slotId: String, outcome: ToneIrActionOutcome) {
+        when (outcome) {
+            is ToneIrActionOutcome.OpenDeepLink -> {
+                setSlotActionStatus(slotId, ToneIrActionStatus.Idle)
+                _effects.send(HubEffect.OpenDeepLink(outcome.uri))
+            }
+
+            is ToneIrActionOutcome.Succeeded -> {
+                val updatedJson = outcome.updatedToneIrJson
+                if (updatedJson != null) {
+                    when (val parsed = DefaultToneIrValidator.parseAndValidate(updatedJson)) {
+                        is ToneIrParseResult.Valid -> {
+                            updateSlotDocumentInPlace(slotId, parsed.document)
+                            setSlotActionStatus(slotId, ToneIrActionStatus.Succeeded(outcome.message))
+                        }
+
+                        is ToneIrParseResult.Invalid -> {
+                            setSlotActionStatus(
+                                slotId,
+                                ToneIrActionStatus.Failed(
+                                    HumanError(
+                                        title = "此视图暂时无法展示",
+                                        message = "扩展返回的新视图未通过安全校验，已自动保护拦截。",
+                                        recoveryAction = ErrorRecoveryAction.DISMISS,
+                                        diagnostic = parsed.validation.issues.firstOrNull()?.let { "${it.code} @ ${it.path}" },
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    return
+                }
+                setSlotActionStatus(slotId, ToneIrActionStatus.Succeeded(outcome.message))
+                if (outcome.shouldRefresh) {
+                    val dynamicSlot = _uiState.value.dynamicSlots.firstOrNull { it.slot.id == slotId }
+                    if (dynamicSlot != null) {
+                        val refreshed = fetchSingleDynamicSlot(dynamicSlot)
+                        if (refreshed is DynamicToneIrLoadState.Ready) {
+                            updateDynamicSlotState(slotId, refreshed)
+                        }
+                    }
+                }
+            }
+
+            is ToneIrActionOutcome.PendingApproval -> {
+                setSlotActionStatus(
+                    slotId,
+                    ToneIrActionStatus.PendingApproval(
+                        message = outcome.message,
+                        approvalId = outcome.approvalId,
+                    ),
+                )
+                refreshPendingApprovalsCount()
+            }
+
+            is ToneIrActionOutcome.Failed -> {
+                if (outcome.error.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                    setSlotActionStatus(slotId, ToneIrActionStatus.Failed(outcome.error))
+                    _effects.send(HubEffect.SessionExpired)
+                } else {
+                    setSlotActionStatus(slotId, ToneIrActionStatus.Failed(outcome.error))
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshPendingApprovalsCount() {
+        when (val countRes = apiClient.fetchApprovalCount(endpoint, status = "pending")) {
+            is AppResult.Success -> {
+                val summary = countRes.value
+                val nextCount = if (summary.pending > 0) summary.pending else summary.count
+                val effectiveCount = maxOf(nextCount, _uiState.value.pendingApprovalsCount, 1)
+                _uiState.update { it.copy(pendingApprovalsCount = effectiveCount) }
+                _effects.send(HubEffect.PendingApprovalsCountChanged(effectiveCount))
+            }
+
+            is AppResult.Failure -> {
+                // Ensure the user can immediately reach the newly queued HITL approval even in OPC mode
+                val bumped = maxOf(_uiState.value.pendingApprovalsCount, 1)
+                _uiState.update { it.copy(pendingApprovalsCount = bumped) }
+                _effects.send(HubEffect.PendingApprovalsCountChanged(bumped))
+            }
+        }
+    }
+
+    private suspend fun fetchAllDynamicSlots(items: List<HubDynamicSlotItem>) = coroutineScope {
+        val results = items.map { item ->
+            async { item.slot.id to fetchSingleDynamicSlot(item) }
+        }.awaitAll()
+
+        val resultMap = results.toMap()
+        _uiState.update { state ->
+            state.copy(
+                dynamicSlots = state.dynamicSlots.map { current ->
+                    val nextLoad = resultMap[current.slot.id]
+                    if (nextLoad != null) current.copy(loadState = nextLoad) else current
+                }.toImmutableList(),
+            )
+        }
+    }
+
+    private suspend fun fetchSingleDynamicSlot(item: HubDynamicSlotItem): DynamicToneIrLoadState {
+        return when (
+            val rawResult = apiClient.fetchDynamicToneIrJson(
+                endpoint = endpoint,
+                toneIrEndpoint = item.toneIrEndpoint,
+                expectedPluginSlug = item.pluginSlug,
+            )
+        ) {
+            is AppResult.Success -> {
+                when (val parsed = DefaultToneIrValidator.parseAndValidate(rawResult.value)) {
+                    is ToneIrParseResult.Valid -> DynamicToneIrLoadState.Ready(parsed.document)
+                    is ToneIrParseResult.Invalid -> DynamicToneIrLoadState.Failed(
+                        HumanError(
+                            title = "此扩展视图暂时无法展示",
+                            message = "扩展返回的内容未通过安全校验，已自动切换为摘要视图。",
+                            recoveryAction = ErrorRecoveryAction.RETRY,
+                            diagnostic = parsed.validation.issues.firstOrNull()?.let { "${it.code} @ ${it.path}" },
+                        ),
+                    )
+                }
+            }
+
+            is AppResult.Failure -> DynamicToneIrLoadState.Failed(rawResult.error)
+        }
+    }
+
+    private fun updateDynamicSlotState(slotId: String, loadState: DynamicToneIrLoadState) {
+        _uiState.update { state ->
+            state.copy(
+                dynamicSlots = state.dynamicSlots.map { item ->
+                    if (item.slot.id == slotId) item.copy(loadState = loadState) else item
+                }.toImmutableList(),
+            )
+        }
+    }
+
+    private fun updateSlotDocumentInPlace(
+        slotId: String,
+        document: com.fdbase.mobile.core.model.ToneIrDocument,
+    ) {
+        _uiState.update { state ->
+            state.copy(
+                dynamicSlots = state.dynamicSlots.map { item ->
+                    if (item.slot.id == slotId) {
+                        item.copy(loadState = DynamicToneIrLoadState.Ready(document))
+                    } else {
+                        item
+                    }
+                }.toImmutableList(),
+                nativeWidgets = state.nativeWidgets.map { widget ->
+                    if (widget.slot.id == slotId) {
+                        widget.copy(document = document)
+                    } else {
+                        widget
+                    }
+                }.toImmutableList(),
+            )
+        }
+    }
+
+    private fun setSlotActionStatus(slotId: String, status: ToneIrActionStatus) {
+        _uiState.update { state ->
+            val updated = state.actionStatusBySlotId.toMutableMap()
+            if (status == ToneIrActionStatus.Idle) {
+                updated.remove(slotId)
+            } else {
+                updated[slotId] = status
+            }
+            state.copy(actionStatusBySlotId = updated.toImmutableMap())
+        }
+    }
+
+    private fun defaultSpaceSlug(): String? =
+        _uiState.value.spaces.firstOrNull()?.slug?.takeIf { it.isNotBlank() }
 
     private suspend fun fetchConversationsIfAvailable(): Pair<HubChatAvailability, List<com.fdbase.mobile.core.model.ConversationSummary>> {
         return when (val conversationsResult = apiClient.listConversations(endpoint, limit = 30)) {
@@ -140,7 +477,7 @@ class HubViewModel(
         }
     }
 
-    private suspend fun loadOfflineFallback(networkError: com.fdbase.mobile.core.common.HumanError) {
+    private suspend fun loadOfflineFallback(networkError: HumanError) {
         val cachedConversations = offlineCacheStore.readConversations(endpoint.serverId)
         val cachedSpaces = offlineCacheStore.readSpaces(endpoint.serverId)
         val cachedApprovals = offlineCacheStore.readApprovals(endpoint.serverId)
@@ -152,12 +489,20 @@ class HubViewModel(
             ?: cachedBrand?.brandName?.takeIf { it.isNotBlank() }
             ?: _uiState.value.workspaceName.ifBlank { fallbackWorkspaceName }
 
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val degradedDynamic = state.dynamicSlots.map { item ->
+                if (item.loadState is DynamicToneIrLoadState.Loading) {
+                    item.copy(loadState = DynamicToneIrLoadState.Failed(networkError))
+                } else {
+                    item
+                }
+            }
+            state.copy(
                 workspaceName = resolvedWorkspace,
                 pendingApprovalsCount = pendingCount,
                 conversations = cachedConversations.toImmutableList(),
                 spaces = cachedSpaces.toImmutableList(),
+                dynamicSlots = degradedDynamic.toImmutableList(),
                 isLoading = false,
                 isOffline = true,
                 error = if (hasCachedData) null else networkError,
@@ -252,36 +597,80 @@ class HubViewModel(
         }
     }
 
-    private fun resolveHubManifestSlots(
-        manifest: UiManifest,
-    ): Pair<List<HubNativeWidgetItem>, List<HubFallbackCardItem>> {
-        val widgets = mutableListOf<HubNativeWidgetItem>()
-        val fallbacks = mutableListOf<HubFallbackCardItem>()
+    private data class ResolvedHubSlots(
+        val nativeWidgets: List<HubNativeWidgetItem>,
+        val dynamicSlots: List<HubDynamicSlotItem>,
+        val fallbackCards: List<HubFallbackCardItem>,
+    )
+
+    private fun resolveHubManifestSlots(manifest: UiManifest): ResolvedHubSlots {
         val sortedSlots = manifest.slots
             .filter { it.slot in HUB_SLOTS }
             .sortedBy { it.order }
+        return resolveSlotsList(sortedSlots, manifest.allowedEntryOrigins)
+    }
 
-        for (slot in sortedSlots) {
-            when (val decision = UiManifestMobileResolver.resolve(slot, manifest.allowedEntryOrigins)) {
+    private fun resolveSlotsList(
+        slots: List<UiManifestSlot>,
+        allowedEntryOrigins: List<String>,
+    ): ResolvedHubSlots {
+        val widgets = mutableListOf<HubNativeWidgetItem>()
+        val dynamic = mutableListOf<HubDynamicSlotItem>()
+        val fallbacks = mutableListOf<HubFallbackCardItem>()
+
+        for (slot in slots) {
+            when (val decision = UiManifestMobileResolver.resolve(slot, allowedEntryOrigins)) {
                 is UiManifestSlotDecision.RenderNativeL1 -> {
                     widgets.add(HubNativeWidgetItem(slot = decision.slot, document = decision.document))
                 }
 
-                is UiManifestSlotDecision.RenderSummaryCard -> {
-                    fallbacks.add(
-                        HubFallbackCardItem(
+                is UiManifestSlotDecision.RenderDynamicL1 -> {
+                    dynamic.add(
+                        HubDynamicSlotItem(
                             slot = decision.slot,
+                            toneIrEndpoint = decision.toneIrEndpoint,
+                            pluginSlug = decision.pluginSlug,
                             fallback = decision.fallback,
                             safeEntryUrl = decision.safeEntryUrl,
+                            loadState = DynamicToneIrLoadState.Loading,
                         ),
                     )
+                }
+
+                is UiManifestSlotDecision.RenderSummaryCard -> {
+                    val liveEndpoint = decision.toneIrEndpoint
+                    val liveSlug = decision.pluginSlug
+                    if (!liveEndpoint.isNullOrBlank() && !liveSlug.isNullOrBlank()) {
+                        dynamic.add(
+                            HubDynamicSlotItem(
+                                slot = decision.slot,
+                                toneIrEndpoint = liveEndpoint,
+                                pluginSlug = liveSlug,
+                                fallback = decision.fallback,
+                                safeEntryUrl = decision.safeEntryUrl,
+                                loadState = DynamicToneIrLoadState.Loading,
+                            ),
+                        )
+                    } else {
+                        fallbacks.add(
+                            HubFallbackCardItem(
+                                slot = decision.slot,
+                                fallback = decision.fallback,
+                                safeEntryUrl = decision.safeEntryUrl,
+                            ),
+                        )
+                    }
                 }
 
                 UiManifestSlotDecision.HideSlot,
                 is UiManifestSlotDecision.Rejected -> Unit
             }
         }
-        return widgets to fallbacks
+        return ResolvedHubSlots(
+            nativeWidgets = widgets,
+            dynamicSlots = dynamic,
+            fallbackCards = fallbacks,
+        )
     }
 
     companion object {

@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,10 +34,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.fdbase.mobile.core.model.BrandConfig
 import com.fdbase.mobile.core.model.ConversationSummary
+import com.fdbase.mobile.core.model.DynamicPluginEntry
 import com.fdbase.mobile.core.tone.ToneBadge
+import com.fdbase.mobile.core.tone.ToneBottomSheet
 import com.fdbase.mobile.core.tone.ToneButton
 import com.fdbase.mobile.core.tone.ToneButtonVariant
 import com.fdbase.mobile.core.tone.ToneCard
+import com.fdbase.mobile.core.tone.ToneChip
 import com.fdbase.mobile.core.tone.ToneEmptyState
 import com.fdbase.mobile.core.tone.ToneIconButton
 import com.fdbase.mobile.core.tone.ToneInlineBanner
@@ -43,7 +50,10 @@ import com.fdbase.mobile.core.tone.ToneText
 import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.tone.ToneTopBar
 import com.fdbase.mobile.core.tone.tabularNums
+import com.fdbase.mobile.core.toneir.DynamicToneIrSlotCard
 import com.fdbase.mobile.core.toneir.ToneHumanErrorView
+import com.fdbase.mobile.core.toneir.ToneIrActionStatus
+import com.fdbase.mobile.core.toneir.ToneIrActionStatusBanner
 import com.fdbase.mobile.core.toneir.ToneIrCallbacks
 import com.fdbase.mobile.core.toneir.ToneIrDocumentRenderer
 import com.fdbase.mobile.core.toneir.UiManifestSlotFallbackCard
@@ -60,6 +70,9 @@ fun HubRoute(
     onPendingApprovalsCountChanged: (Int) -> Unit,
     onSessionExpired: () -> Unit,
     modifier: Modifier = Modifier,
+    onOrgModeChanged: (String?) -> Unit = {},
+    onOpenApprovalDetail: (String) -> Unit = { onOpenApprovals() },
+    initialPluginSlug: String? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -68,16 +81,24 @@ fun HubRoute(
         viewModel.load()
     }
 
+    LaunchedEffect(initialPluginSlug, state.installedPlugins) {
+        if (!initialPluginSlug.isNullOrBlank() && state.installedPlugins.isNotEmpty()) {
+            viewModel.openPlugin(initialPluginSlug)
+        }
+    }
+
     LaunchedEffect(viewModel, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             viewModel.effects.collect { effect ->
                 when (effect) {
                     is HubEffect.OpenConversation -> onOpenConversation(effect.conversationId)
                     HubEffect.OpenApprovals -> onOpenApprovals()
+                    is HubEffect.OpenApprovalDetail -> onOpenApprovalDetail(effect.approvalId)
                     is HubEffect.OpenSpace -> onOpenSpace(effect.slug)
                     is HubEffect.OpenExternalUrl -> onOpenExternalUrl(effect.url)
                     is HubEffect.OpenDeepLink -> onOpenDeepLink(effect.uri)
                     is HubEffect.BrandUpdated -> onBrandUpdated(effect.brand)
+                    is HubEffect.OrgModeChanged -> onOrgModeChanged(effect.mode)
                     is HubEffect.PendingApprovalsCountChanged -> onPendingApprovalsCountChanged(effect.count)
                     HubEffect.SessionExpired -> onSessionExpired()
                 }
@@ -91,12 +112,21 @@ fun HubRoute(
         onCreateConversation = { viewModel.createNewConversation() },
         onConversationClick = viewModel::onConversationClicked,
         onApprovalsClick = viewModel::onApprovalsClicked,
+        onOpenApprovalBanner = viewModel::onOpenApprovalFromBanner,
         onOpenExternalUrl = viewModel::onOpenExternalUrl,
         onOpenDeepLink = viewModel::onOpenDeepLink,
+        onOpenPlugin = viewModel::openPlugin,
+        onClosePlugin = viewModel::closePlugin,
+        onRetryDynamicSlot = viewModel::retryDynamicSlot,
+        onExecuteToneAction = viewModel::executeToneAction,
+        onSubmitToneForm = viewModel::submitToneForm,
+        onDecideToneApproval = viewModel::decideToneApproval,
+        onDismissActionStatus = viewModel::dismissActionStatus,
         modifier = modifier,
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HubScreen(
     state: HubUiState,
@@ -107,9 +137,33 @@ fun HubScreen(
     onOpenExternalUrl: (String) -> Unit,
     onOpenDeepLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenApprovalBanner: (String?) -> Unit = { onApprovalsClick() },
+    onOpenPlugin: (String) -> Unit = {},
+    onClosePlugin: () -> Unit = {},
+    onRetryDynamicSlot: (String) -> Unit = {},
+    onExecuteToneAction: (slotId: String, pluginSlug: String?, actionUri: String, params: Map<String, String>) -> Unit = { _, _, _, _ -> },
+    onSubmitToneForm: (slotId: String, pluginSlug: String?, actionUri: String?, values: Map<String, String>) -> Unit = { _, _, _, _ -> },
+    onDecideToneApproval: (slotId: String, pluginSlug: String?, blockId: String, actionUri: String?, approve: Boolean, note: String?) -> Unit = { _, _, _, _, _, _ -> },
+    onDismissActionStatus: (String) -> Unit = {},
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
+
+    fun callbacksFor(slotId: String, pluginSlug: String?): ToneIrCallbacks = ToneIrCallbacks(
+        onAction = { actionUri, params ->
+            onExecuteToneAction(slotId, pluginSlug, actionUri, params)
+        },
+        onApprove = { blockId, actionUri, note ->
+            onDecideToneApproval(slotId, pluginSlug, blockId, actionUri, true, note)
+        },
+        onReject = { blockId, actionUri, note ->
+            onDecideToneApproval(slotId, pluginSlug, blockId, actionUri, false, note)
+        },
+        onFormSubmit = { _, actionUri, values ->
+            onSubmitToneForm(slotId, pluginSlug, actionUri, values)
+        },
+        onOpenDeepLink = onOpenDeepLink,
+    )
 
     Column(
         modifier = modifier
@@ -182,78 +236,152 @@ fun HubScreen(
                 item(key = "chat_unavailable_banner", contentType = "banner") {
                     ToneInlineBanner(
                         title = "协作对话未在此工作区启用",
-                        message = "当前工作区未安装协作对话组件，您仍可正常处理审批、查阅空间与使用工作台。",
+                        message = "当前工作区未安装协作对话组件，您仍可正常使用已安装的扩展、空间与工作台。",
                         tone = ToneSemanticTone.Neutral,
                         modifier = Modifier.semantics { testTag = "hub_chat_unavailable_banner" },
                     )
                 }
             }
 
-            // Pending approvals summary card
-            item(key = "approvals_summary", contentType = "approvals_summary") {
-                ToneCard(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = spacing.minTouchTarget)
-                        .semantics(mergeDescendants = true) { testTag = "hub_approvals_card" }
-                        .clickable(role = Role.Button, onClick = onApprovalsClick),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+            // Pending approvals summary card (silenced in personal OPC mode when pending == 0)
+            if (state.showApprovalsSummary) {
+                item(key = "approvals_summary", contentType = "approvals_summary") {
+                    ToneCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = spacing.minTouchTarget)
+                            .semantics(mergeDescendants = true) { testTag = "hub_approvals_card" }
+                            .clickable(role = Role.Button, onClick = onApprovalsClick),
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(spacing.space1),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            ToneText(
-                                text = "待审批事项",
-                                color = colors.ink,
-                                style = ToneTheme.typography.lg,
-                            )
-                            ToneText(
-                                text = if (state.pendingApprovalsCount > 0) {
-                                    "有需要您确认的操作请求"
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(spacing.space1),
+                            ) {
+                                ToneText(
+                                    text = "待审批事项",
+                                    color = colors.ink,
+                                    style = ToneTheme.typography.lg,
+                                )
+                                ToneText(
+                                    text = if (state.pendingApprovalsCount > 0) {
+                                        "有需要您确认的操作请求"
+                                    } else {
+                                        "当前暂无待处理审批"
+                                    },
+                                    color = colors.inkMuted,
+                                    style = ToneTheme.typography.caption,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(spacing.space3))
+                            ToneBadge(
+                                label = state.pendingApprovalsCount.toString(),
+                                tone = if (state.pendingApprovalsCount > 0) {
+                                    ToneSemanticTone.Warning
                                 } else {
-                                    "当前暂无待处理审批"
+                                    ToneSemanticTone.Neutral
                                 },
-                                color = colors.inkMuted,
-                                style = ToneTheme.typography.caption,
+                                tabular = true,
                             )
                         }
-                        Spacer(modifier = Modifier.width(spacing.space3))
-                        ToneBadge(
-                            label = state.pendingApprovalsCount.toString(),
-                            tone = if (state.pendingApprovalsCount > 0) {
-                                ToneSemanticTone.Warning
-                            } else {
-                                ToneSemanticTone.Neutral
-                            },
-                            tabular = true,
-                        )
                     }
                 }
             }
 
-            // Native L1 Tone IR workspace widgets
+            // Dynamically discovered installed external plugins ("应用与扩展")
+            if (state.installedPlugins.isNotEmpty()) {
+                item(key = "installed_plugins_section", contentType = "plugins_section") {
+                    ToneCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { testTag = "hub_plugins_section" },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ToneText(
+                                text = "应用与扩展",
+                                color = colors.ink,
+                                style = ToneTheme.typography.lg,
+                            )
+                            ToneBadge(
+                                label = "${state.installedPlugins.size}",
+                                tone = ToneSemanticTone.Neutral,
+                                tabular = true,
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(spacing.space3))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                            verticalArrangement = Arrangement.spacedBy(spacing.space2),
+                        ) {
+                            state.installedPlugins.forEach { plugin ->
+                                ToneChip(
+                                    label = plugin.displayTitle(preferZh = true),
+                                    selected = state.selectedPluginSlug.equals(plugin.slug, ignoreCase = true),
+                                    onClick = { onOpenPlugin(plugin.slug) },
+                                    modifier = Modifier.semantics { testTag = "hub_plugin_${plugin.slug}" },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Native L1 Tone IR workspace widgets (static embedded)
             if (state.nativeWidgets.isNotEmpty()) {
                 items(
                     items = state.nativeWidgets,
                     key = { "l1_${it.slot.id}" },
                     contentType = { "l1_widget" },
                 ) { widget ->
-                    ToneIrDocumentRenderer(
-                        document = widget.document,
-                        callbacks = ToneIrCallbacks(
-                            onOpenDeepLink = onOpenDeepLink,
-                        ),
-                        onRetry = onRefresh,
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing.space2)) {
+                        ToneIrDocumentRenderer(
+                            document = widget.document,
+                            callbacks = callbacksFor(widget.slot.id, widget.slot.extension),
+                            onRetry = onRefresh,
+                        )
+                        val actionStatus = state.actionStatusBySlotId[widget.slot.id] ?: ToneIrActionStatus.Idle
+                        if (actionStatus != ToneIrActionStatus.Idle) {
+                            ToneIrActionStatusBanner(
+                                status = actionStatus,
+                                onOpenApproval = onOpenApprovalBanner,
+                                onDismiss = { onDismissActionStatus(widget.slot.id) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Dynamic Tone IR slots (live-fetched from tone_ir_endpoint with offline summary-card fallback)
+            if (state.dynamicSlots.isNotEmpty()) {
+                items(
+                    items = state.dynamicSlots,
+                    key = { "dyn_${it.slot.id}" },
+                    contentType = { "dynamic_tone_slot" },
+                ) { item ->
+                    DynamicToneIrSlotCard(
+                        slot = item.slot,
+                        loadState = item.loadState,
+                        fallback = item.fallback,
+                        safeEntryUrl = item.safeEntryUrl,
+                        onRetry = { onRetryDynamicSlot(item.slot.id) },
+                        onOpenExternalUrl = onOpenExternalUrl,
+                        callbacks = callbacksFor(item.slot.id, item.pluginSlug),
+                        actionStatus = state.actionStatusBySlotId[item.slot.id] ?: ToneIrActionStatus.Idle,
+                        onOpenApproval = onOpenApprovalBanner,
+                        onDismissActionStatus = { onDismissActionStatus(item.slot.id) },
                     )
                 }
             }
 
-            // Desktop-only ui-manifest fallback summary cards
+            // Desktop-only ui-manifest fallback summary cards (without tone_ir_endpoint)
             if (state.fallbackCards.isNotEmpty()) {
                 items(
                     items = state.fallbackCards,
@@ -304,6 +432,99 @@ fun HubScreen(
             item(key = "bottom_spacer", contentType = "spacer") {
                 Spacer(modifier = Modifier.height(spacing.space4))
             }
+        }
+    }
+
+    // Native plugin detail sheet showing live Tone IR / fallback summary cards for the chosen external plugin
+    val activePlugin = state.selectedPlugin
+    ToneBottomSheet(
+        visible = activePlugin != null,
+        onDismissRequest = onClosePlugin,
+        title = activePlugin?.displayTitle(preferZh = true).orEmpty(),
+    ) {
+        if (activePlugin != null) {
+            PluginDetailSheetContent(
+                plugin = activePlugin,
+                state = state,
+                callbacksFor = ::callbacksFor,
+                onRetryDynamicSlot = onRetryDynamicSlot,
+                onOpenExternalUrl = onOpenExternalUrl,
+                onOpenApprovalBanner = onOpenApprovalBanner,
+                onDismissActionStatus = onDismissActionStatus,
+                onRefresh = onRefresh,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PluginDetailSheetContent(
+    plugin: DynamicPluginEntry,
+    state: HubUiState,
+    callbacksFor: (slotId: String, pluginSlug: String?) -> ToneIrCallbacks,
+    onRetryDynamicSlot: (String) -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
+    onOpenApprovalBanner: (String?) -> Unit,
+    onDismissActionStatus: (String) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val spacing = ToneTheme.spacing
+    val pluginSlotIds = plugin.slots.mapTo(mutableSetOf()) { it.id }
+    val matchingNative = state.nativeWidgets.filter { it.slot.id in pluginSlotIds }
+    val matchingDynamic = state.dynamicSlots.filter { it.slot.id in pluginSlotIds }
+    val matchingFallback = state.fallbackCards.filter { it.slot.id in pluginSlotIds }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(spacing.space3),
+    ) {
+        matchingNative.forEach { widget ->
+            ToneIrDocumentRenderer(
+                document = widget.document,
+                callbacks = callbacksFor(widget.slot.id, plugin.slug),
+                onRetry = onRefresh,
+            )
+            val actionStatus = state.actionStatusBySlotId[widget.slot.id] ?: ToneIrActionStatus.Idle
+            if (actionStatus != ToneIrActionStatus.Idle) {
+                ToneIrActionStatusBanner(
+                    status = actionStatus,
+                    onOpenApproval = onOpenApprovalBanner,
+                    onDismiss = { onDismissActionStatus(widget.slot.id) },
+                )
+            }
+        }
+
+        matchingDynamic.forEach { item ->
+            DynamicToneIrSlotCard(
+                slot = item.slot,
+                loadState = item.loadState,
+                fallback = item.fallback,
+                safeEntryUrl = item.safeEntryUrl,
+                onRetry = { onRetryDynamicSlot(item.slot.id) },
+                onOpenExternalUrl = onOpenExternalUrl,
+                callbacks = callbacksFor(item.slot.id, item.pluginSlug),
+                actionStatus = state.actionStatusBySlotId[item.slot.id] ?: ToneIrActionStatus.Idle,
+                onOpenApproval = onOpenApprovalBanner,
+                onDismissActionStatus = { onDismissActionStatus(item.slot.id) },
+            )
+        }
+
+        matchingFallback.forEach { card ->
+            UiManifestSlotFallbackCard(
+                slot = card.slot,
+                fallback = card.fallback,
+                safeEntryUrl = card.safeEntryUrl,
+                onOpenExternalUrl = onOpenExternalUrl,
+            )
+        }
+
+        if (matchingNative.isEmpty() && matchingDynamic.isEmpty() && matchingFallback.isEmpty()) {
+            ToneEmptyState(
+                title = "暂无可展示的移动端视图",
+                description = "该扩展当前未提供移动端实时卡片，请在桌面端或浏览器中查看完整界面。",
+            )
         }
     }
 }

@@ -39,6 +39,7 @@ import com.fdbase.mobile.core.network.CreateAgentRunRequest
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.DecideApprovalResponse
 import com.fdbase.mobile.core.network.DesktopExchangeRequest
+import com.fdbase.mobile.core.network.ExecuteOntologyActionRequest
 import com.fdbase.mobile.core.network.FdbHttpClientFactory
 import com.fdbase.mobile.core.network.FdbSseClient
 import com.fdbase.mobile.core.network.FdbaseApiClient
@@ -49,6 +50,7 @@ import com.fdbase.mobile.core.network.LoginResponse
 import com.fdbase.mobile.core.network.MutableAppForegroundState
 import com.fdbase.mobile.core.network.OkHttpCaptureSessionSyncClient
 import com.fdbase.mobile.core.network.OkHttpFdbaseApiClient
+import com.fdbase.mobile.core.network.OntologyActionExecuteResponse
 import com.fdbase.mobile.core.network.PairCodeRedeemRequest
 import com.fdbase.mobile.core.network.PairCodeRedeemResponse
 import com.fdbase.mobile.core.network.SendMessageRequest
@@ -502,5 +504,22 @@ private class HostRoutingFdbaseApiClient(
             bodyJson = bodyJson,
             idempotencyKey = idempotencyKey,
             extraHeaders = extraHeaders,
+        )
+
+    override suspend fun executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        request: ExecuteOntologyActionRequest,
+        idempotencyKey: String?,
+    ): AppResult<OntologyActionExecuteResponse> =
+        clientFor(endpoint.baseUrl).executeOntologyAction(
+            endpoint = endpoint,
+            spaceSlug = spaceSlug,
+            namespace = namespace,
+            actionType = actionType,
+            request = request,
+            idempotencyKey = idempotencyKey,
         )
 }

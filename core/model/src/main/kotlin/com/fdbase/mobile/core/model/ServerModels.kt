@@ -122,7 +122,16 @@ data class OrgSummary(
     val id: String,
     val name: String,
     val slug: String = "",
-)
+    val mode: String? = null,
+) {
+    val isPersonalMode: Boolean
+        get() = mode?.trim()?.equals(ORG_MODE_OPC, ignoreCase = true) == true
+
+    companion object {
+        const val ORG_MODE_OPC: String = "opc"
+        const val ORG_MODE_ENTERPRISE: String = "enterprise"
+    }
+}
 
 @Serializable
 data class AuthSession(

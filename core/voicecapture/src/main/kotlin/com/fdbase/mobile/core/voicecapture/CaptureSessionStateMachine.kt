@@ -114,6 +114,26 @@ class CaptureSessionStateMachine(
         true
     }
 
+    /**
+     * Unconditionally resets the state machine back to `IDLE` during emergency abort
+     * (e.g., user logout, session revocation, or server switch) so no late PCM frames
+     * can be accepted after capture teardown.
+     */
+    fun forceResetToIdle(reason: String = "aborted") = synchronized(lock) {
+        val current = _snapshot.value
+        _snapshot.value = CaptureSessionSnapshot()
+        if (current.state != CaptureSessionState.IDLE) {
+            _transitions.add(
+                CaptureTransitionRecord(
+                    from = current.state,
+                    to = CaptureSessionState.IDLE,
+                    timestampMs = clockMs(),
+                    reason = reason,
+                ),
+            )
+        }
+    }
+
     companion object {
         fun isLegalTransition(from: CaptureSessionState, to: CaptureSessionState): Boolean =
             when (from) {

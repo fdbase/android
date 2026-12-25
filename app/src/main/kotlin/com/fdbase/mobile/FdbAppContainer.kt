@@ -144,6 +144,7 @@ class FdbAppContainer(
     private val apiClientsByHost = ConcurrentHashMap<String, OkHttpFdbaseApiClient>()
     private val sseClientsByHost = ConcurrentHashMap<String, FdbSseClient>()
     private val captureSyncClientsByHost = ConcurrentHashMap<String, OkHttpCaptureSessionSyncClient>()
+    private val voiceCaptureEnginesByServer = ConcurrentHashMap<String, VoiceCaptureEngine>()
 
     fun registerSpkiPin(host: String, pin: String, replace: Boolean = false) {
         val cleanHost = host.trim().lowercase()
@@ -193,15 +194,38 @@ class FdbAppContainer(
         }
     }
 
-    fun createVoiceCaptureEngine(baseUrl: String): VoiceCaptureEngine = VoiceCaptureEngine(
-        storageRootDir = File(appContext.filesDir, "voice-capture"),
-        foregroundController = AndroidMicrophoneForegroundController(appContext),
-        audioFocusController = AndroidAudioFocusController(appContext),
-        audioRouteMonitor = AndroidAudioRouteMonitor(appContext),
-        hardwareEffectsController = AndroidHardwareAudioEffectsController(),
-        audioInputSource = AndroidAudioRecordInputSource(),
-        syncClient = captureSessionSyncClient(baseUrl),
-    )
+    fun voiceCaptureStorageDir(serverId: String): File =
+        VoiceCaptureEngine.serverStorageDir(File(appContext.filesDir, "voice-capture"), serverId)
+
+    fun voiceCaptureEngine(serverId: String, baseUrl: String): VoiceCaptureEngine =
+        voiceCaptureEnginesByServer.computeIfAbsent(serverId) {
+            VoiceCaptureEngine(
+                storageRootDir = voiceCaptureStorageDir(serverId),
+                foregroundController = AndroidMicrophoneForegroundController(appContext),
+                audioFocusController = AndroidAudioFocusController(appContext),
+                audioRouteMonitor = AndroidAudioRouteMonitor(appContext),
+                hardwareEffectsController = AndroidHardwareAudioEffectsController(),
+                audioInputSource = AndroidAudioRecordInputSource(),
+                syncClient = captureSessionSyncClient(baseUrl),
+            )
+        }
+
+    fun createVoiceCaptureEngine(baseUrl: String, serverId: String = DEFAULT_HOST_KEY): VoiceCaptureEngine =
+        voiceCaptureEngine(serverId = serverId, baseUrl = baseUrl)
+
+    fun abortActiveVoiceCapture(serverId: String, reason: String = "server_switched") {
+        voiceCaptureEnginesByServer[serverId]?.abortCapture(reason)
+    }
+
+    fun abortAndPurgeVoiceCapture(serverId: String, reason: String = "logout") {
+        voiceCaptureEnginesByServer.remove(serverId)?.abortAndPurgeStorage(reason)
+        val serverDir = voiceCaptureStorageDir(serverId)
+        runCatching {
+            if (serverDir.exists()) {
+                serverDir.deleteRecursively()
+            }
+        }
+    }
 
     private fun httpClientForBaseUrl(baseUrl: String): OkHttpClient {
         val host = extractHost(baseUrl) ?: return baseHttpClient

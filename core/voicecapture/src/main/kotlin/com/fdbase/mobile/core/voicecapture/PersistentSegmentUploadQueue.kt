@@ -163,6 +163,7 @@ class PersistentSegmentUploadQueue(
                         uploaded++
                     }
                     removeById(item.localId)
+                    deleteSegmentFileSafely(item.filePath)
                 }
                 is AppResult.Failure -> {
                     failed++
@@ -196,6 +197,39 @@ class PersistentSegmentUploadQueue(
         val shift = minOf(attempt - 1, 16)
         val raw = baseBackoffMs shl shift
         return minOf(raw, maxBackoffMs)
+    }
+
+    /**
+     * Clears all pending entries, removes the persisted queue manifest, and deletes all
+     * referenced local WAV files on disk (used on logout / session invalidation purge).
+     */
+    fun clearAllAndDeleteFiles() = synchronized(lock) {
+        val filePaths = entries.map { it.filePath }
+        entries.clear()
+        for (path in filePaths) {
+            deleteSegmentFileSafely(path)
+        }
+        runCatching {
+            if (manifestFile.exists()) {
+                manifestFile.delete()
+            }
+            queueDir.listFiles()?.forEach { child ->
+                if (child.name.endsWith(".tmp")) {
+                    child.delete()
+                }
+            }
+        }
+    }
+
+    private fun deleteSegmentFileSafely(filePath: String) {
+        val trimmed = filePath.trim()
+        if (trimmed.isEmpty()) return
+        runCatching {
+            val file = File(trimmed)
+            if (file.isFile) {
+                file.delete()
+            }
+        }
     }
 
     private fun removeById(localId: String) = synchronized(lock) {

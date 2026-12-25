@@ -393,7 +393,7 @@ class VoiceCaptureEngine(
     suspend fun finalizeCapture(
         endpoint: ServerEndpoint? = activeEndpoint,
         title: String? = activeTitle,
-        consentAck: Boolean = true,
+        consentAck: Boolean = false,
     ): VoiceCaptureFinalizeOutcome {
         val snap = stateMachine.snapshot.value
         val localSessionId = snap.localSessionId ?: "unknown"
@@ -667,7 +667,52 @@ class VoiceCaptureEngine(
         }
     }
 
+    /**
+     * Immediately aborts any active recording without sealing or uploading tail audio,
+     * transitioning cleanly back to `IDLE` so late PCM frames are ignored.
+     */
+    fun abortCapture(reason: String = "aborted") {
+        audioInputSource.stop()
+        hardwareEffectsController.release()
+        audioRouteMonitor.stopMonitoring()
+        phoneCallObserver.stopObserving()
+        audioFocusController.abandonFocus()
+        foregroundController.stopForegroundCapture()
+        activeWriter = null
+        activeEndpoint = null
+        activeSpaceId = null
+        activeSpaceSlug = null
+        activeTitle = null
+        inPhoneCall = false
+        vad.reset()
+        stateMachine.forceResetToIdle(reason)
+    }
+
+    /**
+     * Aborts any active recording first (stopping the mic before touching disk) and then
+     * physically wipes the offline upload queue and all local WAV files under `storageRootDir`.
+     */
+    fun abortAndPurgeStorage(reason: String = "logout_purge") {
+        abortCapture(reason)
+        uploadQueue.clearAllAndDeleteFiles()
+        runCatching {
+            if (storageRootDir.exists()) {
+                storageRootDir.deleteRecursively()
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "VoiceCaptureEngine"
+        private val SAFE_SERVER_ID_CHARS = Regex("[^A-Za-z0-9_-]")
+
+        /**
+         * Resolves a physically isolated per-server voice capture root directory under `baseDir`.
+         */
+        fun serverStorageDir(baseDir: File, serverId: String): File {
+            val cleaned = serverId.trim().replace(SAFE_SERVER_ID_CHARS, "_")
+            val folder = if (cleaned.isEmpty()) "default" else cleaned
+            return File(baseDir, folder)
+        }
     }
 }

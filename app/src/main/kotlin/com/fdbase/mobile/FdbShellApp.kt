@@ -241,6 +241,10 @@ fun FdbShellApp(
             else -> {
                 val transitionAfterServerSignOut: suspend (ServerProfile, Boolean) -> Unit = { endedServer, clearSpkiPins ->
                     val nextActive = withContext(container.dispatchers.io) {
+                        container.abortAndPurgeVoiceCapture(
+                            serverId = endedServer.id,
+                            reason = if (clearSpkiPins) "logout" else "session_expired",
+                        )
                         if (clearSpkiPins) {
                             container.clearSpkiPinsForBaseUrl(endedServer.baseUrl)
                         }
@@ -299,6 +303,9 @@ fun FdbShellApp(
                     onSwitchServer = { switched ->
                         scope.launch {
                             val nextBrand = withContext(container.dispatchers.io) {
+                                if (switched.id != server.id) {
+                                    container.abortActiveVoiceCapture(server.id, reason = "server_switched")
+                                }
                                 container.hydrateSpkiPinsForServer(switched.id, switched.baseUrl)
                                 container.offlineCacheStore.readBrand(switched.id)
                             }
@@ -313,6 +320,7 @@ fun FdbShellApp(
                     onSessionExpired = {
                         scope.launch {
                             withContext(container.dispatchers.io) {
+                                container.abortAndPurgeVoiceCapture(server.id, reason = "session_expired")
                                 val existing = container.credentialVault.readCredentials(server.id)
                                 if (existing != null && existing.spkiPins.isNotEmpty()) {
                                     container.credentialVault.saveCredentials(

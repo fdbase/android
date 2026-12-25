@@ -85,12 +85,15 @@ class VoiceCaptureViewModel(
         engine.resumeFromInterruption()
     }
 
-    fun finalizeRecording(title: String? = null) {
+    fun finalizeRecording(
+        title: String? = null,
+        consentAck: Boolean = false,
+    ) {
         scope.launch {
             val outcome = engine.finalizeCapture(
                 endpoint = endpoint,
                 title = title,
-                consentAck = true,
+                consentAck = consentAck,
             )
             _uiState.update { current ->
                 current.copy(

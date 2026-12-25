@@ -29,6 +29,7 @@ dependencies {
     implementation(projects.core.network)
     implementation(projects.core.database)
     implementation(projects.core.diagnostics)
+    implementation(projects.core.voicecapture)
 
     implementation(projects.feature.onboarding)
     implementation(projects.feature.hub)
@@ -36,6 +37,7 @@ dependencies {
     implementation(projects.feature.approvals)
     implementation(projects.feature.spaces)
     implementation(projects.feature.settings)
+    implementation(projects.feature.voicecapture)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.core.splashscreen)

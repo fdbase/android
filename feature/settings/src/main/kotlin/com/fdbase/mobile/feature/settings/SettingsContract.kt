@@ -2,6 +2,7 @@ package com.fdbase.mobile.feature.settings
 
 import androidx.compose.runtime.Immutable
 import com.fdbase.mobile.core.common.HumanError
+import com.fdbase.mobile.core.diagnostics.FeedbackCategory
 import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.ThemeMode
 import com.fdbase.mobile.core.network.ActiveAuthSession
@@ -20,6 +21,15 @@ data class SettingsUiState(
     val serverVersion: String = "",
     val apiVersion: String = "v1",
     val diagnosticSummary: String = "",
+    val crashReportingEnabled: Boolean = true,
+    val telemetryEnabled: Boolean = true,
+    val installIdPreview: String = "",
+    val feedbackCategory: FeedbackCategory = FeedbackCategory.BUG,
+    val feedbackDescription: String = "",
+    val feedbackContact: String = "",
+    val feedbackIncludeDiagnostics: Boolean = true,
+    val isSubmittingFeedback: Boolean = false,
+    val lastFeedbackTicketCode: String? = null,
     val feedbackMessage: String? = null,
     val error: HumanError? = null,
 )

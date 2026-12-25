@@ -1,6 +1,7 @@
 package com.fdbase.mobile
 
 import android.content.Context
+import android.os.Build
 import android.content.pm.ApplicationInfo
 import com.fdbase.mobile.core.common.AppDispatchers
 import com.fdbase.mobile.core.common.AppResult
@@ -8,6 +9,10 @@ import com.fdbase.mobile.core.common.DefaultAppDispatchers
 import com.fdbase.mobile.core.database.FdbaseDatabase
 import com.fdbase.mobile.core.database.OfflineCacheStore
 import com.fdbase.mobile.core.database.RoomOfflineCacheStore
+import com.fdbase.mobile.core.diagnostics.DiagnosticsClient
+import com.fdbase.mobile.core.diagnostics.DiagnosticsPreferences
+import com.fdbase.mobile.core.diagnostics.DiagnosticsService
+import com.fdbase.mobile.core.diagnostics.FDBCrashHandler
 import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalItem
 import com.fdbase.mobile.core.model.ApprovalTimelineEntry
@@ -92,6 +97,33 @@ class FdbAppContainer(
 
     val themePreferenceStore: ThemePreferenceStore by lazy {
         DataStoreThemePreferenceStore(appContext)
+    }
+
+    val diagnosticsPreferences: DiagnosticsPreferences by lazy {
+        DiagnosticsPreferences(baseDir = appContext.filesDir)
+    }
+
+    val crashHandler: FDBCrashHandler by lazy {
+        FDBCrashHandler(
+            preferences = diagnosticsPreferences,
+            appVersion = clientVersion,
+            previousHandler = Thread.getDefaultUncaughtExceptionHandler(),
+        )
+    }
+
+    val diagnosticsService: DiagnosticsService by lazy {
+        DiagnosticsClient(
+            preferences = diagnosticsPreferences,
+            httpClient = baseHttpClient,
+            isOnlineProvider = { DiagnosticsClient.isDeviceOnline(appContext) },
+            dispatchers = dispatchers,
+            appVersion = clientVersion,
+            osVersion = "Android ${Build.VERSION.RELEASE ?: "unknown"} (API ${Build.VERSION.SDK_INT})",
+        )
+    }
+
+    fun collectHistoricalProcessExits() {
+        crashHandler.collectHistoricalProcessExits(appContext)
     }
 
     private val baseHttpClient: OkHttpClient by lazy {

@@ -7,6 +7,7 @@ import com.fdbase.mobile.core.common.ErrorRecoveryAction
 import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.diagnostics.DiagnosticsService
 import com.fdbase.mobile.core.model.OidcProvider
 import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.VersionSkewEvaluator
@@ -47,6 +48,7 @@ class OnboardingViewModel(
     private val deviceName: String = DEFAULT_DEVICE_NAME,
     private val deviceIdProvider: () -> String = { UUID.randomUUID().toString() },
     private val onSpkiPinApproved: (host: String, spkiSha256: String, replace: Boolean) -> Unit = { _, _, _ -> },
+    private val diagnosticsService: DiagnosticsService? = null,
     private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
 ) : ViewModel() {
 
@@ -90,6 +92,13 @@ class OnboardingViewModel(
 
     fun clearError() {
         _uiState.update { it.copy(error = null) }
+    }
+
+    fun onDiagnosticsConsentChanged(enabled: Boolean) {
+        _uiState.update { it.copy(diagnosticsConsentEnabled = enabled) }
+        viewModelScope.launch {
+            diagnosticsService?.setOnboardingConsent(enabled)
+        }
     }
 
     fun probeServer() {
@@ -578,6 +587,7 @@ class OnboardingViewModel(
         )
         offlineCacheStore.upsertServerProfile(profile)
         offlineCacheStore.setActiveServer(serverId)
+        diagnosticsService?.setOnboardingConsent(_uiState.value.diagnosticsConsentEnabled)
         return profile
     }
 

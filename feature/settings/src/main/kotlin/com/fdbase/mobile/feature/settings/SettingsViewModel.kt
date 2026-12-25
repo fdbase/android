@@ -3,7 +3,12 @@ package com.fdbase.mobile.feature.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.ErrorRecoveryAction
+import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.diagnostics.DiagnosticsService
+import com.fdbase.mobile.core.diagnostics.FeedbackCategory
+import com.fdbase.mobile.core.diagnostics.FeedbackSubmission
 import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.ThemeMode
 import com.fdbase.mobile.core.network.FdbaseApiClient
@@ -25,6 +30,7 @@ class SettingsViewModel(
     private val credentialVault: CredentialVault,
     private val offlineCacheStore: OfflineCacheStore,
     private val themePreferenceStore: ThemePreferenceStore,
+    private val diagnosticsService: DiagnosticsService? = null,
     private val appVersion: String = "0.1.0",
     private val apiVersion: String = "v1",
 ) : ViewModel() {
@@ -51,6 +57,7 @@ class SettingsViewModel(
     fun load() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingSessions = true, error = null) }
+            val diagPrefs = diagnosticsService?.loadPreferences()
             val servers = offlineCacheStore.listServerProfiles()
             val active = offlineCacheStore.getActiveServerProfile()
                 ?: servers.firstOrNull { it.id == endpoint.serverId }
@@ -79,6 +86,9 @@ class SettingsViewModel(
                     servers = servers.toImmutableList(),
                     serverVersion = serverVersion,
                     diagnosticSummary = summary,
+                    crashReportingEnabled = diagPrefs?.crashReportingEnabled ?: it.crashReportingEnabled,
+                    telemetryEnabled = diagPrefs?.telemetryEnabled ?: it.telemetryEnabled,
+                    installIdPreview = diagPrefs?.installId?.take(8) ?: it.installIdPreview,
                 )
             }
 
@@ -175,6 +185,112 @@ class SettingsViewModel(
 
     fun clearError() {
         _uiState.update { it.copy(error = null) }
+    }
+
+    fun onCrashReportingChanged(enabled: Boolean) {
+        _uiState.update { it.copy(crashReportingEnabled = enabled) }
+        viewModelScope.launch {
+            diagnosticsService?.setCrashReportingEnabled(enabled)?.let { prefs ->
+                _uiState.update {
+                    it.copy(
+                        crashReportingEnabled = prefs.crashReportingEnabled,
+                        installIdPreview = prefs.installId.take(8),
+                    )
+                }
+            }
+        }
+    }
+
+    fun onTelemetryChanged(enabled: Boolean) {
+        _uiState.update { it.copy(telemetryEnabled = enabled) }
+        viewModelScope.launch {
+            diagnosticsService?.setTelemetryEnabled(enabled)?.let { prefs ->
+                _uiState.update {
+                    it.copy(
+                        telemetryEnabled = prefs.telemetryEnabled,
+                        installIdPreview = prefs.installId.take(8),
+                    )
+                }
+            }
+        }
+    }
+
+    fun resetAnonymousInstallId() {
+        viewModelScope.launch {
+            val prefs = diagnosticsService?.resetInstallId() ?: return@launch
+            _uiState.update {
+                it.copy(
+                    installIdPreview = prefs.installId.take(8),
+                    feedbackMessage = "已重置匿名标识",
+                )
+            }
+        }
+    }
+
+    fun onFeedbackCategorySelected(category: FeedbackCategory) {
+        _uiState.update { it.copy(feedbackCategory = category, error = null) }
+    }
+
+    fun onFeedbackDescriptionChanged(value: String) {
+        _uiState.update { it.copy(feedbackDescription = value, error = null) }
+    }
+
+    fun onFeedbackContactChanged(value: String) {
+        _uiState.update { it.copy(feedbackContact = value, error = null) }
+    }
+
+    fun onFeedbackIncludeDiagnosticsChanged(include: Boolean) {
+        _uiState.update { it.copy(feedbackIncludeDiagnostics = include) }
+    }
+
+    fun submitFeedback() {
+        val current = _uiState.value
+        if (current.isSubmittingFeedback) return
+        val trimmed = current.feedbackDescription.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    error = HumanError(
+                        title = "请填写问题描述",
+                        message = "简要描述您遇到的问题或建议后再提交。",
+                        recoveryAction = ErrorRecoveryAction.FIX_INPUT,
+                    ),
+                )
+            }
+            return
+        }
+        val service = diagnosticsService ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSubmittingFeedback = true, error = null) }
+            val submission = FeedbackSubmission(
+                category = current.feedbackCategory,
+                description = trimmed,
+                contact = current.feedbackContact.trim().takeIf { it.isNotEmpty() },
+                includeDiagnostics = current.feedbackIncludeDiagnostics,
+                diagnosticsSummary = if (current.feedbackIncludeDiagnostics) current.diagnosticSummary else null,
+            )
+            when (val res = service.submitFeedback(submission)) {
+                is AppResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isSubmittingFeedback = false,
+                            feedbackDescription = "",
+                            lastFeedbackTicketCode = res.value.ticketCode,
+                            feedbackMessage = "反馈已收到，工单编号：${res.value.ticketCode}",
+                            error = null,
+                        )
+                    }
+                }
+                is AppResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            isSubmittingFeedback = false,
+                            error = res.error,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun buildDiagnosticSummary(

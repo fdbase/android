@@ -34,6 +34,7 @@ include(":core:toneir")
 include(":core:security")
 include(":core:network")
 include(":core:database")
+include(":core:diagnostics")
 
 include(":feature:onboarding")
 include(":feature:hub")

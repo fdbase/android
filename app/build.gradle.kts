@@ -28,6 +28,7 @@ dependencies {
     implementation(projects.core.security)
     implementation(projects.core.network)
     implementation(projects.core.database)
+    implementation(projects.core.diagnostics)
 
     implementation(projects.feature.onboarding)
     implementation(projects.feature.hub)

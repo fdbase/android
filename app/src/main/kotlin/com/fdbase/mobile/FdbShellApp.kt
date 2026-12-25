@@ -5,7 +5,12 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
@@ -28,6 +33,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.unit.dp
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.HumanError
+import com.fdbase.mobile.core.diagnostics.PendingCrashReport
 import com.fdbase.mobile.core.model.BrandConfig
 import com.fdbase.mobile.core.model.FdbDeepLinkParser
 import com.fdbase.mobile.core.model.FdbRoute
@@ -38,7 +46,14 @@ import com.fdbase.mobile.core.tone.LocalToneContentColor
 import com.fdbase.mobile.core.tone.ToneBottomBar
 import com.fdbase.mobile.core.tone.ToneBottomBarItem
 import com.fdbase.mobile.core.tone.ToneBrandOverride
+import com.fdbase.mobile.core.tone.ToneBottomSheet
+import com.fdbase.mobile.core.tone.ToneButton
+import com.fdbase.mobile.core.tone.ToneButtonVariant
+import com.fdbase.mobile.core.tone.ToneL2Disclosure
+import com.fdbase.mobile.core.tone.ToneText
+import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
+import com.fdbase.mobile.core.toneir.ToneHumanErrorView
 import com.fdbase.mobile.feature.approvals.ApprovalsRoute
 import com.fdbase.mobile.feature.approvals.ApprovalsViewModel
 import com.fdbase.mobile.feature.chat.ChatRoute
@@ -85,6 +100,10 @@ fun FdbShellApp(
     var isAddingServer by remember { mutableStateOf(false) }
     var brandConfig by remember { mutableStateOf<BrandConfig?>(null) }
     var pendingApprovalsCount by remember { mutableIntStateOf(0) }
+    var pendingCrashReport by remember { mutableStateOf<PendingCrashReport?>(null) }
+    var crashNoteInput by remember { mutableStateOf("") }
+    var isSendingCrash by remember { mutableStateOf(false) }
+    var crashRecoveryError by remember { mutableStateOf<HumanError?>(null) }
 
     val backStack = remember { mutableStateListOf<FdbRoute>(FdbRoute.Hub) }
 
@@ -106,9 +125,21 @@ fun FdbShellApp(
                 null
             }
         }
+        val pendingCrash = withContext(container.dispatchers.io) {
+            container.collectHistoricalProcessExits()
+            container.diagnosticsService.listPendingCrashes().firstOrNull()
+        }
         activeServer = restored?.first
         brandConfig = restored?.second
+        pendingCrashReport = pendingCrash
         isRestoringSession = false
+
+        scope.launch {
+            container.diagnosticsService.sendTelemetryIfDue(
+                appVersion = container.clientVersion,
+                osVersion = "Android ${Build.VERSION.RELEASE ?: "unknown"} (API ${Build.VERSION.SDK_INT})",
+            )
+        }
     }
 
     val onboardingViewModel = remember(container) {
@@ -119,6 +150,7 @@ fun FdbShellApp(
             oidcCoordinator = container.oidcCoordinator,
             clientVersion = container.clientVersion,
             allowDebugLoopbackHttp = container.allowDebugLoopbackHttp,
+            diagnosticsService = container.diagnosticsService,
             deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" },
             onSpkiPinApproved = { host, pin, replace -> container.registerSpkiPin(host, pin, replace = replace) },
         )
@@ -308,6 +340,102 @@ fun FdbShellApp(
                 )
             }
         }
+    
+        // Non-blocking Tone UI Crash Recovery Sheet
+        val activeCrash = pendingCrashReport
+        ToneBottomSheet(
+            visible = activeCrash != null,
+            onDismissRequest = {
+                activeCrash?.let { report ->
+                    scope.launch {
+                        container.diagnosticsService.discardPendingCrash(report.id)
+                        crashNoteInput = ""
+                        crashRecoveryError = null
+                        pendingCrashReport = container.diagnosticsService.listPendingCrashes().firstOrNull()
+                    }
+                }
+            },
+            title = "上次意外退出，帮我们修复它",
+        ) {
+            if (activeCrash != null) {
+                val spacing = ToneTheme.spacing
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(spacing.space3),
+                ) {
+                    ToneText(
+                        text = "应用已自动移除所有凭据、令牌与个人路径信息。您可以补充说明或展开预览完整脱敏报告。",
+                        color = colors.inkSecondary,
+                        style = ToneTheme.typography.caption,
+                    )
+                    crashRecoveryError?.let { err ->
+                        ToneHumanErrorView(error = err, onAction = { crashRecoveryError = null })
+                    }
+                    ToneTextField(
+                        value = crashNoteInput,
+                        onValueChange = { crashNoteInput = it },
+                        label = "补充说明（可选）",
+                        placeholder = "例如：打开审批详情时意外退出",
+                        singleLine = false,
+                    )
+                    ToneL2Disclosure(title = "预览脱敏诊断报告") {
+                        ToneText(
+                            text = activeCrash.redactedPayloadJson,
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.code,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+                    ) {
+                        ToneButton(
+                            label = "忽略",
+                            onClick = {
+                                scope.launch {
+                                    container.diagnosticsService.discardPendingCrash(activeCrash.id)
+                                    crashNoteInput = ""
+                                    crashRecoveryError = null
+                                    pendingCrashReport = container.diagnosticsService.listPendingCrashes().firstOrNull()
+                                }
+                            },
+                            variant = ToneButtonVariant.Secondary,
+                            enabled = !isSendingCrash,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ToneButton(
+                            label = "发送报告",
+                            onClick = {
+                                scope.launch {
+                                    isSendingCrash = true
+                                    crashRecoveryError = null
+                                    val res = container.diagnosticsService.sendPendingCrash(
+                                        id = activeCrash.id,
+                                        userNote = crashNoteInput.trim().takeIf { it.isNotEmpty() },
+                                    )
+                                    isSendingCrash = false
+                                    when (res) {
+                                        is AppResult.Success -> {
+                                            crashNoteInput = ""
+                                            pendingCrashReport = container.diagnosticsService.listPendingCrashes().firstOrNull()
+                                        }
+                                        is AppResult.Failure -> {
+                                            crashRecoveryError = res.error
+                                        }
+                                    }
+                                }
+                            },
+                            variant = ToneButtonVariant.Primary,
+                            enabled = !isSendingCrash,
+                            loading = isSendingCrash,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -361,6 +489,7 @@ private fun AuthenticatedShell(
             credentialVault = container.credentialVault,
             offlineCacheStore = container.offlineCacheStore,
             themePreferenceStore = container.themePreferenceStore,
+            diagnosticsService = container.diagnosticsService,
             appVersion = container.clientVersion,
         )
     }

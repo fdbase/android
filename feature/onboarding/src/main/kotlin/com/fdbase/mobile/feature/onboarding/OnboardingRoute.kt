@@ -1,6 +1,8 @@
 package com.fdbase.mobile.feature.onboarding
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,7 +19,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.input.ImeAction
@@ -84,6 +88,7 @@ fun OnboardingRoute(
         onCancelPairConfirmation = viewModel::cancelPairConfirmation,
         onConfirmTrustCertificate = viewModel::confirmTrustCertificate,
         onDismissTrustCertificate = viewModel::dismissTrustCertificate,
+        onDiagnosticsConsentChanged = viewModel::onDiagnosticsConsentChanged,
         onClearError = viewModel::clearError,
         canNavigateBack = canNavigateBack,
         onNavigateBack = onNavigateBack,
@@ -107,6 +112,7 @@ fun OnboardingScreen(
     onCancelPairConfirmation: () -> Unit,
     onConfirmTrustCertificate: () -> Unit,
     onDismissTrustCertificate: () -> Unit,
+    onDiagnosticsConsentChanged: (Boolean) -> Unit,
     onClearError: () -> Unit,
     modifier: Modifier = Modifier,
     canNavigateBack: Boolean = false,
@@ -338,6 +344,43 @@ fun OnboardingScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .semantics { testTag = "onboarding_pair_preview_btn" },
+                        )
+                    }
+                }
+            }
+
+
+            ToneCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = spacing.minTouchTarget)
+                        .clickable(
+                            role = Role.Checkbox,
+                            onClick = { onDiagnosticsConsentChanged(!state.diagnosticsConsentEnabled) },
+                        )
+                        .semantics { testTag = "onboarding_diagnostics_consent" },
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+                ) {
+                    ToneText(
+                        text = if (state.diagnosticsConsentEnabled) "☑" else "☐",
+                        color = if (state.diagnosticsConsentEnabled) colors.primary else colors.inkMuted,
+                        style = ToneTheme.typography.lg,
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(spacing.space1),
+                    ) {
+                        ToneText(
+                            text = "发送匿名崩溃报告与基础遥测（可随时在设置中关闭）",
+                            color = colors.ink,
+                            style = ToneTheme.typography.sm,
+                        )
+                        ToneText(
+                            text = "仅包含脱敏后的稳定性诊断与匿名版本信息，不包含任何业务数据或账号凭据。",
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.xs,
                         )
                     }
                 }

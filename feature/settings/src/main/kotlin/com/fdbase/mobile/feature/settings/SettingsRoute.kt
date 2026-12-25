@@ -27,6 +27,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.fdbase.mobile.core.diagnostics.FeedbackCategory
 import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.ThemeMode
 import com.fdbase.mobile.core.tone.ToneBadge
@@ -40,6 +41,7 @@ import com.fdbase.mobile.core.tone.ToneL2Disclosure
 import com.fdbase.mobile.core.tone.ToneSemanticTone
 import com.fdbase.mobile.core.tone.ToneSpinner
 import com.fdbase.mobile.core.tone.ToneText
+import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.tone.ToneTopBar
 import com.fdbase.mobile.core.tone.tabularNums
@@ -83,6 +85,14 @@ fun SettingsRoute(
         onLogout = viewModel::logout,
         onCopyDiagnostic = viewModel::copyDiagnosticSummary,
         onRefresh = viewModel::load,
+        onCrashReportingChanged = viewModel::onCrashReportingChanged,
+        onTelemetryChanged = viewModel::onTelemetryChanged,
+        onResetInstallId = viewModel::resetAnonymousInstallId,
+        onFeedbackCategorySelected = viewModel::onFeedbackCategorySelected,
+        onFeedbackDescriptionChanged = viewModel::onFeedbackDescriptionChanged,
+        onFeedbackContactChanged = viewModel::onFeedbackContactChanged,
+        onFeedbackIncludeDiagnosticsChanged = viewModel::onFeedbackIncludeDiagnosticsChanged,
+        onSubmitFeedback = viewModel::submitFeedback,
         onClearError = viewModel::clearError,
         modifier = modifier,
     )
@@ -98,6 +108,14 @@ fun SettingsScreen(
     onLogout: () -> Unit,
     onCopyDiagnostic: () -> Unit,
     onRefresh: () -> Unit,
+    onCrashReportingChanged: (Boolean) -> Unit = {},
+    onTelemetryChanged: (Boolean) -> Unit = {},
+    onResetInstallId: () -> Unit = {},
+    onFeedbackCategorySelected: (FeedbackCategory) -> Unit = {},
+    onFeedbackDescriptionChanged: (String) -> Unit = {},
+    onFeedbackContactChanged: (String) -> Unit = {},
+    onFeedbackIncludeDiagnosticsChanged: (Boolean) -> Unit = {},
+    onSubmitFeedback: () -> Unit = {},
     onClearError: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -322,6 +340,149 @@ fun SettingsScreen(
                 }
             }
 
+
+            // Help & Feedback (L0 <= 4 fields)
+            item(key = "help_feedback_section") {
+                ToneCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
+                        ToneText(
+                            text = "帮助与问题反馈",
+                            color = colors.ink,
+                            style = ToneTheme.typography.lg,
+                        )
+                        state.lastFeedbackTicketCode?.takeIf { it.isNotBlank() }?.let { ticket ->
+                            ToneInlineBanner(
+                                title = "反馈已提交（工单编号：$ticket）",
+                                message = "感谢您的反馈，我们会尽快核查处理。",
+                                tone = ToneSemanticTone.Success,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                        ) {
+                            FeedbackCategory.entries.forEach { category ->
+                                ToneChip(
+                                    label = category.displayName,
+                                    selected = state.feedbackCategory == category,
+                                    onClick = { onFeedbackCategorySelected(category) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        ToneTextField(
+                            value = state.feedbackDescription,
+                            onValueChange = onFeedbackDescriptionChanged,
+                            label = "问题描述",
+                            placeholder = "请描述您遇到的问题或改进建议",
+                            singleLine = false,
+                            modifier = Modifier.semantics { testTag = "settings_feedback_description" },
+                        )
+                        ToneTextField(
+                            value = state.feedbackContact,
+                            onValueChange = onFeedbackContactChanged,
+                            label = "联系方式（可选）",
+                            placeholder = "邮箱或企业账号，方便我们回复",
+                            singleLine = true,
+                            modifier = Modifier.semantics { testTag = "settings_feedback_contact" },
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = spacing.minTouchTarget)
+                                .clickable(
+                                    role = Role.Checkbox,
+                                    onClick = {
+                                        onFeedbackIncludeDiagnosticsChanged(!state.feedbackIncludeDiagnostics)
+                                    },
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                        ) {
+                            ToneText(
+                                text = if (state.feedbackIncludeDiagnostics) "☑" else "☐",
+                                color = if (state.feedbackIncludeDiagnostics) colors.primary else colors.inkMuted,
+                                style = ToneTheme.typography.lg,
+                            )
+                            ToneText(
+                                text = "附带脱敏后的版本与诊断信息",
+                                color = colors.inkSecondary,
+                                style = ToneTheme.typography.sm,
+                            )
+                        }
+                        ToneButton(
+                            label = "提交反馈",
+                            onClick = onSubmitFeedback,
+                            variant = ToneButtonVariant.Primary,
+                            enabled = !state.isSubmittingFeedback,
+                            loading = state.isSubmittingFeedback,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { testTag = "settings_feedback_submit_btn" },
+                        )
+                    }
+                }
+            }
+
+            // Diagnostics & Telemetry dual toggles + Reset anonymous ID
+            item(key = "telemetry_controls_section") {
+                ToneCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
+                        ToneText(
+                            text = "诊断与遥测",
+                            color = colors.ink,
+                            style = ToneTheme.typography.lg,
+                        )
+                        TelemetryToggleRow(
+                            title = "匿名崩溃报告",
+                            subtitle = "异常退出时本地保存脱敏报告，供您确认后发送。",
+                            enabled = state.crashReportingEnabled,
+                            testTagName = "settings_crash_reporting_toggle",
+                            onToggle = { onCrashReportingChanged(!state.crashReportingEnabled) },
+                        )
+                        ToneDivider(subtle = true)
+                        TelemetryToggleRow(
+                            title = "基础匿名遥测",
+                            subtitle = "每 24 小时最多发送一次匿名版本信息，离线时自动跳过。",
+                            enabled = state.telemetryEnabled,
+                            testTagName = "settings_telemetry_toggle",
+                            onToggle = { onTelemetryChanged(!state.telemetryEnabled) },
+                        )
+                        ToneDivider(subtle = true)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(spacing.space1),
+                            ) {
+                                ToneText(
+                                    text = "匿名标识",
+                                    color = colors.ink,
+                                    style = ToneTheme.typography.sm,
+                                )
+                                if (state.installIdPreview.isNotBlank()) {
+                                    ToneText(
+                                        text = "当前前缀：${state.installIdPreview}",
+                                        color = colors.inkMuted,
+                                        style = ToneTheme.typography.xs.tabularNums(),
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(spacing.space2))
+                            ToneButton(
+                                label = "重置匿名 ID",
+                                onClick = onResetInstallId,
+                                variant = ToneButtonVariant.Secondary,
+                                modifier = Modifier.semantics { testTag = "settings_reset_install_id_btn" },
+                            )
+                        }
+                    }
+                }
+            }
+
             // Collapsible L2 engineering diagnostics
             item(key = "diagnostics_l2") {
                 ToneL2Disclosure(title = "工程诊断信息") {
@@ -395,6 +556,49 @@ private fun DiagnosticRow(
             text = value,
             color = colors.inkSecondary,
             style = ToneTheme.typography.xs.tabularNums(),
+        )
+    }
+}
+
+
+@Composable
+private fun TelemetryToggleRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    testTagName: String,
+    onToggle: () -> Unit,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = spacing.minTouchTarget)
+            .clickable(role = Role.Switch, onClick = onToggle)
+            .semantics { testTag = testTagName },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(spacing.space1),
+        ) {
+            ToneText(
+                text = title,
+                color = colors.ink,
+                style = ToneTheme.typography.sm,
+            )
+            ToneText(
+                text = subtitle,
+                color = colors.inkMuted,
+                style = ToneTheme.typography.xs,
+            )
+        }
+        Spacer(modifier = Modifier.width(spacing.space2))
+        ToneBadge(
+            label = if (enabled) "已开启" else "已关闭",
+            tone = if (enabled) ToneSemanticTone.Success else ToneSemanticTone.Neutral,
         )
     }
 }

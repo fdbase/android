@@ -10,6 +10,7 @@ class FDBaseApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        container.crashHandler.install()
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {

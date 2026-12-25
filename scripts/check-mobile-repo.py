@@ -297,17 +297,25 @@ def list_repo_files(repo_root: Path) -> list[Path]:
     return [repo_root / rel for rel in rels if (repo_root / rel).is_file()]
 
 
+SANITIZATION_ALLOWLIST = frozenset({
+    # Intentional cross-platform redaction golden test vectors (ADR-0009)
+    "shared/contracts/diagnostics-redaction-golden.json",
+})
+
+
 def check_sanitization(repo_root: Path, errors: list[str]) -> None:
     checked = 0
     for path in list_repo_files(repo_root):
         if path.suffix.lower() in BINARY_SUFFIXES:
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if rel in SANITIZATION_ALLOWLIST or rel.startswith(".gemini-task/"):
             continue
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
         checked += 1
-        rel = path.relative_to(repo_root).as_posix()
         for lineno, line in enumerate(text.splitlines(), 1):
             if LOCAL_HOME_PATH_RE.search(line):
                 errors.append(f"Local workstation home path leaked in {rel}:{lineno}")

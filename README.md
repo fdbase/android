@@ -60,7 +60,7 @@ Official pure-native **Android (Kotlin 2 + Jetpack Compose)** and **iOS (Swift 6
 ├── ios/                            # Pure native iOS app & SwiftPM packages (scaffolded in M0)
 ├── AGENTS.md                       # AI-Native repository constitution
 ├── VERSION                         # Release version source
-└── .github/workflows/ci.yml        # SHA-pinned CI gate (hygiene + future Android/iOS path hooks)
+└── .github/workflows/ci.yml        # SHA-pinned CI gate (path-filtered Android/iOS, hygiene & CI Gate)
 ```
 
 ## Local Verification

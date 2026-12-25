@@ -31,7 +31,8 @@ jobs:
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           has_android_project="false"
@@ -39,14 +40,39 @@ jobs:
           if [[ -f android/gradlew ]]; then has_android_project="true"; fi
           if [[ -f ios/Package.swift || -d ios/FDBase.xcodeproj ]]; then has_ios_project="true"; fi
 
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" || "${EVENT_NAME}" == "push" ]]; then
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
             echo "android=${has_android_project}" >> "${GITHUB_OUTPUT}"
             echo "ios=${has_ios_project}" >> "${GITHUB_OUTPUT}"
-            echo "Plan (${EVENT_NAME}): android=${has_android_project}, ios=${has_ios_project}"
+            echo "Plan (workflow_dispatch): android=${has_android_project}, ios=${has_ios_project}"
             exit 0
           fi
 
-          changed="$(git diff --name-only "${BASE_SHA}...HEAD" || true)"
+          changed=""
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            if [[ -n "${PR_BASE_SHA}" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${PR_BASE_SHA}...HEAD")"
+            else
+              echo "PR base SHA unavailable (${PR_BASE_SHA}); falling back to full native matrix."
+              echo "android=${has_android_project}" >> "${GITHUB_OUTPUT}"
+              echo "ios=${has_ios_project}" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ -n "${PUSH_BEFORE_SHA}" && "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]] \
+              && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${PUSH_BEFORE_SHA}..HEAD")"
+            else
+              echo "Push before SHA unavailable or initial push (${PUSH_BEFORE_SHA}); falling back to full native matrix."
+              echo "android=${has_android_project}" >> "${GITHUB_OUTPUT}"
+              echo "ios=${has_ios_project}" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          else
+            echo "android=${has_android_project}" >> "${GITHUB_OUTPUT}"
+            echo "ios=${has_ios_project}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
           android="false"
           ios="false"
           if [[ "${has_android_project}" == "true" ]] && echo "${changed}" | grep -qE '^(android/|shared/|VERSION$|\.github/workflows/ci\.yml$)'; then
@@ -55,9 +81,12 @@ jobs:
           if [[ "${has_ios_project}" == "true" ]] && echo "${changed}" | grep -qE '^(ios/|shared/|VERSION$|\.github/workflows/ci\.yml$)'; then
             ios="true"
           fi
+
           echo "android=${android}" >> "${GITHUB_OUTPUT}"
           echo "ios=${ios}" >> "${GITHUB_OUTPUT}"
-          echo "Plan (PR): android=${android}, ios=${ios}"
+          echo "Plan (${EVENT_NAME}): android=${android}, ios=${ios}"
+          echo "Changed files (first 50):"
+          echo "${changed}" | head -n 50
 
   hygiene:
     name: Mobile Repo Hygiene, Contracts & Token Codegen
@@ -78,7 +107,7 @@ jobs:
 
   android:
     name: Android Native (Kotlin/Compose — JDK 21)
-    needs: [plan, hygiene]
+    needs: [plan]
     if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -92,35 +121,188 @@ jobs:
           java-version: "21"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v4
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-cleanup: on-success
 
-      - name: Run Android check and assembleDebug
+      - name: Run Android check and :app:assembleDebug
         working-directory: android
-        run: ./gradlew check assembleDebug --stacktrace
+        run: ./gradlew check :app:assembleDebug --build-cache --parallel --configuration-cache --stacktrace
 
   ios:
     name: iOS Native (Swift 6/SwiftUI — Xcode)
-    needs: [plan, hygiene]
+    needs: [plan]
     if: needs.plan.outputs.ios == 'true'
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
 
       - name: Run iOS constitution, DAG, token parity & manifest checks
         run: |
           set -euo pipefail
           python3 ios/Scripts/check-ios-constitution.py
 
+      - name: Compute Xcode toolchain fingerprint
+        id: xcode
+        run: |
+          set -euo pipefail
+          ver="$(xcodebuild -version | tr '\n' ' ' | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+|-+$//g')"
+          arch="$(uname -m)"
+          echo "fingerprint=${ver}-${arch}" >> "${GITHUB_OUTPUT}"
+          echo "arch=${arch}" >> "${GITHUB_OUTPUT}"
+          echo "Xcode toolchain: ${ver} (${arch})"
+
+      - name: Cache SwiftPM build and package artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ios/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ios-swiftpm-${{ runner.os }}-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('ios/Package.swift', 'ios/Package.resolved', 'ios/Sources/**/*.swift', 'ios/Tests/**/*.swift') }}
+          restore-keys: |
+            ios-swiftpm-${{ runner.os }}-${{ steps.xcode.outputs.fingerprint }}-
+
+      - name: Cache Xcode DerivedData and SourcePackages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ios/.derived-data
+          key: ios-derived-${{ runner.os }}-${{ steps.xcode.outputs.fingerprint }}-${{ hashFiles('ios/Package.swift', 'ios/Package.resolved', 'ios/FDBase.xcodeproj/project.pbxproj', 'ios/Sources/**/*.swift', 'ios/App/**') }}
+          restore-keys: |
+            ios-derived-${{ runner.os }}-${{ steps.xcode.outputs.fingerprint }}-
+
+      - name: Restore git commit mtimes for unchanged iOS files (safe incremental cache hits)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+
+          event = os.environ.get("EVENT_NAME", "")
+          pr_base = os.environ.get("PR_BASE_SHA", "")
+          push_before = os.environ.get("PUSH_BEFORE_SHA", "")
+          zero = "0" * 40
+
+          def valid_commit(sha: str) -> bool:
+              if not sha or sha == zero:
+                  return False
+              return subprocess.run(
+                  ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0
+
+          changed: set[str] = set()
+          can_backdate = False
+          if event == "pull_request" and valid_commit(pr_base):
+              out = subprocess.check_output(["git", "diff", "--name-only", f"{pr_base}...HEAD"], text=True)
+              changed = {line.strip() for line in out.splitlines() if line.strip()}
+              can_backdate = True
+          elif event == "push" and valid_commit(push_before):
+              out = subprocess.check_output(["git", "diff", "--name-only", f"{push_before}..HEAD"], text=True)
+              changed = {line.strip() for line in out.splitlines() if line.strip()}
+              can_backdate = True
+
+          if not can_backdate:
+              print(f"Skipping mtime restore for event={event!r} (keeping fresh checkout timestamps).")
+              raise SystemExit(0)
+
+          log = subprocess.check_output(
+              ["git", "log", "--format=COMMIT:%ct", "--name-only", "--", "ios/"],
+              text=True,
+          )
+          mtimes: dict[str, int] = {}
+          cur_ts = 0
+          for line in log.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              if line.startswith("COMMIT:"):
+                  cur_ts = int(line.split(":", 1)[1])
+              elif line not in mtimes:
+                  mtimes[line] = cur_ts
+
+          restored = 0
+          kept_fresh = 0
+          for path, ts in mtimes.items():
+              if path in changed:
+                  kept_fresh += 1
+                  continue
+              if os.path.isfile(path):
+                  os.utime(path, (ts, ts))
+                  restored += 1
+          print(f"iOS mtimes: restored={restored} unchanged file(s), kept_fresh={kept_fresh} modified file(s)")
+          PY
+
       - name: Run Swift 6 package tests (Swift Testing, warnings-as-errors)
         working-directory: ios
-        run: swift test -Xswiftc -warnings-as-errors
+        run: swift test --disable-index-store --parallel -Xswiftc -warnings-as-errors
 
-      - name: Build thin iOS Xcode app shell (generic iOS Simulator, target warnings-as-errors via project.pbxproj)
+      - name: Build thin iOS Xcode app shell (single-arch Simulator, warnings-as-errors)
+        env:
+          ARCH: ${{ steps.xcode.outputs.arch }}
         run: |
           set -euo pipefail
           xcodebuild build \
             -project ios/FDBase.xcodeproj \
             -scheme FDBase \
+            -configuration Debug \
             -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO
+            -derivedDataPath ios/.derived-data \
+            ARCHS="${ARCH}" \
+            ONLY_ACTIVE_ARCH=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -quiet
+
+  ci-gate:
+    name: CI Gate
+    needs: [plan, hygiene, android, ios]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce aggregate CI Gate
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          ANDROID_NEEDED: ${{ needs.plan.outputs.android }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          IOS_NEEDED: ${{ needs.plan.outputs.ios }}
+          IOS_RESULT: ${{ needs.ios.result }}
+        run: |
+          set -euo pipefail
+          echo "plan=${PLAN_RESULT}, hygiene=${HYGIENE_RESULT}, android=${ANDROID_RESULT} (needed=${ANDROID_NEEDED}), ios=${IOS_RESULT} (needed=${IOS_NEEDED})"
+          if [[ "${PLAN_RESULT}" != "success" ]]; then
+            echo "::error::Path Filter & Readiness Plan failed (${PLAN_RESULT})"
+            exit 1
+          fi
+          if [[ "${HYGIENE_RESULT}" != "success" ]]; then
+            echo "::error::Mobile Repo Hygiene failed (${HYGIENE_RESULT})"
+            exit 1
+          fi
+          if [[ "${ANDROID_NEEDED}" == "true" ]]; then
+            if [[ "${ANDROID_RESULT}" != "success" ]]; then
+              echo "::error::Android Native CI failed (${ANDROID_RESULT})"
+              exit 1
+            fi
+          elif [[ "${ANDROID_RESULT}" != "skipped" && "${ANDROID_RESULT}" != "success" ]]; then
+            echo "::error::Android Native CI unexpected status (${ANDROID_RESULT})"
+            exit 1
+          fi
+          if [[ "${IOS_NEEDED}" == "true" ]]; then
+            if [[ "${IOS_RESULT}" != "success" ]]; then
+              echo "::error::iOS Native CI failed (${IOS_RESULT})"
+              exit 1
+            fi
+          elif [[ "${IOS_RESULT}" != "skipped" && "${IOS_RESULT}" != "success" ]]; then
+            echo "::error::iOS Native CI unexpected status (${IOS_RESULT})"
+            exit 1
+          fi
+          echo "PASS: CI Gate green."

@@ -48,4 +48,4 @@ python3 -m unittest scripts/test_generate_tone_tokens.py -v
 python3 scripts/check-mobile-repo.py
 ```
 
-When `android/` or `ios/` code is present, also run platform gates (`(cd android && ./gradlew check)` / `(cd ios && swift test)`). Every non-trivial change requires independent cross-context AI review (zero blockers) before push/merge.
+When `android/` or `ios/` code is present, also run platform gates (`(cd android && ./gradlew check :app:assembleDebug)` / `(cd ios && swift test)`). Quality is enforced solely by deterministic GitHub-hosted CI (`CI Gate`); do not add always-on AI Code Review gates or self-hosted runners.

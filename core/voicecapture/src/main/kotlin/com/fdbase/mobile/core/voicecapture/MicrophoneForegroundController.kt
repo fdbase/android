@@ -89,13 +89,15 @@ class AndroidMicrophoneForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        return when (resolveStartDisposition(intent?.action)) {
+            MicServiceStartDisposition.STOP_SELF -> {
+                if (intent?.action == ACTION_STOP) {
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                }
                 stopSelf()
-                return START_NOT_STICKY
+                SERVICE_START_MODE
             }
-            ACTION_START, ACTION_UPDATE, null -> {
+            MicServiceStartDisposition.START_FOREGROUND -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_TITLE
                 val detail = intent?.getStringExtra(EXTRA_DETAIL)?.takeIf { it.isNotBlank() }
@@ -109,10 +111,9 @@ class AndroidMicrophoneForegroundService : Service() {
                 }
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
                 FdbLogger.i(TAG, "Microphone foreground service active")
-                return START_STICKY
+                SERVICE_START_MODE
             }
         }
-        return START_NOT_STICKY
     }
 
     private fun ensureNotificationChannel() {
@@ -141,8 +142,14 @@ class AndroidMicrophoneForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
 
+    internal enum class MicServiceStartDisposition {
+        START_FOREGROUND,
+        STOP_SELF,
+    }
+
     companion object {
         private const val TAG = "MicForegroundService"
+        internal const val SERVICE_START_MODE: Int = START_NOT_STICKY
         const val CHANNEL_ID = "fdbase_voice_capture"
         const val CHANNEL_NAME = "Voice Capture"
         const val NOTIFICATION_ID = 4102
@@ -153,5 +160,16 @@ class AndroidMicrophoneForegroundService : Service() {
         const val EXTRA_DETAIL = "extra_detail"
         private const val DEFAULT_TITLE = "Recording in progress"
         private const val DEFAULT_DETAIL = "Audio segments are saved safely on device"
+
+        /**
+         * Determines whether `onStartCommand` may call `startForeground(FOREGROUND_SERVICE_TYPE_MICROPHONE)`.
+         * Null-intent OS restarts and unknown actions MUST stop immediately rather than
+         * starting a microphone foreground service from the background (Android 14+ SecurityException).
+         */
+        internal fun resolveStartDisposition(action: String?): MicServiceStartDisposition =
+            when (action) {
+                ACTION_START, ACTION_UPDATE -> MicServiceStartDisposition.START_FOREGROUND
+                else -> MicServiceStartDisposition.STOP_SELF
+            }
     }
 }

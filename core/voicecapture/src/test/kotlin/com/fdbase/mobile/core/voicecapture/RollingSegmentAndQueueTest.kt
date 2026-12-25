@@ -16,6 +16,7 @@ import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.UploadCaptureSegmentRequest
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -121,6 +122,9 @@ class RollingSegmentAndQueueTest {
             val clock = AtomicLong(1_000_000L)
             val queueDir = File(tempDir, "queue")
 
+            val wav1 = File(tempDir, "seg_00001.wav").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val wav2 = File(tempDir, "seg_00002.wav").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+
             val seg1 = SealedAudioSegment(
                 sessionId = "local-1",
                 seqNo = 1,
@@ -130,10 +134,16 @@ class RollingSegmentAndQueueTest {
                 sizeBytes = 960_044L,
                 sha256 = "b".repeat(64),
                 audioFingerprint = AudioFingerprint.ALL_ZERO_ENV32_V1,
-                filePath = File(tempDir, "seg_00001.wav").absolutePath,
+                filePath = wav1.absolutePath,
                 speechRatio = 0.8,
             )
-            val seg2 = seg1.copy(seqNo = 2, startMs = 30_000L, endMs = 60_000L, sha256 = "c".repeat(64))
+            val seg2 = seg1.copy(
+                seqNo = 2,
+                startMs = 30_000L,
+                endMs = 60_000L,
+                sha256 = "c".repeat(64),
+                filePath = wav2.absolutePath,
+            )
 
             // Enqueue offline (remoteSessionId = null)
             val queue1 = PersistentSegmentUploadQueue(queueDir, clockMs = { clock.get() })
@@ -219,12 +229,42 @@ class RollingSegmentAndQueueTest {
             assertEquals(0, rNotDue.uploadedCount)
             assertEquals(2, rNotDue.remainingCount)
 
-            // After backoff elapses -> seq 1 unique + seq 2 dup_exact both cleared from queue
+            // After backoff elapses -> seq 1 unique + seq 2 dup_exact both cleared from queue and disk
             clock.addAndGet(1_500L)
             val r2 = queue2.flushDue(endpoint, fakeClient)
             assertEquals(1, r2.uploadedCount)
             assertEquals(1, r2.deduplicatedCount)
             assertEquals(0, r2.failedCount)
             assertEquals(0, r2.remainingCount)
+            assertFalse(wav1.exists(), "ACKed UNIQUE segment WAV file must be deleted from disk")
+            assertFalse(wav2.exists(), "ACKed DUP_EXACT segment WAV file must be deleted from disk")
         }
+
+    @Test
+    fun `PersistentSegmentUploadQueue clearAllAndDeleteFiles wipes queued WAV files and manifest`(@TempDir tempDir: File) {
+        val queueDir = File(tempDir, "queue")
+        val wavFile = File(tempDir, "pending_seg.wav").apply { writeBytes(byteArrayOf(9, 8, 7, 6)) }
+        val seg = SealedAudioSegment(
+            sessionId = "local-purge",
+            seqNo = 1,
+            startMs = 0L,
+            endMs = 15_000L,
+            durationMs = 15_000L,
+            sizeBytes = 4L,
+            sha256 = "d".repeat(64),
+            audioFingerprint = AudioFingerprint.ALL_ZERO_ENV32_V1,
+            filePath = wavFile.absolutePath,
+            speechRatio = 0.5,
+        )
+
+        val queue = PersistentSegmentUploadQueue(queueDir)
+        queue.enqueue(seg, remoteSessionId = "cs-1")
+        assertTrue(wavFile.exists())
+        assertTrue(File(queueDir, PersistentSegmentUploadQueue.MANIFEST_FILE_NAME).exists())
+
+        queue.clearAllAndDeleteFiles()
+        assertEquals(0, queue.pendingCount())
+        assertFalse(wavFile.exists(), "Purged WAV file must be removed from disk")
+        assertFalse(File(queueDir, PersistentSegmentUploadQueue.MANIFEST_FILE_NAME).exists())
+    }
 }

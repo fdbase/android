@@ -41,6 +41,7 @@ import java.io.File
 class VoiceCaptureViewModelTest {
 
     private class FakeSyncClient : CaptureSessionSyncClient {
+        var lastFinalizeRequest: FinalizeCaptureSessionRequest? = null
         var lastPromoteRequest: PromoteMeetingRequest? = null
 
         override suspend fun createCaptureSession(
@@ -68,13 +69,16 @@ class VoiceCaptureViewModelTest {
             endpoint: ServerEndpoint,
             sessionId: String,
             request: FinalizeCaptureSessionRequest,
-        ): AppResult<CaptureSessionInfo> = AppResult.Success(
-            CaptureSessionInfo(
-                id = sessionId,
-                status = "finalized",
-                meetingId = "mtg_personal_1",
-            ),
-        )
+        ): AppResult<CaptureSessionInfo> {
+            lastFinalizeRequest = request
+            return AppResult.Success(
+                CaptureSessionInfo(
+                    id = sessionId,
+                    status = "finalized",
+                    meetingId = "mtg_personal_1",
+                ),
+            )
+        }
 
         override suspend fun fetchCaptureSession(
             endpoint: ServerEndpoint,
@@ -166,6 +170,7 @@ class VoiceCaptureViewModelTest {
             vm.finalizeRecording(title = "1:1 Sync")
             vmScope.advanceUntilIdle()
             assertEquals(CaptureSessionState.IDLE, vm.uiState.value.captureState)
+            assertEquals(false, sync.lastFinalizeRequest?.consentAck)
             assertEquals("mtg_personal_1", vm.uiState.value.activeMeetingId)
             assertTrue(vm.uiState.value.canOpenPersonalPromotion)
 
@@ -194,6 +199,30 @@ class VoiceCaptureViewModelTest {
             assertEquals(false, sync.lastPromoteRequest?.includeVoiceprintMatches)
             assertEquals("Weekly recap", sync.lastPromoteRequest?.note)
 
+            vm.close()
+        }
+
+    @Test
+    fun `finalizeRecording sends consentAck=true only when explicitly confirmed`(@TempDir tempDir: File) =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val vmScope = TestScope(dispatcher)
+            val sync = FakeSyncClient()
+            val engine = buildEngine(tempDir, sync)
+            val vm = VoiceCaptureViewModel(
+                endpoint = ServerEndpoint("srv-1", "https://box.example.com"),
+                engine = engine,
+                deviceId = "android-vm-test",
+                sourceSpaceSlug = "personal-u1",
+                scope = vmScope,
+            )
+
+            vm.startRecording(title = "Consent Check")
+            vmScope.advanceUntilIdle()
+            vm.finalizeRecording(title = "Consent Check", consentAck = true)
+            vmScope.advanceUntilIdle()
+
+            assertEquals(true, sync.lastFinalizeRequest?.consentAck)
             vm.close()
         }
 

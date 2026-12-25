@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 data class VoiceCaptureStartRequest(
     val endpoint: ServerEndpoint? = null,
@@ -70,6 +71,8 @@ class VoiceCaptureEngine(
 ) {
     private val stateMachine = CaptureSessionStateMachine(clockMs = clockMs)
     private val vad = EnergyVad(config = vadConfig)
+    private val captureIoLock = Any()
+    private val captureGeneration = AtomicLong(0L)
     val uploadQueue: PersistentSegmentUploadQueue = PersistentSegmentUploadQueue(
         queueDir = File(storageRootDir, "queue"),
         clockMs = clockMs,
@@ -157,6 +160,7 @@ class VoiceCaptureEngine(
             return false
         }
 
+        val gen = captureGeneration.incrementAndGet()
         val hwStatus = hardwareEffectsController.attach(audioInputSource.audioSessionId)
         val writer = RollingSegmentWriter(
             segmentsDir = sessionDir,
@@ -165,14 +169,23 @@ class VoiceCaptureEngine(
             storageSpaceProvider = storageSpaceProvider,
         )
 
-        activeWriter = writer
-        activeEndpoint = request.endpoint
-        activeSpaceId = request.spaceId
-        activeSpaceSlug = request.spaceSlug
-        activeDeviceId = request.deviceId
-        activeTitle = request.title
-        activeDevice = initialDevice
-        vad.reset()
+        synchronized(captureIoLock) {
+            if (captureGeneration.get() != gen) {
+                audioInputSource.stop()
+                hardwareEffectsController.release()
+                foregroundController.stopForegroundCapture()
+                audioFocusController.abandonFocus()
+                return false
+            }
+            activeWriter = writer
+            activeEndpoint = request.endpoint
+            activeSpaceId = request.spaceId
+            activeSpaceSlug = request.spaceSlug
+            activeDeviceId = request.deviceId
+            activeTitle = request.title
+            activeDevice = initialDevice
+            vad.reset()
+        }
 
         audioRouteMonitor.startMonitoring(::onRouteChanged)
         phoneCallObserver.startObserving(::onPhoneCallStateChanged)
@@ -199,58 +212,91 @@ class VoiceCaptureEngine(
         }
 
         val startedAt = clockMs()
-        return stateMachine.transition(CaptureSessionState.RECORDING, "capture_started") {
-            CaptureSessionSnapshot(
-                state = CaptureSessionState.RECORDING,
-                localSessionId = localSessionId,
-                remoteSessionId = remoteId,
-                sourceSpaceSlug = request.spaceSlug,
-                startedAtMs = startedAt,
-                elapsedMs = 0L,
-                currentSeqNo = writer.currentSeqNo,
-                sealedSegmentCount = 0,
-                pendingUploadCount = uploadQueue.pendingCount(),
-                activeRoute = initialDevice.kind,
-                activeDeviceLabel = initialDevice.label,
-                hardwareEffects = hwStatus,
-                errorCode = null,
-            )
+        val transitioned = synchronized(captureIoLock) {
+            if (captureGeneration.get() != gen || activeWriter !== writer) {
+                false
+            } else {
+                stateMachine.transition(CaptureSessionState.RECORDING, "capture_started") {
+                    CaptureSessionSnapshot(
+                        state = CaptureSessionState.RECORDING,
+                        localSessionId = localSessionId,
+                        remoteSessionId = remoteId,
+                        sourceSpaceSlug = request.spaceSlug,
+                        startedAtMs = startedAt,
+                        elapsedMs = 0L,
+                        currentSeqNo = writer.currentSeqNo,
+                        sealedSegmentCount = 0,
+                        pendingUploadCount = uploadQueue.pendingCount(),
+                        activeRoute = initialDevice.kind,
+                        activeDeviceLabel = initialDevice.label,
+                        hardwareEffects = hwStatus,
+                        errorCode = null,
+                    )
+                }
+            }
         }
+        if (!transitioned && captureGeneration.get() != gen) {
+            audioInputSource.stop()
+            hardwareEffectsController.release()
+            audioRouteMonitor.stopMonitoring()
+            phoneCallObserver.stopObserving()
+            audioFocusController.abandonFocus()
+            foregroundController.stopForegroundCapture()
+        }
+        return transitioned
     }
 
     /**
      * Feeds a PCM16 LE mono frame into Layer 4 (VAD) and Layer 5 (rolling atomic segment writer).
+     * Synchronized against `abortCapture`/`abortAndPurgeStorage` via `captureIoLock` so late or
+     * concurrent audio-thread callbacks can never recreate WAV files or queue manifests after purge.
      */
     fun onPcmFrame(pcm16Le: ByteArray): SealedAudioSegment? {
         if (stateMachine.currentState != CaptureSessionState.RECORDING) return null
-        val writer = activeWriter ?: return null
 
-        val vadDecision = vad.analyzePcm16Le(pcm16Le)
-        val sealed = try {
-            writer.appendPcm16Le(pcm16Le, isSpeechFrame = vadDecision.isSpeech)
-        } catch (_: LowStorageException) {
+        var lowStorage = false
+        var writeFailed = false
+        val sealedResult: SealedAudioSegment? = synchronized(captureIoLock) {
+            if (stateMachine.currentState != CaptureSessionState.RECORDING) return null
+            val writer = activeWriter ?: return null
+
+            val vadDecision = vad.analyzePcm16Le(pcm16Le)
+            val sealed = try {
+                writer.appendPcm16Le(pcm16Le, isSpeechFrame = vadDecision.isSpeech)
+            } catch (_: LowStorageException) {
+                lowStorage = true
+                return@synchronized null
+            } catch (ex: Exception) {
+                FdbLogger.e(TAG, "Segment append failed", ex)
+                writeFailed = true
+                return@synchronized null
+            }
+
+            if (sealed != null) {
+                onSegmentSealedLocked(sealed)
+            }
+
+            stateMachine.updateSnapshot { snap ->
+                snap.copy(
+                    elapsedMs = writer.totalElapsedMs,
+                    currentSeqNo = writer.currentSeqNo,
+                    isSpeechActive = vadDecision.isSpeech,
+                    vadLevel = vadDecision.normalizedLevel,
+                    pendingUploadCount = uploadQueue.pendingCount(),
+                )
+            }
+            sealed
+        }
+
+        if (lowStorage) {
             handleLowStorage()
             return null
-        } catch (ex: Exception) {
-            FdbLogger.e(TAG, "Segment append failed", ex)
+        }
+        if (writeFailed) {
             handleSegmentWriteError()
             return null
         }
-
-        if (sealed != null) {
-            onSegmentSealed(sealed)
-        }
-
-        stateMachine.updateSnapshot { snap ->
-            snap.copy(
-                elapsedMs = writer.totalElapsedMs,
-                currentSeqNo = writer.currentSeqNo,
-                isSpeechActive = vadDecision.isSpeech,
-                vadLevel = vadDecision.normalizedLevel,
-                pendingUploadCount = uploadQueue.pendingCount(),
-            )
-        }
-        return sealed
+        return sealedResult
     }
 
     /**
@@ -393,7 +439,7 @@ class VoiceCaptureEngine(
     suspend fun finalizeCapture(
         endpoint: ServerEndpoint? = activeEndpoint,
         title: String? = activeTitle,
-        consentAck: Boolean = true,
+        consentAck: Boolean = false,
     ): VoiceCaptureFinalizeOutcome {
         val snap = stateMachine.snapshot.value
         val localSessionId = snap.localSessionId ?: "unknown"
@@ -443,8 +489,10 @@ class VoiceCaptureEngine(
         }
 
         foregroundController.stopForegroundCapture()
-        activeWriter = null
-        inPhoneCall = false
+        synchronized(captureIoLock) {
+            activeWriter = null
+            inPhoneCall = false
+        }
 
         stateMachine.transition(CaptureSessionState.IDLE, "finalize_complete") { current ->
             current.copy(
@@ -588,19 +636,21 @@ class VoiceCaptureEngine(
         }
     }
 
-    private fun sealAndEnqueueSafely(): SealedAudioSegment? {
+    private fun sealAndEnqueueSafely(): SealedAudioSegment? = synchronized(captureIoLock) {
+        val state = stateMachine.currentState
+        if (state == CaptureSessionState.IDLE) return null
         val writer = activeWriter ?: return null
         val sealed = runCatching { writer.sealCurrentSegment() }.getOrElse { ex ->
             FdbLogger.w(TAG, "Failed to seal buffered audio segment", ex)
             null
         }
         if (sealed != null) {
-            onSegmentSealed(sealed)
+            onSegmentSealedLocked(sealed)
         }
-        return sealed
+        sealed
     }
 
-    private fun onSegmentSealed(segment: SealedAudioSegment) {
+    private fun onSegmentSealedLocked(segment: SealedAudioSegment) {
         val remoteId = stateMachine.snapshot.value.remoteSessionId
         uploadQueue.enqueue(segment, remoteSessionId = remoteId)
         stateMachine.updateSnapshot { snap ->
@@ -667,7 +717,63 @@ class VoiceCaptureEngine(
         }
     }
 
+    /**
+     * Immediately aborts any active recording without sealing or uploading tail audio,
+     * transitioning cleanly back to `IDLE` BEFORE releasing audio resources and clearing
+     * `activeWriter` under `captureIoLock` so concurrent audio callbacks cannot race with teardown.
+     */
+    fun abortCapture(reason: String = "aborted") {
+        captureGeneration.incrementAndGet()
+        stateMachine.forceResetToIdle(reason)
+        // Stop audio input outside captureIoLock so an in-flight audio thread can finish cleanly without deadlock.
+        audioInputSource.stop()
+        synchronized(captureIoLock) {
+            activeWriter = null
+            activeEndpoint = null
+            activeSpaceId = null
+            activeSpaceSlug = null
+            activeTitle = null
+            inPhoneCall = false
+            vad.reset()
+            stateMachine.forceResetToIdle(reason)
+        }
+        hardwareEffectsController.release()
+        audioRouteMonitor.stopMonitoring()
+        phoneCallObserver.stopObserving()
+        audioFocusController.abandonFocus()
+        foregroundController.stopForegroundCapture()
+    }
+
+    /**
+     * Aborts any active recording first (stopping the mic before touching disk) and then
+     * physically wipes the offline upload queue and all local WAV files under `captureIoLock`
+     * so even a delayed audio thread (e.g., after `join` timeout) can never recreate files on disk.
+     */
+    fun abortAndPurgeStorage(reason: String = "logout_purge") {
+        abortCapture(reason)
+        synchronized(captureIoLock) {
+            activeWriter = null
+            stateMachine.forceResetToIdle(reason)
+            uploadQueue.clearAllAndDeleteFiles()
+            runCatching {
+                if (storageRootDir.exists()) {
+                    storageRootDir.deleteRecursively()
+                }
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "VoiceCaptureEngine"
+        private val SAFE_SERVER_ID_CHARS = Regex("[^A-Za-z0-9_-]")
+
+        /**
+         * Resolves a physically isolated per-server voice capture root directory under `baseDir`.
+         */
+        fun serverStorageDir(baseDir: File, serverId: String): File {
+            val cleaned = serverId.trim().replace(SAFE_SERVER_ID_CHARS, "_")
+            val folder = if (cleaned.isEmpty()) "default" else cleaned
+            return File(baseDir, folder)
+        }
     }
 }

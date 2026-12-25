@@ -459,4 +459,168 @@ class VoiceCaptureEngineSixLayerTest {
         assertEquals(CaptureSessionState.ERROR, engine.snapshot.value.state)
         assertEquals(VoiceCaptureErrorCode.AUDIO_FOCUS_DENIED, engine.snapshot.value.errorCode)
     }
+
+    @Test
+    fun `abortAndPurgeStorage stops mic first, ignores late PCM frames, and isolates storage per serverId`(@TempDir tempDir: File) =
+        runTest {
+            val dirA = VoiceCaptureEngine.serverStorageDir(tempDir, "srv/a:1")
+            val dirB = VoiceCaptureEngine.serverStorageDir(tempDir, "srv-b")
+            assertTrue(dirA.absolutePath != dirB.absolutePath)
+
+            val fgA = FakeForegroundController()
+            val focusA = FakeAudioFocusController()
+            val audioInputA = FakeAudioInputSource()
+            val syncA = RecordingSyncClient(offline = true)
+            val engineA = VoiceCaptureEngine(
+                storageRootDir = dirA,
+                foregroundController = fgA,
+                audioFocusController = focusA,
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = audioInputA,
+                syncClient = syncA,
+                storageSpaceProvider = object : StorageSpaceProvider {
+                    override fun usableBytes(directory: File): Long = 500L * 1024L * 1024L
+                },
+            )
+
+            // Seed isolated server B file to verify server A purge cannot touch server B
+            dirB.mkdirs()
+            val serverBMarker = File(dirB, "keep.wav").apply { writeBytes(byteArrayOf(42)) }
+
+            assertTrue(
+                engineA.startCapture(
+                    VoiceCaptureStartRequest(
+                        endpoint = ServerEndpoint("srv/a:1", "https://a.example.com"),
+                        deviceId = "android-a",
+                    ),
+                ),
+            )
+            repeat(2) { engineA.onPcmFrame(pcmChunk(1_000)) }
+            focusA.listener?.invoke(AudioFocusEvent.LOSS_TRANSIENT)
+            assertEquals(1, engineA.uploadQueue.pendingCount())
+            assertTrue(dirA.exists())
+
+            // Abort & purge on logout
+            engineA.abortAndPurgeStorage(reason = "logout")
+            assertEquals(CaptureSessionState.IDLE, engineA.snapshot.value.state)
+            assertFalse(audioInputA.isCapturing)
+            assertFalse(fgA.isRunning)
+            assertTrue(focusA.abandoned)
+            assertEquals(0, engineA.uploadQueue.pendingCount())
+            assertFalse(dirA.exists(), "Server A voice-capture directory must be wiped on logout")
+
+            // Late PCM frame arriving after logout MUST be dropped and MUST NOT recreate files
+            assertEquals(null, engineA.onPcmFrame(pcmChunk(1_000)))
+            assertFalse(dirA.exists(), "Late PCM frames after abort must not rewrite disk")
+            assertTrue(serverBMarker.isFile, "Server B isolated storage must remain untouched")
+        }
+
+    @Test
+    fun `finalizeCapture defaults consentAck to false and respects explicit opt-in`(@TempDir tempDir: File) =
+        runTest {
+            val syncClient = RecordingSyncClient()
+            val endpoint = ServerEndpoint("srv-1", "https://box.example.com")
+            val engine = VoiceCaptureEngine(
+                storageRootDir = tempDir,
+                foregroundController = FakeForegroundController(),
+                audioFocusController = FakeAudioFocusController(),
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = FakeAudioInputSource(),
+                syncClient = syncClient,
+                storageSpaceProvider = object : StorageSpaceProvider {
+                    override fun usableBytes(directory: File): Long = 500L * 1024L * 1024L
+                },
+            )
+
+            assertTrue(engine.startCapture(VoiceCaptureStartRequest(endpoint = endpoint, deviceId = "d1")))
+            engine.finalizeCapture(endpoint = endpoint, title = "Default Consent")
+            assertEquals(false, syncClient.finalizedRequests.last().consentAck)
+
+            assertTrue(engine.startCapture(VoiceCaptureStartRequest(endpoint = endpoint, deviceId = "d1")))
+            engine.finalizeCapture(endpoint = endpoint, title = "Explicit Consent", consentAck = true)
+            assertEquals(true, syncClient.finalizedRequests.last().consentAck)
+        }
+
+    @Test
+    fun `AndroidMicrophoneForegroundService uses START_NOT_STICKY and stops on null intent restart`() {
+        assertEquals(
+            android.app.Service.START_NOT_STICKY,
+            AndroidMicrophoneForegroundService.SERVICE_START_MODE,
+        )
+        assertEquals(
+            AndroidMicrophoneForegroundService.MicServiceStartDisposition.STOP_SELF,
+            AndroidMicrophoneForegroundService.resolveStartDisposition(null),
+        )
+        assertEquals(
+            AndroidMicrophoneForegroundService.MicServiceStartDisposition.STOP_SELF,
+            AndroidMicrophoneForegroundService.resolveStartDisposition(AndroidMicrophoneForegroundService.ACTION_STOP),
+        )
+        assertEquals(
+            AndroidMicrophoneForegroundService.MicServiceStartDisposition.START_FOREGROUND,
+            AndroidMicrophoneForegroundService.resolveStartDisposition(AndroidMicrophoneForegroundService.ACTION_START),
+        )
+        assertEquals(
+            AndroidMicrophoneForegroundService.MicServiceStartDisposition.START_FOREGROUND,
+            AndroidMicrophoneForegroundService.resolveStartDisposition(AndroidMicrophoneForegroundService.ACTION_UPDATE),
+        )
+    }
+
+    @Test
+    fun `concurrent onPcmFrame and abortAndPurgeStorage leaves zero WAV or queue files on disk`(@TempDir tempDir: File) =
+        runTest {
+            val serverDir = VoiceCaptureEngine.serverStorageDir(tempDir, "srv-race")
+            val engine = VoiceCaptureEngine(
+                storageRootDir = serverDir,
+                foregroundController = FakeForegroundController(),
+                audioFocusController = FakeAudioFocusController(),
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = FakeAudioInputSource(), // stop() returns immediately without joining producer thread
+                syncClient = RecordingSyncClient(offline = true),
+                writerConfig = SegmentWriterConfig(
+                    sampleRateHz = 16_000,
+                    minSegmentDurationMs = 1_000L,
+                    maxSegmentDurationMs = 1_000L,
+                    minFreeStorageBytes = 1024L,
+                ),
+                storageSpaceProvider = object : StorageSpaceProvider {
+                    override fun usableBytes(directory: File): Long = 500L * 1024L * 1024L
+                },
+            )
+
+            assertTrue(
+                engine.startCapture(
+                    VoiceCaptureStartRequest(
+                        endpoint = ServerEndpoint("srv-race", "https://race.example.com"),
+                        deviceId = "android-race",
+                    ),
+                ),
+            )
+
+            val startedLatch = java.util.concurrent.CountDownLatch(1)
+            val stopProducer = java.util.concurrent.atomic.AtomicBoolean(false)
+            val chunk = pcmChunk(500, amplitude = 4000)
+
+            val audioThread = Thread {
+                startedLatch.countDown()
+                while (!stopProducer.get()) {
+                    engine.onPcmFrame(chunk)
+                }
+            }
+            audioThread.start()
+            assertTrue(startedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            Thread.sleep(25)
+
+            // Concurrently abort & purge while zombie audio thread continues invoking onPcmFrame
+            engine.abortAndPurgeStorage(reason = "logout_race")
+            Thread.sleep(25)
+            stopProducer.set(true)
+            audioThread.join(2_000)
+
+            assertEquals(CaptureSessionState.IDLE, engine.snapshot.value.state)
+            assertEquals(0, engine.uploadQueue.pendingCount())
+            assertFalse(serverDir.exists(), "Concurrent onPcmFrame must never recreate WAV or queue files after purge")
+        }
 }

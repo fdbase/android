@@ -746,8 +746,8 @@ class HubViewModel internal constructor(
                 savedStateHandle[KEY_BASE_URL] = active.baseUrl
                 return active
             }
-            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty().ifBlank { "_pending" }
-            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty().ifBlank { "https://localhost" }
+            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty()
+            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty()
             return ServerEndpoint(serverId = savedId, baseUrl = savedUrl)
         }
     }

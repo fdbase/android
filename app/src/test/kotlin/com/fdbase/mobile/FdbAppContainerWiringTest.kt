@@ -9,28 +9,56 @@ import org.junit.jupiter.api.Test
 import java.io.File
 
 /**
- * Verifies production DI wiring in [FdbAppContainer] so voice capture never silently falls back
- * to [NoOpPhoneCallStateObserver].
+ * Verifies production Hilt DI wiring in [com.fdbase.mobile.di.FdbServerRegistry] and
+ * [com.fdbase.mobile.di.AppModule] so voice capture never silently falls back to
+ * [NoOpPhoneCallStateObserver] and ontology batch queries remain wired through the routing client.
  */
 class FdbAppContainerWiringTest {
 
     @Test
-    fun `production FdbAppContainer injects AndroidPhoneCallStateObserver into VoiceCaptureEngine`() {
+    fun `production FdbServerRegistry injects AndroidPhoneCallStateObserver into VoiceCaptureEngine`() {
         val repoRoot = locateAndroidRoot()
-        val containerFile = File(repoRoot, "app/src/main/kotlin/com/fdbase/mobile/FdbAppContainer.kt")
-        assertTrue(containerFile.isFile, "Expected FdbAppContainer.kt at ${containerFile.path}")
+        val registryFile = File(repoRoot, "app/src/main/kotlin/com/fdbase/mobile/di/FdbServerRegistry.kt")
+        assertTrue(registryFile.isFile, "Expected FdbServerRegistry.kt at ${registryFile.path}")
 
-        val source = containerFile.readText()
+        val source = registryFile.readText()
         assertFalse(
             source.contains("NoOpPhoneCallStateObserver"),
-            "Production FdbAppContainer must not reference NoOpPhoneCallStateObserver",
+            "Production FdbServerRegistry must not reference NoOpPhoneCallStateObserver",
         )
 
         val engineBlock = extractConstructorCallBlock(source, "VoiceCaptureEngine")
-        assertTrue(engineBlock != null, "Expected VoiceCaptureEngine(...) construction in FdbAppContainer")
+        assertTrue(engineBlock != null, "Expected VoiceCaptureEngine(...) construction in FdbServerRegistry")
         assertTrue(
             engineBlock!!.contains("phoneCallObserver = AndroidPhoneCallStateObserver(appContext)"),
-            "FdbAppContainer must explicitly wire phoneCallObserver = AndroidPhoneCallStateObserver(appContext), got:\n$engineBlock",
+            "FdbServerRegistry must explicitly wire phoneCallObserver = AndroidPhoneCallStateObserver(appContext), got:\n$engineBlock",
+        )
+        assertTrue(
+            source.contains("override suspend fun batchQueryOntology("),
+            "OriginRoutingFdbaseApiClient in FdbServerRegistry must delegate batchQueryOntology",
+        )
+    }
+
+    @Test
+    fun `production AppModule binds FdbServerRegistry as VoiceCaptureEngineProvider and FdbaseApiClient`() {
+        val repoRoot = locateAndroidRoot()
+        val moduleFile = File(repoRoot, "app/src/main/kotlin/com/fdbase/mobile/di/AppModule.kt")
+        assertTrue(moduleFile.isFile, "Expected AppModule.kt at ${moduleFile.path}")
+
+        val source = moduleFile.readText()
+        assertFalse(
+            source.contains("NoOpPhoneCallStateObserver"),
+            "Production AppModule must not reference NoOpPhoneCallStateObserver",
+        )
+        assertTrue(
+            source.contains("fun provideVoiceCaptureEngineProvider(") &&
+                source.contains("registry: FdbServerRegistry"),
+            "AppModule must provide VoiceCaptureEngineProvider via FdbServerRegistry",
+        )
+        assertTrue(
+            source.contains("fun provideFdbaseApiClient(") &&
+                source.contains("registry.apiClient"),
+            "AppModule must provide FdbaseApiClient via FdbServerRegistry.apiClient",
         )
     }
 

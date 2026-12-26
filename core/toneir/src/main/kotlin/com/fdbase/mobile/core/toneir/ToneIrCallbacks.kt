@@ -20,6 +20,8 @@ data class ToneIrCallbacks(
     val onFormSubmit: (blockId: String, actionUri: String?, values: Map<String, String>) -> Unit = { _, _, _ -> },
     val onFilterChange: (blockId: String, activeFilters: Map<String, String>) -> Unit = { _, _ -> },
     val onOpenDeepLink: (uri: String) -> Unit = {},
+    val actionStatusByBlockId: Map<String, ToneIrActionStatus> = emptyMap(),
+    val onActionSuspend: (suspend (actionUri: String, params: Map<String, String>) -> ToneIrActionStatus)? = null,
 )
 
 @Immutable

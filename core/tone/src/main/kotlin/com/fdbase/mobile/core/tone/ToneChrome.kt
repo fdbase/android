@@ -1,6 +1,8 @@
 package com.fdbase.mobile.core.tone
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -21,7 +23,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -29,26 +30,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.fdbase.mobile.core.tone.tokens.ToneTokens
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -192,7 +193,7 @@ fun ToneBottomBar(
                                 ToneText(
                                     text = item.label,
                                     color = tint,
-                                    style = if (isSelected) ToneTheme.typography.xs else ToneTheme.typography.xs,
+                                    style = ToneTheme.typography.xs,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -214,7 +215,9 @@ fun ToneBottomBar(
 
 /**
  * Pure Foundation modal bottom sheet (`bgPopover` solid surface, `scrim` backdrop,
- * `36×4dp` drag handle, swipe-to-dismiss, `navigationBarsPadding()` + `imePadding()`).
+ * top-only G² continuous superellipse corners, `36×4dp` drag handle, smooth `Animatable`
+ * swipe-to-dismiss rebound, `MutableTransitionState` enter/exit transitions within `<= 300ms`,
+ * accessibility dismiss semantics, `navigationBarsPadding()` + `imePadding()`).
  */
 @Composable
 fun ToneBottomSheet(
@@ -224,19 +227,31 @@ fun ToneBottomSheet(
     title: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    if (!visible) return
+    val transitionState = remember { MutableTransitionState(false) }
+    transitionState.targetState = visible
+    if (!transitionState.currentState && !transitionState.targetState) {
+        return
+    }
 
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
     val motion = ToneTheme.motion
-    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+    val scope = rememberCoroutineScope()
+    val dragOffsetPx = remember { Animatable(0f) }
 
-    val sheetShape = RoundedCornerShape(
-        topStart = ToneTokens.Radii.xl,
-        topEnd = ToneTokens.Radii.xl,
-        bottomStart = 0.dp,
-        bottomEnd = 0.dp,
-    )
+    LaunchedEffect(visible) {
+        if (visible) {
+            dragOffsetPx.snapTo(0f)
+        }
+    }
+
+    val sheetShape = remember {
+        ToneSquircleShape(
+            radius = ToneTokens.Radii.xl,
+            smoothing = ToneTokens.CORNER_SMOOTHING,
+            topOnly = true,
+        )
+    }
 
     Dialog(
         onDismissRequest = onDismissRequest,
@@ -246,27 +261,51 @@ fun ToneBottomSheet(
         ),
     ) {
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(colors.scrim)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismissRequest,
-                ),
+            modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.BottomCenter,
         ) {
             AnimatedVisibility(
-                visible = true,
-                enter = fadeIn(motion.gentleSpec()) + slideInVertically(motion.gentleSpec()) { it / 2 },
+                visibleState = transitionState,
+                enter = fadeIn(motion.fluidSpec()),
+                exit = fadeOut(motion.snappySpec()),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.scrim)
+                        .semantics {
+                            contentDescription = "关闭底部面板"
+                            dismiss(label = "关闭底部面板") {
+                                onDismissRequest()
+                                true
+                            }
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClickLabel = "关闭底部面板",
+                            onClick = onDismissRequest,
+                        ),
+                )
+            }
+
+            AnimatedVisibility(
+                visibleState = transitionState,
+                enter = fadeIn(motion.fluidSpec()) + slideInVertically(motion.fluidSpec()) { it / 2 },
                 exit = fadeOut(motion.snappySpec()) + slideOutVertically(motion.snappySpec()) { it / 2 },
             ) {
                 Column(
                     modifier = modifier
                         .fillMaxWidth()
-                        .offset { IntOffset(0, dragOffsetPx.roundToInt().coerceAtLeast(0)) }
+                        .offset { IntOffset(0, dragOffsetPx.value.roundToInt().coerceAtLeast(0)) }
                         .clip(sheetShape)
                         .background(colors.bgPopover, sheetShape)
+                        .semantics {
+                            dismiss(label = "关闭底部面板") {
+                                onDismissRequest()
+                                true
+                            }
+                        }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -275,14 +314,20 @@ fun ToneBottomSheet(
                         .draggable(
                             orientation = Orientation.Vertical,
                             state = rememberDraggableState { delta ->
-                                dragOffsetPx = (dragOffsetPx + delta).coerceAtLeast(0f)
+                                scope.launch {
+                                    dragOffsetPx.snapTo((dragOffsetPx.value + delta).coerceAtLeast(0f))
+                                }
                             },
                             onDragStopped = { velocity ->
-                                if (dragOffsetPx > 140f || velocity > 900f) {
-                                    dragOffsetPx = 0f
+                                if (dragOffsetPx.value > 140f || velocity > 900f) {
                                     onDismissRequest()
                                 } else {
-                                    dragOffsetPx = 0f
+                                    scope.launch {
+                                        dragOffsetPx.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = motion.snappySpec(),
+                                        )
+                                    }
                                 }
                             },
                         )
@@ -293,6 +338,21 @@ fun ToneBottomSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .defaultMinSize(minHeight = spacing.minTouchTarget)
+                            .semantics {
+                                contentDescription = "关闭面板手柄"
+                                dismiss(label = "关闭底部面板") {
+                                    onDismissRequest()
+                                    true
+                                }
+                            }
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button,
+                                onClickLabel = "关闭底部面板",
+                                onClick = onDismissRequest,
+                            )
                             .padding(top = spacing.space3, bottom = spacing.space2),
                         contentAlignment = Alignment.Center,
                     ) {

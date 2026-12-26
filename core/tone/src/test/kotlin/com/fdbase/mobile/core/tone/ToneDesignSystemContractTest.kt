@@ -35,10 +35,15 @@ class ToneDesignSystemContractTest {
             .createOutline(box, LayoutDirection.Ltr, density)
         assertTrue(unsmoothed is Outline.Rounded)
 
+        // Small radius fast path aligned to ToneTokens.Radii.sm (6.dp)
+        val smFastPath = ToneSquircleShape(ToneTokens.Radii.sm)
+            .createOutline(box, LayoutDirection.Ltr, density)
+        assertTrue(smFastPath is Outline.Rounded, "Radii.sm (6.dp) should take Outline.Rounded fast path")
+
         val pill = ToneSquircleShape(ToneTokens.Radii.pill).createOutline(box, LayoutDirection.Ltr, density)
         assertTrue(pill is Outline.Rounded)
 
-        // Verify G² superellipse(1.75) Bezier control point monotonicity and clamping
+        // Verify true G² superellipse(1.75) Bezier control point monotonicity, B''(0) == (0,0), and κ(0) == 0
         val squircle = ToneSquircleGeometry.compute(
             width = box.width,
             height = box.height,
@@ -46,8 +51,14 @@ class ToneDesignSystemContractTest {
             smoothing = ToneTokens.CORNER_SMOOTHING,
         )
         assertEquals(0.186f, squircle.apex, 0.005f)
+        assertEquals(0f, squircle.c2y, 1e-6f)
         assertTrue(1f > squircle.c1x && squircle.c1x > squircle.c2x)
-        assertTrue(squircle.c2x > squircle.apex && squircle.apex > squircle.c2y && squircle.c2y > 0f)
+        assertTrue(squircle.c2x > squircle.apex && squircle.apex > 0f)
+        val (ddx0, ddy0) = squircle.secondDerivativeAtJoin()
+        assertEquals(0f, ddx0, 1e-4f, "Second derivative X at straight-edge join t=0 must be 0")
+        assertEquals(0f, ddy0, 1e-4f, "Second derivative Y at straight-edge join t=0 must be 0")
+        assertEquals(0f, squircle.curvatureAtJoin(), 1e-5f, "Curvature κ(0) at straight-edge join must be 0")
+        assertTrue(squircle.curvatureAtApex() > 0f, "Curvature at 45-degree apex must be positive")
         assertTrue(squircle.extentX <= box.width / 2f)
         assertTrue(squircle.extentY <= box.height / 2f)
 
@@ -59,6 +70,50 @@ class ToneDesignSystemContractTest {
             smoothing = 0f,
         )
         assertEquals(0.2929f, circle.apex, 0.002f)
+    }
+
+    @Test
+    fun `ToneTokens exposes Elevation, Motion Durations, PressScale, exact settleMs, and DangerOutline contrast`() {
+        assertEquals(1.dp, ToneTokens.Elevation.card.androidElevation)
+        assertEquals(2.dp, ToneTokens.Elevation.sm.androidElevation)
+        assertEquals(6.dp, ToneTokens.Elevation.popover.androidElevation)
+        assertEquals(12.dp, ToneTokens.Elevation.modal.androidElevation)
+        assertEquals(0.035f, ToneTokens.Elevation.card.lightShadowAlpha, 1e-5f)
+
+        assertEquals(300, ToneTokens.Motion.Durations.sheet)
+        assertEquals(180, ToneTokens.Motion.Durations.pageEnter)
+        assertEquals(120, ToneTokens.Motion.Durations.pageExit)
+        assertEquals(0.98f, ToneTokens.Motion.PressScale.button, 1e-5f)
+        assertEquals(0.95f, ToneTokens.Motion.PressScale.icon, 1e-5f)
+        assertEquals(0.99f, ToneTokens.Motion.PressScale.card, 1e-5f)
+
+        // Exact settleMs (not roundedSettleMs)
+        assertEquals(231, ToneTokens.Motion.snappy.settleMs)
+        assertEquals(225, ToneTokens.Motion.pressRelease.settleMs)
+        assertEquals(260, ToneTokens.Motion.fluid.settleMs)
+        assertEquals(288, ToneTokens.Motion.tactile.settleMs)
+        assertEquals(362, ToneTokens.Motion.gentle.settleMs)
+
+        // DangerOutline border & text contrast invariants in both Light and Dark
+        listOf("Light" to ToneTokens.LightColors, "Dark" to ToneTokens.DarkColors).forEach { (mode, p) ->
+            assertTrue(
+                ToneContrast.contrastRatio(p.danger, p.bgSurface) >= ToneContrast.MIN_NON_TEXT_CONTRAST,
+                "$mode DangerOutline border (danger on bgSurface) must be >= 3.0:1",
+            )
+            assertTrue(
+                ToneContrast.contrastRatio(p.dangerInk, p.bgSurface) >= ToneContrast.MIN_TEXT_CONTRAST,
+                "$mode DangerOutline text (dangerInk on bgSurface) must be >= 4.5:1",
+            )
+            // Sequential heatmap colors + bestInkOn must always satisfy >= 4.5:1
+            listOf(p.chartSeq1, p.chartSeq2, p.chartSeq3, p.chartSeq4, p.chartSeq5).forEachIndexed { idx, fill ->
+                val ink = ToneContrast.bestInkOn(fill)
+                val ratio = ToneContrast.contrastRatio(ink, fill)
+                assertTrue(
+                    ratio >= ToneContrast.MIN_TEXT_CONTRAST,
+                    "$mode chartSeq${idx + 1} with bestInkOn must be >= 4.5:1, got $ratio",
+                )
+            }
+        }
     }
 
     @Test

@@ -250,6 +250,23 @@ def extract_spacing(data: dict[str, Any]) -> dict[str, float]:
     return out
 
 
+def parse_superellipse_exponent(raw: Any, default: float = 1.75) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if isinstance(raw, str):
+        m = re.search(r"superellipse\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)", raw.strip(), re.IGNORECASE)
+        if m:
+            return float(m.group(1))
+    return default
+
+
+def extract_superellipse_exponent(data: dict[str, Any]) -> float:
+    section = data.get("radii", data.get("radius"))
+    if isinstance(section, dict):
+        return parse_superellipse_exponent(section.get("cornerShape"), default=1.75)
+    return 1.75
+
+
 def extract_radii(data: dict[str, Any]) -> tuple[dict[str, float], float]:
     section = data.get("radii", data.get("radius"))
     if not isinstance(section, dict) or not section:
@@ -352,8 +369,8 @@ def extract_springs(data: dict[str, Any]) -> dict[str, dict[str, float | int]]:
 
         compose_stiffness = parse_numeric(compose_cfg.get("stiffness", stiffness / mass))
         duration_ms_raw = entry.get(
-            "roundedSettleMs",
-            entry.get("settleMs", entry.get("durationMs", entry.get("duration_ms", 220))),
+            "settleMs",
+            entry.get("roundedSettleMs", entry.get("durationMs", entry.get("duration_ms", 220))),
         )
         duration_ms = int(round(parse_numeric(duration_ms_raw)))
 
@@ -367,6 +384,60 @@ def extract_springs(data: dict[str, Any]) -> dict[str, dict[str, float | int]]:
         }
     if not out:
         raise ValueError("No spring presets found in tone-tokens.json")
+    return out
+
+
+def extract_elevation(data: dict[str, Any]) -> dict[str, dict[str, float]]:
+    section = data.get("elevation")
+    if not isinstance(section, dict):
+        return {}
+    levels = section.get("levels")
+    if not isinstance(levels, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for raw_key in sorted(levels.keys()):
+        entry = levels[raw_key]
+        if not isinstance(entry, dict):
+            continue
+        out[to_camel_case(raw_key)] = {
+            "light_shadow_alpha": clamp01(parse_numeric(entry.get("lightShadowAlpha", 0.04))),
+            "dark_shadow_alpha": clamp01(parse_numeric(entry.get("darkShadowAlpha", 0.32))),
+            "blur": parse_numeric(entry.get("blurPtDp", entry.get("blur", 0.0))),
+            "offset_y": parse_numeric(entry.get("offsetYPtDp", entry.get("offsetY", 0.0))),
+            "android_elevation": parse_numeric(entry.get("androidElevationDp", entry.get("elevation", 0.0))),
+        }
+    return out
+
+
+def extract_motion_durations(data: dict[str, Any]) -> dict[str, int]:
+    motion = data.get("motion")
+    if not isinstance(motion, dict):
+        return {}
+    raw_durations = motion.get("durationsMs", motion.get("durations_ms"))
+    if not isinstance(raw_durations, dict):
+        return {}
+    out: dict[str, int] = {}
+    for raw_key in sorted(raw_durations.keys()):
+        try:
+            out[to_camel_case(raw_key)] = int(round(parse_numeric(raw_durations[raw_key])))
+        except ValueError:
+            continue
+    return out
+
+
+def extract_press_scale(data: dict[str, Any]) -> dict[str, float]:
+    motion = data.get("motion")
+    if not isinstance(motion, dict):
+        return {}
+    raw_press = motion.get("pressScale", motion.get("press_scale"))
+    if not isinstance(raw_press, dict):
+        return {}
+    out: dict[str, float] = {}
+    for raw_key in sorted(raw_press.keys()):
+        try:
+            out[to_camel_case(raw_key)] = round(parse_numeric(raw_press[raw_key]), 4)
+        except ValueError:
+            continue
     return out
 
 
@@ -424,8 +495,12 @@ def generate_kotlin(data: dict[str, Any]) -> str:
     light_colors, dark_colors = extract_colors(data)
     spacing = extract_spacing(data)
     radii, corner_smoothing = extract_radii(data)
+    superellipse_exponent = extract_superellipse_exponent(data)
     typography = extract_typography(data)
     springs = extract_springs(data)
+    motion_durations = extract_motion_durations(data)
+    press_scale = extract_press_scale(data)
+    elevation_levels = extract_elevation(data)
     touch_targets = extract_touch_targets(data)
 
     color_keys = sorted(light_colors.keys())
@@ -475,10 +550,19 @@ def generate_kotlin(data: dict[str, Any]) -> str:
         "    )",
         "}",
         "",
+        "@Immutable",
+        "data class ToneElevationLevel(",
+        "    val lightShadowAlpha: Float,",
+        "    val darkShadowAlpha: Float,",
+        "    val blur: Dp,",
+        "    val offsetY: Dp,",
+        "    val androidElevation: Dp,",
+        ")",
+        "",
         "object ToneTokens {",
         f'    const val SPEC_VERSION: String = "{spec_version}"',
         f'    const val BRAND_CODE: String = "{brand_code}"',
-        "    const val SUPERELLIPSE_EXPONENT: Float = 1.75f",
+        f"    const val SUPERELLIPSE_EXPONENT: Float = {fmt_float(superellipse_exponent)}f",
         f"    const val CORNER_SMOOTHING: Float = {fmt_float(corner_smoothing)}f",
         "",
         "    val LightColors: ToneColorPalette = ToneColorPalette(",
@@ -533,6 +617,20 @@ def generate_kotlin(data: dict[str, Any]) -> str:
     lines.extend([
         "    }",
         "",
+        "    object Elevation {",
+    ])
+    for key, elev in elevation_levels.items():
+        lines.append(
+            f"        val {safe_kotlin_ident(key)}: ToneElevationLevel = ToneElevationLevel("
+            f"lightShadowAlpha = {fmt_float(elev['light_shadow_alpha'])}f, "
+            f"darkShadowAlpha = {fmt_float(elev['dark_shadow_alpha'])}f, "
+            f"blur = {fmt_num(elev['blur'])}.dp, "
+            f"offsetY = {fmt_num(elev['offset_y'])}.dp, "
+            f"androidElevation = {fmt_num(elev['android_elevation'])}.dp)"
+        )
+    lines.extend([
+        "    }",
+        "",
         "    object Motion {",
     ])
     for key, sp in springs.items():
@@ -542,6 +640,18 @@ def generate_kotlin(data: dict[str, Any]) -> str:
             f"stiffness = {fmt_float(float(sp['compose_stiffness']))}f, "
             f"settleMs = {int(sp['duration_ms'])})"
         )
+    if motion_durations:
+        lines.append("")
+        lines.append("        object Durations {")
+        for key, ms in motion_durations.items():
+            lines.append(f"            const val {safe_kotlin_ident(key)}: Int = {ms}")
+        lines.append("        }")
+    if press_scale:
+        lines.append("")
+        lines.append("        object PressScale {")
+        for key, scale in press_scale.items():
+            lines.append(f"            const val {safe_kotlin_ident(key)}: Float = {fmt_float(scale)}f")
+        lines.append("        }")
     lines.extend([
         "    }",
         "}",

@@ -71,8 +71,27 @@ SAMPLE_TOKENS_CATEGORIZED = {
         "semanticPtDp": {"cardPadding": 20},
     },
     "radii": {
+        "cornerShape": "superellipse(1.82)",
         "cornerSmoothing": 0.65,
         "scalePtDp": {"sm": 6, "md": 10, "pill": 9999},
+    },
+    "elevation": {
+        "levels": {
+            "card": {
+                "lightShadowAlpha": 0.035,
+                "darkShadowAlpha": 0.32,
+                "blurPtDp": 3,
+                "offsetYPtDp": 1,
+                "androidElevationDp": 1,
+            },
+            "sm": {
+                "lightShadowAlpha": 0.06,
+                "darkShadowAlpha": 0.42,
+                "blurPtDp": 10,
+                "offsetYPtDp": 4,
+                "androidElevationDp": 2,
+            },
+        }
     },
     "touchTargets": {
         "androidMinDp": 48,
@@ -85,16 +104,26 @@ SAMPLE_TOKENS_CATEGORIZED = {
         }
     },
     "motion": {
+        "durationsMs": {
+            "instant": 75,
+            "sheet": 300,
+        },
+        "pressScale": {
+            "button": 0.98,
+            "icon": 0.95,
+            "card": 0.99,
+        },
         "springs": {
             "snappy": {
                 "stiffness": 520,
                 "damping": 38,
                 "mass": 0.9,
                 "dampingRatio": 0.8783,
+                "settleMs": 231,
                 "roundedSettleMs": 240,
                 "compose": {"dampingRatio": 0.878, "stiffness": 577.8},
             }
-        }
+        },
     },
 }
 
@@ -135,7 +164,29 @@ class TestGenerateToneTokens(unittest.TestCase):
         self.assertIn("val pill: Dp = 9999.dp", kt1)
         self.assertIn("val size2xl: ToneTypeScaleSpec", kt1)
         self.assertIn("stiffness = 577.8f", kt1)
+        self.assertIn("settleMs = 231", kt1)
+        self.assertIn("const val SUPERELLIPSE_EXPONENT: Float = 1.82f", kt1)
+        self.assertIn("object Elevation {", kt1)
+        self.assertIn("val card: ToneElevationLevel = ToneElevationLevel(lightShadowAlpha = 0.035f, darkShadowAlpha = 0.32f, blur = 3.dp, offsetY = 1.dp, androidElevation = 1.dp)", kt1)
+        self.assertIn("object Durations {", kt1)
+        self.assertIn("const val sheet: Int = 300", kt1)
+        self.assertIn("object PressScale {", kt1)
+        self.assertIn("const val button: Float = 0.98f", kt1)
         self.assertIn("val iconMd: Dp = 16.dp", kt1)
+
+    def test_exact_settle_ms_preferred_over_rounded_and_fallback_when_absent(self) -> None:
+        kt = GEN.generate_kotlin(SAMPLE_TOKENS_CATEGORIZED)
+        self.assertIn("settleMs = 231", kt)
+        self.assertNotIn("settleMs = 240", kt)
+
+        fallback_fixture = json.loads(json.dumps(SAMPLE_TOKENS_CATEGORIZED))
+        del fallback_fixture["motion"]["springs"]["snappy"]["settleMs"]
+        kt_fallback = GEN.generate_kotlin(fallback_fixture)
+        self.assertIn("settleMs = 240", kt_fallback)
+
+    def test_superellipse_exponent_defaults_when_corner_shape_absent(self) -> None:
+        kt = GEN.generate_kotlin(SAMPLE_TOKENS_GROUPED)
+        self.assertIn("const val SUPERELLIPSE_EXPONENT: Float = 1.75f", kt)
 
     def test_grouped_light_dark_schema_supported(self) -> None:
         kt = GEN.generate_kotlin(SAMPLE_TOKENS_GROUPED)

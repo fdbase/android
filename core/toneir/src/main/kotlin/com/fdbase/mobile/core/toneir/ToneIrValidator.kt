@@ -9,10 +9,13 @@ import com.fdbase.mobile.core.model.ToneIrValidationResult
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.doubleOrNull
+import java.util.Locale
 
 interface ToneIrValidator {
     fun validate(document: ToneIrDocument): ToneIrValidationResult
@@ -34,6 +37,9 @@ sealed interface ToneIrParseResult {
  * `server/pkg/extsdk/tone_ir.go` and `contracts/tone-ir-golden.json`.
  */
 object DefaultToneIrValidator : ToneIrValidator {
+    const val MAX_RAW_JSON_DEPTH: Int = 24
+    const val MAX_WRAPPER_DEPTH: Int = 4
+
     val FIELD_KEY_REGEX: Regex = Regex("^fld_[a-zA-Z0-9_]{1,60}$")
     val ONTOLOGY_URI_REGEX: Regex = Regex("^ontology://[a-z][a-z0-9_]{0,63}/[a-z][a-z0-9_]{0,63}$")
     val ACTION_URI_REGEX: Regex = Regex("^action://[a-z][a-z0-9_]{0,63}/[a-z][a-z0-9_]{0,63}$")
@@ -41,21 +47,50 @@ object DefaultToneIrValidator : ToneIrValidator {
 
     private val SINGLE_FIELD_KEY_NAMES: Set<String> = setOf(
         "field_key",
+        "fieldkey",
         "x_field_key",
         "y_field_key",
+        "value_field_key",
         "group_by_field_key",
     )
     private val LIST_FIELD_KEY_NAMES: Set<String> = setOf(
         "field_keys",
+        "fieldkeys",
         "filter_fields",
         "context_fields",
+    )
+    private val ONTOLOGY_URI_KEY_NAMES: Set<String> = setOf(
+        "ontology_uri",
+        "ontologyuri",
+    )
+    private val ACTION_URI_KEY_NAMES: Set<String> = setOf(
+        "action_uri",
+        "actionuri",
+    )
+    private val SOURCE_URI_KEY_NAMES: Set<String> = setOf(
+        "source",
+        "data_source",
+        "datasource",
+    )
+    private val TARGET_URI_KEY_NAMES: Set<String> = setOf(
+        "target",
+        "action_target",
+        "actiontarget",
+    )
+    private val CHART_TYPE_KEY_NAMES: Set<String> = setOf(
+        "chart_type",
+        "charttype",
+    )
+    private val PAPER_SIZE_KEY_NAMES: Set<String> = setOf(
+        "paper_size",
+        "papersize",
     )
 
     private val XSS_PATTERNS: List<Regex> = listOf(
         Regex("<\\s*/?\\s*(script|svg|iframe|object|embed|style|math|link|meta)\\b", RegexOption.IGNORE_CASE),
         Regex("(javascript|vbscript)\\s*:", RegexOption.IGNORE_CASE),
         Regex("data\\s*:\\s*(text/html|image/svg\\+xml|application/xhtml\\+xml)", RegexOption.IGNORE_CASE),
-        Regex("(^|[\\s\"'`<>/;])on[a-z]{2,20}\\s*=", RegexOption.IGNORE_CASE),
+        Regex("(^|[\\s\"'`<>/;])on[a-z]{2,24}\\s*=", RegexOption.IGNORE_CASE),
         Regex("\\bsrcdoc\\s*=", RegexOption.IGNORE_CASE),
         Regex("\\bexpression\\s*\\(", RegexOption.IGNORE_CASE),
     )
@@ -129,6 +164,18 @@ object DefaultToneIrValidator : ToneIrValidator {
                 ),
             )
         }
+        // Linear pre-scan guards kotlinx.serialization's recursive JSON parser against StackOverflowError.
+        if (exceedsRawJsonNestingDepth(rawJson, MAX_RAW_JSON_DEPTH)) {
+            return ToneIrValidationResult.Invalid(
+                listOf(
+                    ToneIrValidationIssue(
+                        path = "$",
+                        code = "max_depth_exceeded",
+                        message = "Tone IR JSON nesting depth exceeds limit ($MAX_RAW_JSON_DEPTH)",
+                    ),
+                ),
+            )
+        }
         val element = runCatching { jsonParser.parseToJsonElement(rawJson) }.getOrElse {
             return ToneIrValidationResult.Invalid(
                 listOf(
@@ -144,11 +191,80 @@ object DefaultToneIrValidator : ToneIrValidator {
     }
 
     fun parseAndValidate(rawJson: String): ToneIrParseResult {
-        val validation = validateRawJson(rawJson)
+        val rawByteSize = rawJson.toByteArray(Charsets.UTF_8).size
+        if (rawByteSize > ToneIrDocument.MAX_RAW_BYTES) {
+            return ToneIrParseResult.Invalid(
+                ToneIrValidationResult.Invalid(
+                    listOf(
+                        ToneIrValidationIssue(
+                            path = "$",
+                            code = "max_raw_bytes_exceeded",
+                            message = "Tone IR document size ($rawByteSize bytes) exceeds maxRawBytes (${ToneIrDocument.MAX_RAW_BYTES})",
+                        ),
+                    ),
+                ),
+            )
+        }
+        if (exceedsRawJsonNestingDepth(rawJson, MAX_RAW_JSON_DEPTH)) {
+            return ToneIrParseResult.Invalid(
+                ToneIrValidationResult.Invalid(
+                    listOf(
+                        ToneIrValidationIssue(
+                            path = "$",
+                            code = "max_depth_exceeded",
+                            message = "Tone IR JSON nesting depth exceeds limit ($MAX_RAW_JSON_DEPTH)",
+                        ),
+                    ),
+                ),
+            )
+        }
+        val element = runCatching { jsonParser.parseToJsonElement(rawJson) }.getOrElse {
+            return ToneIrParseResult.Invalid(
+                ToneIrValidationResult.Invalid(
+                    listOf(
+                        ToneIrValidationIssue(
+                            path = "$",
+                            code = "invalid_json",
+                            message = "Malformed JSON payload for Tone IR document",
+                        ),
+                    ),
+                ),
+            )
+        }
+        return parseAndValidateElement(element, rawByteSize = rawByteSize)
+    }
+
+    fun parseAndValidateElement(
+        element: JsonElement,
+        rawByteSize: Int? = null,
+    ): ToneIrParseResult {
+        val validation = validateJsonElement(element, rawByteSize = rawByteSize)
         if (validation is ToneIrValidationResult.Invalid) {
             return ToneIrParseResult.Invalid(validation)
         }
-        val document = runCatching { jsonParser.decodeFromString<ToneIrDocument>(rawJson) }.getOrElse {
+        val rootObj = element as? JsonObject ?: return ToneIrParseResult.Invalid(
+            ToneIrValidationResult.Invalid(
+                listOf(
+                    ToneIrValidationIssue(
+                        path = "$",
+                        code = "invalid_root",
+                        message = "Tone IR document root must be a JSON object",
+                    ),
+                ),
+            ),
+        )
+        val unwrapped = unwrapToneIrObject(rootObj).first ?: return ToneIrParseResult.Invalid(
+            ToneIrValidationResult.Invalid(
+                listOf(
+                    ToneIrValidationIssue(
+                        path = "$",
+                        code = "invalid_wrapper",
+                        message = "Unable to unwrap tone_ir document object",
+                    ),
+                ),
+            ),
+        )
+        val document = runCatching { jsonParser.decodeFromJsonElement<ToneIrDocument>(unwrapped) }.getOrElse {
             return ToneIrParseResult.Invalid(
                 ToneIrValidationResult.Invalid(
                     listOf(
@@ -185,8 +301,8 @@ object DefaultToneIrValidator : ToneIrValidator {
             return ToneIrValidationResult.Invalid(issues)
         }
 
-        val rootObj = element as? JsonObject
-        if (rootObj == null) {
+        val outerObj = element as? JsonObject
+        if (outerObj == null) {
             issues.add(
                 ToneIrValidationIssue(
                     path = "$",
@@ -197,18 +313,36 @@ object DefaultToneIrValidator : ToneIrValidator {
             return ToneIrValidationResult.Invalid(issues)
         }
 
-        // 1. Walk raw JSON keys/values first so unknown keys (e.g., XSS object keys) cannot bypass validation.
-        walkRawJsonElement(rootObj, path = "$", issues = issues)
+        // 1. Walk raw JSON keys/values first (with hard depth cap <= 24) so unknown keys/XSS cannot bypass validation.
+        walkRawJsonElement(outerObj, path = "$", issues = issues, depth = 0, rawState = RawWalkState())
+        if (issues.any { it.code == "max_depth_exceeded" }) {
+            return ToneIrValidationResult.Invalid(issues)
+        }
+
+        // 2. Unwrap up to 4 layers of `{"tone_ir": ...}` wrapper (matching upstream server/pkg/extsdk/tone_ir.go).
+        val (rootObj, unwrapIssue) = unwrapToneIrObject(outerObj)
+        if (unwrapIssue != null || rootObj == null) {
+            if (unwrapIssue != null) issues.add(unwrapIssue)
+            return ToneIrValidationResult.Invalid(issues)
+        }
 
         val schemaVersionEl = rootObj["schema_version"]
-        if (schemaVersionEl != null) {
-            val schemaVersion = (schemaVersionEl as? JsonPrimitive)?.contentOrNull
-            if (schemaVersion != ToneIrDocument.SCHEMA_VERSION) {
+        if (schemaVersionEl != null && schemaVersionEl !is JsonNull) {
+            val schemaVersion = (schemaVersionEl as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            if (!schemaVersion.isNullOrEmpty() && schemaVersion != ToneIrDocument.SCHEMA_VERSION) {
                 issues.add(
                     ToneIrValidationIssue(
                         path = "schema_version",
                         code = "invalid_schema_version",
                         message = "Unsupported schema_version '$schemaVersion'; expected '${ToneIrDocument.SCHEMA_VERSION}'",
+                    ),
+                )
+            } else if (schemaVersion == null) {
+                issues.add(
+                    ToneIrValidationIssue(
+                        path = "schema_version",
+                        code = "invalid_schema_version",
+                        message = "schema_version must be a string matching '${ToneIrDocument.SCHEMA_VERSION}'",
                     ),
                 )
             }
@@ -237,6 +371,15 @@ object DefaultToneIrValidator : ToneIrValidator {
                 ),
             )
         }
+        if (rootObj.containsKey("blocks") && rawBlocks == null) {
+            issues.add(
+                ToneIrValidationIssue(
+                    path = "blocks",
+                    code = "invalid_block",
+                    message = "blocks must be a non-empty JSON array",
+                ),
+            )
+        }
         rawBlocks?.forEachIndexed { idx, child ->
             if (child is JsonObject) {
                 walkJsonBlock(child, path = "blocks[$idx]", depth = 1, state = state, issues = issues)
@@ -252,7 +395,6 @@ object DefaultToneIrValidator : ToneIrValidator {
         }
 
         if (issues.isEmpty()) {
-            // Also verify typed deserialization succeeds cleanly.
             val decoded = runCatching { jsonParser.decodeFromJsonElement<ToneIrDocument>(rootObj) }.getOrNull()
             if (decoded == null) {
                 issues.add(
@@ -278,6 +420,62 @@ object DefaultToneIrValidator : ToneIrValidator {
         } else {
             ToneIrValidationResult.Invalid(issues)
         }
+    }
+
+    private fun unwrapToneIrObject(outer: JsonObject): Pair<JsonObject?, ToneIrValidationIssue?> {
+        var current: JsonObject = outer
+        var unwrapDepth = 0
+        while ("tone_ir" in current) {
+            unwrapDepth += 1
+            if (unwrapDepth > MAX_WRAPPER_DEPTH) {
+                return null to ToneIrValidationIssue(
+                    path = "$",
+                    code = "wrapper_depth_exceeded",
+                    message = "tone_ir wrapper nesting exceeds limit ($MAX_WRAPPER_DEPTH)",
+                )
+            }
+            val nested = current["tone_ir"] as? JsonObject
+                ?: return null to ToneIrValidationIssue(
+                    path = "$.tone_ir",
+                    code = "invalid_wrapper",
+                    message = "tone_ir must be a JSON object",
+                )
+            current = nested
+        }
+        return current to null
+    }
+
+    private fun exceedsRawJsonNestingDepth(rawJson: String, maxDepth: Int): Boolean {
+        var inString = false
+        var escaped = false
+        var containerDepth = 0
+        for (ch in rawJson) {
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (inString) {
+                when (ch) {
+                    '\\' -> escaped = true
+                    '"' -> inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{', '[' -> {
+                    containerDepth += 1
+                    // Root container is walked at depth 0, so > maxDepth + 1 nested containers exceeds maxDepth.
+                    if (containerDepth > maxDepth + 1) {
+                        return true
+                    }
+                }
+                '}', ']' -> {
+                    if (containerDepth > 0) containerDepth -= 1
+                }
+            }
+        }
+        return false
     }
 
     private fun walkJsonBlock(
@@ -336,6 +534,36 @@ object DefaultToneIrValidator : ToneIrValidator {
                         message = "Unsupported chart_type '${chartType.orEmpty()}'",
                     ),
                 )
+            }
+            val dataArray = chartObj["data"] as? JsonArray
+            dataArray?.forEachIndexed { idx, ptEl ->
+                val ptObj = ptEl as? JsonObject ?: return@forEachIndexed
+                val rawVal = ptObj["value"]
+                if (rawVal != null) {
+                    val parsedVal = (rawVal as? JsonPrimitive)?.doubleOrNull
+                    if (parsedVal == null || !parsedVal.isFinite()) {
+                        issues.add(
+                            ToneIrValidationIssue(
+                                path = "$path.chart.data[$idx].value",
+                                code = "invalid_chart_value",
+                                message = "Chart point value must be a finite number",
+                            ),
+                        )
+                    }
+                }
+                val rawSecondary = ptObj["secondary"]
+                if (rawSecondary != null && rawSecondary !is JsonNull) {
+                    val parsedSec = (rawSecondary as? JsonPrimitive)?.doubleOrNull
+                    if (parsedSec == null || !parsedSec.isFinite()) {
+                        issues.add(
+                            ToneIrValidationIssue(
+                                path = "$path.chart.data[$idx].secondary",
+                                code = "invalid_chart_value",
+                                message = "Chart point secondary value must be a finite number",
+                            ),
+                        )
+                    }
+                }
             }
         } else if (type == ToneIrBlockKind.ChartBlock.wireName) {
             issues.add(
@@ -417,7 +645,7 @@ object DefaultToneIrValidator : ToneIrValidator {
             b.ontologyUri?.let { validateOntologyUri("$path.binding.ontology_uri", it, issues) }
             b.source?.let { src ->
                 checkStringXss("$path.binding.source", src, issues)
-                if (src.startsWith("ontology://")) {
+                if (src.startsWith("ontology://", ignoreCase = true)) {
                     validateOntologyUri("$path.binding.source", src, issues)
                 }
             }
@@ -436,7 +664,9 @@ object DefaultToneIrValidator : ToneIrValidator {
                 checkStringXss("$path.binding.form_fields[$i].label", f.label, issues)
                 checkStringXss("$path.binding.form_fields[$i].type", f.type, issues)
                 f.placeholder?.let { checkStringXss("$path.binding.form_fields[$i].placeholder", it, issues) }
-                f.default?.let { walkRawJsonElement(it, "$path.binding.form_fields[$i].default", issues) }
+                f.default?.let {
+                    walkRawJsonElement(it, "$path.binding.form_fields[$i].default", issues, depth = 0, rawState = RawWalkState())
+                }
                 f.options.forEachIndexed { oi, opt ->
                     checkStringXss("$path.binding.form_fields[$i].options[$oi].value", opt.value, issues)
                     checkStringXss("$path.binding.form_fields[$i].options[$oi].label", opt.label, issues)
@@ -455,6 +685,26 @@ object DefaultToneIrValidator : ToneIrValidator {
                 )
             }
             chart.data.forEachIndexed { i, pt ->
+                if (!pt.value.isFinite()) {
+                    issues.add(
+                        ToneIrValidationIssue(
+                            path = "$path.chart.data[$i].value",
+                            code = "invalid_chart_value",
+                            message = "Chart point value must be a finite number",
+                        ),
+                    )
+                }
+                pt.secondary?.let { sec ->
+                    if (!sec.isFinite()) {
+                        issues.add(
+                            ToneIrValidationIssue(
+                                path = "$path.chart.data[$i].secondary",
+                                code = "invalid_chart_value",
+                                message = "Chart point secondary value must be a finite number",
+                            ),
+                        )
+                    }
+                }
                 checkStringXss("$path.chart.data[$i].label", pt.label, issues)
                 pt.row?.let { checkStringXss("$path.chart.data[$i].row", it, issues) }
                 pt.col?.let { checkStringXss("$path.chart.data[$i].col", it, issues) }
@@ -475,7 +725,7 @@ object DefaultToneIrValidator : ToneIrValidator {
             act.actionUri?.let { validateActionUri("$path.action.action_uri", it, issues) }
             act.target?.let { tgt ->
                 checkStringXss("$path.action.target", tgt, issues)
-                if (tgt.startsWith("action://")) {
+                if (tgt.startsWith("action://", ignoreCase = true)) {
                     validateActionUri("$path.action.target", tgt, issues)
                 }
             }
@@ -483,7 +733,9 @@ object DefaultToneIrValidator : ToneIrValidator {
             act.submitLabel?.let { checkStringXss("$path.action.submit_label", it, issues) }
             act.format?.let { checkStringXss("$path.action.format", it, issues) }
             act.paperSize?.let { validatePaperSize("$path.action.paper_size", it, issues) }
-            act.params?.let { walkRawJsonElement(it, "$path.action.params", issues) }
+            act.params?.let {
+                walkRawJsonElement(it, "$path.action.params", issues, depth = 0, rawState = RawWalkState())
+            }
         }
 
         block.columns.forEachIndexed { i, col ->
@@ -496,14 +748,16 @@ object DefaultToneIrValidator : ToneIrValidator {
             checkStringXss("$path.parameters[$i].value", param.value, issues)
         }
         block.items.forEachIndexed { i, item ->
-            walkRawJsonElement(item, "$path.items[$i]", issues)
+            walkRawJsonElement(item, "$path.items[$i]", issues, depth = 0, rawState = RawWalkState())
         }
         block.rows.forEachIndexed { rIdx, row ->
             row.forEachIndexed { cIdx, cell ->
-                walkRawJsonElement(cell, "$path.rows[$rIdx][$cIdx]", issues)
+                walkRawJsonElement(cell, "$path.rows[$rIdx][$cIdx]", issues, depth = 0, rawState = RawWalkState())
             }
         }
-        block.props?.let { walkRawJsonElement(it, "$path.props", issues) }
+        block.props?.let {
+            walkRawJsonElement(it, "$path.props", issues, depth = 0, rawState = RawWalkState())
+        }
 
         block.children.forEachIndexed { idx, child ->
             walkBlock(child, path = "$path.children[$idx]", depth = depth + 1, state = state, issues = issues)
@@ -514,7 +768,23 @@ object DefaultToneIrValidator : ToneIrValidator {
         element: JsonElement,
         path: String,
         issues: MutableList<ToneIrValidationIssue>,
+        depth: Int,
+        rawState: RawWalkState,
     ) {
+        if (depth > MAX_RAW_JSON_DEPTH) {
+            if (!rawState.depthExceededReported) {
+                rawState.depthExceededReported = true
+                issues.add(
+                    ToneIrValidationIssue(
+                        path = path,
+                        code = "max_depth_exceeded",
+                        message = "Tone IR JSON nesting depth exceeds limit ($MAX_RAW_JSON_DEPTH)",
+                    ),
+                )
+            }
+            return
+        }
+
         when (element) {
             is JsonPrimitive -> {
                 if (element.isString) {
@@ -524,7 +794,7 @@ object DefaultToneIrValidator : ToneIrValidator {
 
             is JsonArray -> {
                 element.forEachIndexed { idx, item ->
-                    walkRawJsonElement(item, "$path[$idx]", issues)
+                    walkRawJsonElement(item, "$path[$idx]", issues, depth = depth + 1, rawState = rawState)
                 }
             }
 
@@ -541,7 +811,7 @@ object DefaultToneIrValidator : ToneIrValidator {
                         )
                     }
                     validateKeyedJsonValue(key, value, childPath, issues)
-                    walkRawJsonElement(value, childPath, issues)
+                    walkRawJsonElement(value, childPath, issues, depth = depth + 1, rawState = rawState)
                 }
             }
         }
@@ -553,42 +823,113 @@ object DefaultToneIrValidator : ToneIrValidator {
         path: String,
         issues: MutableList<ToneIrValidationIssue>,
     ) {
+        if (value is JsonNull) return
+        val lowerKey = key.lowercase(Locale.ROOT)
         when {
-            key in SINGLE_FIELD_KEY_NAMES -> {
-                val str = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
-                if (str != null) {
+            lowerKey in SINGLE_FIELD_KEY_NAMES || lowerKey.endsWith("field_key") -> {
+                val prim = value as? JsonPrimitive
+                val str = prim?.takeIf { it.isString }?.content
+                if (str == null) {
+                    issues.add(
+                        ToneIrValidationIssue(
+                            path = path,
+                            code = "invalid_field_key",
+                            message = "Field key '$key' must be a string matching fld_* pattern",
+                        ),
+                    )
+                } else {
                     validateFieldKey(path, str, issues)
                 }
             }
 
-            key in LIST_FIELD_KEY_NAMES -> {
-                if (value is JsonArray) {
-                    value.forEachIndexed { idx, item ->
+            lowerKey in LIST_FIELD_KEY_NAMES -> {
+                val arr = value as? JsonArray
+                if (arr == null) {
+                    issues.add(
+                        ToneIrValidationIssue(
+                            path = path,
+                            code = "invalid_field_key",
+                            message = "Field key list '$key' must be an array of fld_* strings",
+                        ),
+                    )
+                } else {
+                    arr.forEachIndexed { idx, item ->
                         val str = (item as? JsonPrimitive)?.takeIf { it.isString }?.content
-                        if (str != null) {
+                        if (str == null) {
+                            issues.add(
+                                ToneIrValidationIssue(
+                                    path = "$path[$idx]",
+                                    code = "invalid_field_key",
+                                    message = "Field key entry must be a string matching fld_* pattern",
+                                ),
+                            )
+                        } else {
                             validateFieldKey("$path[$idx]", str, issues)
                         }
                     }
                 }
             }
 
-            key == "ontology_uri" -> {
+            lowerKey in CHART_TYPE_KEY_NAMES -> {
+                val str = (value as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                if (!str.isNullOrEmpty() && ToneIrChartKind.fromWireName(str) == null) {
+                    issues.add(
+                        ToneIrValidationIssue(
+                            path = path,
+                            code = "unsupported_chart_type",
+                            message = "Unsupported chart_type '$str'",
+                        ),
+                    )
+                }
+            }
+
+            lowerKey in ONTOLOGY_URI_KEY_NAMES -> {
                 val str = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
-                if (str != null) {
+                if (str == null) {
+                    issues.add(
+                        ToneIrValidationIssue(
+                            path = path,
+                            code = "invalid_ontology_uri",
+                            message = "ontology_uri must be a canonical ontology://<ns>/<type> string",
+                        ),
+                    )
+                } else if (str.isNotEmpty()) {
                     validateOntologyUri(path, str, issues)
                 }
             }
 
-            key == "action_uri" -> {
+            lowerKey in ACTION_URI_KEY_NAMES -> {
                 val str = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
-                if (str != null) {
+                if (str == null) {
+                    issues.add(
+                        ToneIrValidationIssue(
+                            path = path,
+                            code = "invalid_action_uri",
+                            message = "action_uri must be a canonical action://<ns>/<type> string",
+                        ),
+                    )
+                } else if (str.isNotEmpty()) {
                     validateActionUri(path, str, issues)
                 }
             }
 
-            key == "paper_size" -> {
+            lowerKey in SOURCE_URI_KEY_NAMES -> {
                 val str = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
-                if (str != null) {
+                if (str != null && str.startsWith("ontology://", ignoreCase = true)) {
+                    validateOntologyUri(path, str, issues)
+                }
+            }
+
+            lowerKey in TARGET_URI_KEY_NAMES -> {
+                val str = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (str != null && str.startsWith("action://", ignoreCase = true)) {
+                    validateActionUri(path, str, issues)
+                }
+            }
+
+            lowerKey in PAPER_SIZE_KEY_NAMES -> {
+                val str = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (str != null && str.isNotEmpty()) {
                     validatePaperSize(path, str, issues)
                 }
             }
@@ -682,5 +1023,9 @@ object DefaultToneIrValidator : ToneIrValidator {
         var blockCount: Int = 0,
         var maxDepth: Int = 0,
         var countExceededReported: Boolean = false,
+    )
+
+    private class RawWalkState(
+        var depthExceededReported: Boolean = false,
     )
 }

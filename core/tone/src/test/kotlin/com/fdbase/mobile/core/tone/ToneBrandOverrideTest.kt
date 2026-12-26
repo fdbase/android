@@ -92,8 +92,20 @@ class ToneBrandOverrideTest {
         assertEquals(ToneColorParser.parseOrNull("#475569"), light.inkMuted)
         assertEquals(ToneColorParser.parseOrNull("#1D4ED8"), light.primary)
         assertEquals(ToneTokens.LightColors.inkOnPrimary, light.inkOnPrimary)
+        assertEquals(0.12f, light.accentSoft.alpha, 0.005f)
+        assertEquals(light.primary.red, light.accentSoft.red, 0.005f)
+        assertEquals(light.primary.green, light.accentSoft.green, 0.005f)
+        assertEquals(light.primary.blue, light.accentSoft.blue, 0.005f)
+        assertNotEquals(ToneTokens.LightColors.primaryHover, light.primaryHover)
+        assertNotEquals(ToneTokens.LightColors.primaryActive, light.primaryActive)
         assertTrue(
             ToneContrast.contrastRatio(light.inkOnPrimary, light.primary) >= ToneContrast.MIN_TEXT_CONTRAST,
+        )
+        assertTrue(
+            ToneContrast.contrastRatio(light.inkOnPrimary, light.primaryHover) >= ToneContrast.MIN_TEXT_CONTRAST,
+        )
+        assertTrue(
+            ToneContrast.contrastRatio(light.inkOnPrimary, light.primaryActive) >= ToneContrast.MIN_TEXT_CONTRAST,
         )
 
         val dark = override.applySafely(ToneTokens.DarkColors, darkTheme = true)
@@ -106,8 +118,18 @@ class ToneBrandOverrideTest {
         assertEquals(ToneColorParser.parseOrNull("#FACC15"), dark.primary)
         // Bright yellow accent in dark mode MUST pick dark ink for >= 4.5:1 contrast
         assertEquals(ToneTokens.LightColors.ink, dark.inkOnPrimary)
+        assertEquals(0.16f, dark.accentSoft.alpha, 0.005f)
+        assertEquals(dark.primary.red, dark.accentSoft.red, 0.005f)
+        assertNotEquals(ToneTokens.DarkColors.primaryHover, dark.primaryHover)
+        assertNotEquals(ToneTokens.DarkColors.primaryActive, dark.primaryActive)
         assertTrue(
             ToneContrast.contrastRatio(dark.inkOnPrimary, dark.primary) >= ToneContrast.MIN_TEXT_CONTRAST,
+        )
+        assertTrue(
+            ToneContrast.contrastRatio(dark.inkOnPrimary, dark.primaryHover) >= ToneContrast.MIN_TEXT_CONTRAST,
+        )
+        assertTrue(
+            ToneContrast.contrastRatio(dark.inkOnPrimary, dark.primaryActive) >= ToneContrast.MIN_TEXT_CONTRAST,
         )
     }
 

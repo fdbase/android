@@ -132,6 +132,15 @@ data class ToneSpringPreset(
     )
 }
 
+@Immutable
+data class ToneElevationLevel(
+    val lightShadowAlpha: Float,
+    val darkShadowAlpha: Float,
+    val blur: Dp,
+    val offsetY: Dp,
+    val androidElevation: Dp,
+)
+
 object ToneTokens {
     const val SPEC_VERSION: String = "1.3.0"
     const val BRAND_CODE: String = "TN-BRAND-111"
@@ -395,11 +404,37 @@ object ToneTokens {
         val xs: ToneTypeScaleSpec = ToneTypeScaleSpec(fontSize = 12.sp, lineHeight = 15.6.sp, fontWeight = 500, letterSpacingEm = 0.0f)
     }
 
+    object Elevation {
+        val card: ToneElevationLevel = ToneElevationLevel(lightShadowAlpha = 0.035f, darkShadowAlpha = 0.32f, blur = 3.dp, offsetY = 1.dp, androidElevation = 1.dp)
+        val modal: ToneElevationLevel = ToneElevationLevel(lightShadowAlpha = 0.13f, darkShadowAlpha = 0.64f, blur = 44.dp, offsetY = 20.dp, androidElevation = 12.dp)
+        val popover: ToneElevationLevel = ToneElevationLevel(lightShadowAlpha = 0.11f, darkShadowAlpha = 0.56f, blur = 28.dp, offsetY = 12.dp, androidElevation = 6.dp)
+        val sm: ToneElevationLevel = ToneElevationLevel(lightShadowAlpha = 0.06f, darkShadowAlpha = 0.42f, blur = 10.dp, offsetY = 4.dp, androidElevation = 2.dp)
+    }
+
     object Motion {
         val fluid: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.9f, stiffness = 494.1f, settleMs = 260)
-        val gentle: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.95f, stiffness = 320.0f, settleMs = 370)
-        val pressRelease: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.802f, stiffness = 1028.6f, settleMs = 230)
-        val snappy: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.878f, stiffness = 577.8f, settleMs = 240)
-        val tactile: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.75f, stiffness = 625.0f, settleMs = 290)
+        val gentle: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.95f, stiffness = 320.0f, settleMs = 362)
+        val pressRelease: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.802f, stiffness = 1028.6f, settleMs = 225)
+        val snappy: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.878f, stiffness = 577.8f, settleMs = 231)
+        val tactile: ToneSpringPreset = ToneSpringPreset(dampingRatio = 0.75f, stiffness = 625.0f, settleMs = 288)
+
+        object Durations {
+            const val control: Int = 160
+            const val instant: Int = 75
+            const val micro: Int = 110
+            const val pageEnter: Int = 180
+            const val pageExit: Int = 120
+            const val panel: Int = 220
+            const val pressIn: Int = 90
+            const val pressOut: Int = 230
+            const val sheet: Int = 300
+            const val surface: Int = 220
+        }
+
+        object PressScale {
+            const val button: Float = 0.98f
+            const val card: Float = 0.99f
+            const val icon: Float = 0.95f
+        }
     }
 }

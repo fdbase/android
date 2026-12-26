@@ -32,6 +32,7 @@ enum class ToneButtonVariant {
     Secondary,
     Ghost,
     Danger,
+    DangerOutline,
 }
 
 /**
@@ -40,6 +41,7 @@ enum class ToneButtonVariant {
  * - [ToneButtonVariant.Secondary]: `secondary` + `1.dp` `borderStrong` + `inkOnSecondary`
  * - [ToneButtonVariant.Ghost]: transparent + `ink`
  * - [ToneButtonVariant.Danger]: `dangerSolid` + `inkOnDanger` (NEVER `inkOnPrimary`)
+ * - [ToneButtonVariant.DangerOutline]: `bgSurface` + `1.dp` `danger` (`>= 3.0:1`) + `dangerInk`
  *
  * When [loading] is `true`, button width remains locked to the label layout to avoid shift.
  */
@@ -65,6 +67,7 @@ fun ToneButton(
         variant == ToneButtonVariant.Primary -> colors.primary
         variant == ToneButtonVariant.Secondary -> colors.secondary
         variant == ToneButtonVariant.Ghost -> Color.Transparent
+        variant == ToneButtonVariant.DangerOutline -> colors.bgSurface
         else -> colors.dangerSolid
     }
     val contentColor = when {
@@ -72,11 +75,14 @@ fun ToneButton(
         variant == ToneButtonVariant.Primary -> colors.inkOnPrimary
         variant == ToneButtonVariant.Secondary -> colors.inkOnSecondary
         variant == ToneButtonVariant.Ghost -> colors.ink
+        variant == ToneButtonVariant.DangerOutline -> colors.dangerInk
         else -> colors.inkOnDanger
     }
     val borderStroke = when {
-        !enabled && variant == ToneButtonVariant.Secondary -> BorderStroke(1.dp, colors.border)
+        !enabled && (variant == ToneButtonVariant.Secondary || variant == ToneButtonVariant.DangerOutline) ->
+            BorderStroke(1.dp, colors.border)
         variant == ToneButtonVariant.Secondary -> BorderStroke(1.dp, colors.borderStrong)
+        variant == ToneButtonVariant.DangerOutline -> BorderStroke(1.dp, colors.danger)
         else -> null
     }
 

@@ -2,7 +2,6 @@ package com.fdbase.mobile.core.toneir
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -18,13 +17,17 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -35,21 +38,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.fdbase.mobile.core.model.ToneIrBlock
 import com.fdbase.mobile.core.model.ToneIrBlockKind
+import com.fdbase.mobile.core.model.ToneIrColumn
 import com.fdbase.mobile.core.model.ToneIrFormField
 import com.fdbase.mobile.core.tone.ToneBadge
 import com.fdbase.mobile.core.tone.ToneBottomSheet
 import com.fdbase.mobile.core.tone.ToneButton
 import com.fdbase.mobile.core.tone.ToneButtonVariant
 import com.fdbase.mobile.core.tone.ToneCard
+import com.fdbase.mobile.core.tone.ToneCheckbox
 import com.fdbase.mobile.core.tone.ToneChip
 import com.fdbase.mobile.core.tone.ToneDivider
 import com.fdbase.mobile.core.tone.ToneEmptyState
@@ -62,12 +70,87 @@ import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.tone.tabularNums
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import java.util.Locale
+
+private const val DATA_GRID_PAGE_SIZE: Int = 20
+private val SPLIT_MASTER_DETAIL_BREAKPOINT = 768.dp
+
+internal fun matchKanbanItemToLane(
+    item: JsonObject,
+    lane: ToneIrColumn,
+    groupByFieldKey: String?,
+): Boolean {
+    val candidates = listOfNotNull(
+        groupByFieldKey?.let { item.stringField(it) },
+        item.stringField("lane"),
+        item.stringField("status"),
+        item.stringField("field_key"),
+    )
+    return candidates.any { value ->
+        value.equals(lane.fieldKey, ignoreCase = true) ||
+            value.equals(lane.label, ignoreCase = true)
+    }
+}
+
+internal fun resolveMetricDeltaTone(
+    delta: String,
+    polarity: String?,
+): ToneSemanticTone {
+    val normalizedPolarity = polarity?.trim()?.lowercase(Locale.ROOT)
+    if (normalizedPolarity == "neutral") return ToneSemanticTone.Neutral
+    val inverse = normalizedPolarity in setOf("inverse", "lower_is_better", "negative_is_good")
+    return when {
+        delta.startsWith("+") -> if (inverse) ToneSemanticTone.Danger else ToneSemanticTone.Success
+        delta.startsWith("-") -> if (inverse) ToneSemanticTone.Success else ToneSemanticTone.Danger
+        else -> ToneSemanticTone.Neutral
+    }
+}
+
+internal fun mapApprovalRiskDisplay(rawRisk: String?): Pair<String, ToneSemanticTone>? {
+    val trimmed = rawRisk?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return when (trimmed.lowercase(Locale.ROOT)) {
+        "l1", "low" -> "低风险" to ToneSemanticTone.Info
+        "l2", "medium" -> "中风险" to ToneSemanticTone.Warning
+        "l3", "high", "critical" -> "高风险" to ToneSemanticTone.Danger
+        else -> trimmed to ToneSemanticTone.Neutral
+    }
+}
+
+internal fun mapApprovalStatusDisplay(rawStatus: String?): Pair<String, ToneSemanticTone>? {
+    val normalized = rawStatus?.trim()?.lowercase(Locale.ROOT) ?: return null
+    return when (normalized) {
+        "approved" -> "已批准" to ToneSemanticTone.Success
+        "rejected" -> "已拒绝" to ToneSemanticTone.Danger
+        "expired", "cancelled", "canceled" -> "已结束" to ToneSemanticTone.Neutral
+        else -> null
+    }
+}
+
+internal fun validateFormFieldValues(
+    fields: List<ToneIrFormField>,
+    values: Map<String, String>,
+): Map<String, String> {
+    val errors = linkedMapOf<String, String>()
+    fields.forEach { field ->
+        val raw = values[field.fieldKey]?.trim().orEmpty()
+        if (field.required && raw.isEmpty()) {
+            errors[field.fieldKey] = "请填写${field.label}"
+        } else if (field.type.equals("number", ignoreCase = true) && raw.isNotEmpty()) {
+            val parsed = raw.toDoubleOrNull()
+            if (parsed == null || !parsed.isFinite()) {
+                errors[field.fieldKey] = "${field.label}需填写有效数字"
+            }
+        }
+    }
+    return errors
+}
 
 /**
  * Pure native Jetpack Compose renderer covering all 14 canonical L1 Tone IR block kinds
@@ -107,30 +190,42 @@ private fun RenderAppPage(
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(spacing.sectionGap),
-    ) {
-        if (!block.title.isNullOrBlank() || !block.description.isNullOrBlank()) {
-            Column(verticalArrangement = Arrangement.spacedBy(spacing.space1_5)) {
-                if (!block.title.isNullOrBlank()) {
-                    ToneText(
-                        text = block.title.orEmpty(),
-                        color = colors.ink,
-                        style = ToneTheme.typography.xlPlus,
-                    )
-                }
-                if (!block.description.isNullOrBlank()) {
-                    ToneText(
-                        text = block.description.orEmpty(),
-                        color = colors.inkMuted,
-                        style = ToneTheme.typography.base,
-                    )
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val scrollModifier = if (constraints.hasBoundedHeight) {
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = spacing.space4, vertical = spacing.space3)
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = spacing.space1)
+        }
+        Column(
+            modifier = scrollModifier,
+            verticalArrangement = Arrangement.spacedBy(spacing.sectionGap),
+        ) {
+            if (!block.title.isNullOrBlank() || !block.description.isNullOrBlank()) {
+                Column(verticalArrangement = Arrangement.spacedBy(spacing.space1_5)) {
+                    if (!block.title.isNullOrBlank()) {
+                        ToneText(
+                            text = block.title.orEmpty(),
+                            color = colors.ink,
+                            style = ToneTheme.typography.xlPlus,
+                        )
+                    }
+                    if (!block.description.isNullOrBlank()) {
+                        ToneText(
+                            text = block.description.orEmpty(),
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.base,
+                        )
+                    }
                 }
             }
-        }
-        block.children.forEach { child ->
-            ToneIrBlockRenderer(block = child, callbacks = callbacks)
+            block.children.forEach { child ->
+                ToneIrBlockRenderer(block = child, callbacks = callbacks)
+            }
         }
     }
 }
@@ -147,7 +242,7 @@ private fun RenderSplitMasterDetail(
     var showDetailSheet by remember(block.id) { mutableStateOf(false) }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val isExpanded = maxWidth >= 600.dp
+        val isExpanded = maxWidth >= SPLIT_MASTER_DETAIL_BREAKPOINT
         if (isExpanded && master != null && detail != null) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -185,7 +280,13 @@ private fun RenderSplitMasterDetail(
                         onDismissRequest = { showDetailSheet = false },
                         title = detail.title ?: "详情",
                     ) {
-                        ToneIrBlockRenderer(block = detail, callbacks = callbacks)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            ToneIrBlockRenderer(block = detail, callbacks = callbacks)
+                        }
                     }
                 }
             }
@@ -339,6 +440,13 @@ private fun RenderPropertyDrawer(
     }
 }
 
+private data class MetricCardModel(
+    val label: String,
+    val value: String,
+    val delta: String?,
+    val deltaPolarity: String?,
+)
+
 @Composable
 private fun RenderMetricStrip(
     block: ToneIrBlock,
@@ -346,19 +454,32 @@ private fun RenderMetricStrip(
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
+    val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.5f)
+    val cardMinWidth = (176f * fontScale).dp
+    val cardMaxWidth = (240f * fontScale).dp
+    val defaultPolarity = block.props?.stringField("deltaPolarity")
+        ?: block.props?.stringField("delta_polarity")
 
-    val metricCards = remember(block.items, block.binding?.metrics) {
+    val metricCards = remember(block.items, block.binding?.metrics, defaultPolarity) {
         if (block.items.isNotEmpty()) {
             block.items.map { item ->
-                Triple(
-                    item.stringField("label") ?: item.stringField("field_key") ?: "指标",
-                    item.stringField("value") ?: "—",
-                    item.stringField("delta"),
+                MetricCardModel(
+                    label = item.stringField("label") ?: item.stringField("field_key") ?: "指标",
+                    value = item.stringField("value") ?: "—",
+                    delta = item.stringField("delta"),
+                    deltaPolarity = item.stringField("deltaPolarity")
+                        ?: item.stringField("delta_polarity")
+                        ?: defaultPolarity,
                 )
             }
         } else {
             block.binding?.metrics.orEmpty().map { spec ->
-                Triple(spec.label, "—", null)
+                MetricCardModel(
+                    label = spec.label,
+                    value = "—",
+                    delta = null,
+                    deltaPolarity = defaultPolarity,
+                )
             }
         }
     }
@@ -384,31 +505,27 @@ private fun RenderMetricStrip(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(spacing.space3),
         ) {
-            metricCards.forEach { (label, value, delta) ->
-                ToneCard(modifier = Modifier.width(176.dp)) {
+            metricCards.forEach { card ->
+                ToneCard(modifier = Modifier.widthIn(min = cardMinWidth, max = cardMaxWidth)) {
                     ToneText(
-                        text = label,
+                        text = card.label,
                         color = colors.inkMuted,
                         style = ToneTheme.typography.xs,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(modifier = Modifier.height(spacing.space1_5))
                     ToneText(
-                        text = value,
+                        text = card.value,
                         color = colors.ink,
                         style = ToneTheme.typography.xlPlus.tabularNums(),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (!delta.isNullOrBlank()) {
+                    if (!card.delta.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(spacing.space1_5))
-                        val deltaTone = when {
-                            delta.startsWith("+") -> ToneSemanticTone.Success
-                            delta.startsWith("-") -> ToneSemanticTone.Danger
-                            else -> ToneSemanticTone.Neutral
-                        }
-                        ToneBadge(label = delta, tone = deltaTone, tabular = true)
+                        val deltaTone = resolveMetricDeltaTone(card.delta, card.deltaPolarity)
+                        ToneBadge(label = card.delta, tone = deltaTone, tabular = true)
                     }
                 }
             }
@@ -439,6 +556,24 @@ private fun RenderDataGridBlock(
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
     var tableMode by remember(block.id) { mutableStateOf(false) }
+    var searchQuery by remember(block.id) { mutableStateOf("") }
+    var currentPage by remember(block.id, searchQuery) { mutableIntStateOf(0) }
+
+    val filteredRows = remember(block.rows, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            block.rows
+        } else {
+            block.rows.filter { row ->
+                row.any { cell -> cell.asDisplayText().contains(q, ignoreCase = true) }
+            }
+        }
+    }
+    val totalPages = ((filteredRows.size + DATA_GRID_PAGE_SIZE - 1) / DATA_GRID_PAGE_SIZE).coerceAtLeast(1)
+    val safePage = currentPage.coerceIn(0, totalPages - 1)
+    val pageStart = safePage * DATA_GRID_PAGE_SIZE
+    val pageEnd = (pageStart + DATA_GRID_PAGE_SIZE).coerceAtMost(filteredRows.size)
+    val visibleRows = if (pageStart < pageEnd) filteredRows.subList(pageStart, pageEnd) else emptyList()
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -461,15 +596,33 @@ private fun RenderDataGridBlock(
             }
         }
 
+        if (block.rows.isNotEmpty()) {
+            ToneTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = "搜索记录…",
+                singleLine = true,
+            )
+        }
+
         if (block.rows.isEmpty()) {
             ToneEmptyState(title = "暂无记录")
             return
         }
 
+        if (filteredRows.isEmpty()) {
+            ToneEmptyState(
+                title = "未找到匹配的记录",
+                actionLabel = "清除搜索",
+                onAction = { searchQuery = "" },
+            )
+            return
+        }
+
         if (!tableMode) {
-            // Mobile-first compact record cards
+            // Mobile-first compact record cards (paginated for large datasets)
             Column(verticalArrangement = Arrangement.spacedBy(spacing.space2)) {
-                block.rows.forEach { row ->
+                visibleRows.forEach { row ->
                     ToneCard {
                         val headline = row.firstOrNull()?.asDisplayText().orEmpty()
                         if (headline.isNotBlank()) {
@@ -504,7 +657,7 @@ private fun RenderDataGridBlock(
                 }
             }
         } else {
-            // Horizontally scrollable table mode
+            // Horizontally scrollable table mode (paginated for large datasets)
             ToneSurface(
                 modifier = Modifier.fillMaxWidth(),
                 color = colors.bgSurface,
@@ -533,7 +686,7 @@ private fun RenderDataGridBlock(
                         }
                     }
                     ToneDivider()
-                    block.rows.forEachIndexed { rIdx, row ->
+                    visibleRows.forEachIndexed { rIdx, row ->
                         Row(
                             modifier = Modifier.padding(vertical = spacing.rowPaddingY),
                             horizontalArrangement = Arrangement.spacedBy(spacing.space4),
@@ -549,11 +702,37 @@ private fun RenderDataGridBlock(
                                 )
                             }
                         }
-                        if (rIdx < block.rows.lastIndex) {
+                        if (rIdx < visibleRows.lastIndex) {
                             ToneDivider(subtle = true)
                         }
                     }
                 }
+            }
+        }
+
+        if (totalPages > 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ToneButton(
+                    label = "上一页",
+                    onClick = { currentPage = (safePage - 1).coerceAtLeast(0) },
+                    variant = ToneButtonVariant.Secondary,
+                    enabled = safePage > 0,
+                )
+                ToneText(
+                    text = "第 ${safePage + 1} / $totalPages 页 · 共 ${filteredRows.size} 条",
+                    color = colors.inkMuted,
+                    style = ToneTheme.typography.xs.tabularNums(),
+                )
+                ToneButton(
+                    label = "下一页",
+                    onClick = { currentPage = (safePage + 1).coerceAtMost(totalPages - 1) },
+                    variant = ToneButtonVariant.Secondary,
+                    enabled = safePage < totalPages - 1,
+                )
             }
         }
     }
@@ -566,12 +745,14 @@ private fun RenderKanbanBlock(
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
+    val reducedMotion = ToneTheme.reducedMotion
     val lanes = block.columns
     if (lanes.isEmpty()) {
         ToneEmptyState(title = "暂无泳道")
         return
     }
 
+    val groupByFieldKey = block.binding?.groupByFieldKey
     val pagerState = rememberPagerState(pageCount = { lanes.size })
     val scope = rememberCoroutineScope()
 
@@ -597,7 +778,15 @@ private fun RenderKanbanBlock(
                 ToneChip(
                     label = lane.label,
                     selected = pagerState.currentPage == idx,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(idx) } },
+                    onClick = {
+                        scope.launch {
+                            if (reducedMotion) {
+                                pagerState.scrollToPage(idx)
+                            } else {
+                                pagerState.animateScrollToPage(idx)
+                            }
+                        }
+                    },
                 )
             }
         }
@@ -609,8 +798,7 @@ private fun RenderKanbanBlock(
         ) { pageIdx ->
             val lane = lanes[pageIdx]
             val laneItems = block.items.filter { item ->
-                val laneKey = item.stringField("lane") ?: item.stringField("status") ?: item.stringField("field_key")
-                laneKey == lane.fieldKey || laneKey == lane.label
+                matchKanbanItemToLane(item = item, lane = lane, groupByFieldKey = groupByFieldKey)
             }
             ToneCard(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -668,6 +856,18 @@ private fun RenderKanbanBlock(
     }
 }
 
+private data class FilterOptionItem(
+    val value: String,
+    val label: String,
+)
+
+private data class FilterEntrySpec(
+    val key: String,
+    val label: String,
+    val options: List<FilterOptionItem>,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RenderFilterBarBlock(
     block: ToneIrBlock,
@@ -676,16 +876,36 @@ private fun RenderFilterBarBlock(
 ) {
     val spacing = ToneTheme.spacing
     val activeFilters = remember(block.id) { mutableStateMapOf<String, String>() }
+    var activeSheetEntry by remember(block.id) { mutableStateOf<FilterEntrySpec?>(null) }
+    var customInput by remember(block.id) { mutableStateOf("") }
 
     val filterEntries = remember(block.items, block.binding?.filterFields) {
         if (block.items.isNotEmpty()) {
             block.items.mapIndexed { idx, item ->
                 val key = item.stringField("field_key") ?: "filter_$idx"
                 val label = item.stringField("label") ?: key
-                key to label
+                val rawOptions = item["options"] as? JsonArray
+                val options = rawOptions?.mapNotNull { opt ->
+                    when (opt) {
+                        is JsonPrimitive -> opt.contentOrNull?.takeIf { it.isNotBlank() }?.let {
+                            FilterOptionItem(value = it, label = it)
+                        }
+
+                        is JsonObject -> {
+                            val v = opt.stringField("value") ?: opt.stringField("label")
+                            val l = opt.stringField("label") ?: v
+                            if (!v.isNullOrBlank() && !l.isNullOrBlank()) FilterOptionItem(v, l) else null
+                        }
+
+                        else -> null
+                    }
+                }.orEmpty()
+                FilterEntrySpec(key = key, label = label, options = options)
             }
         } else {
-            block.binding?.filterFields.orEmpty().map { key -> key to key }
+            block.binding?.filterFields.orEmpty().map { key ->
+                FilterEntrySpec(key = key, label = key, options = emptyList())
+            }
         }
     }
 
@@ -696,20 +916,112 @@ private fun RenderFilterBarBlock(
         horizontalArrangement = Arrangement.spacedBy(spacing.space2),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        filterEntries.forEach { (key, label) ->
-            val isSelected = activeFilters.containsKey(key)
+        filterEntries.forEach { entry ->
+            val selectedVal = activeFilters[entry.key]
+            val selectedLabel = entry.options.firstOrNull { it.value == selectedVal }?.label ?: selectedVal
+            val chipLabel = if (!selectedLabel.isNullOrBlank()) {
+                "${entry.label}: $selectedLabel"
+            } else {
+                entry.label
+            }
             ToneChip(
-                label = label,
-                selected = isSelected,
+                label = chipLabel,
+                selected = selectedVal != null,
                 onClick = {
-                    if (isSelected) {
-                        activeFilters.remove(key)
-                    } else {
-                        activeFilters[key] = label
-                    }
-                    callbacks.onFilterChange(block.id.orEmpty(), activeFilters.toMap())
+                    customInput = selectedVal.orEmpty()
+                    activeSheetEntry = entry
                 },
             )
+        }
+    }
+
+    val sheetEntry = activeSheetEntry
+    ToneBottomSheet(
+        visible = sheetEntry != null,
+        onDismissRequest = { activeSheetEntry = null },
+        title = sheetEntry?.let { "筛选 · ${it.label}" },
+    ) {
+        if (sheetEntry != null) {
+            val currentVal = activeFilters[sheetEntry.key]
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(spacing.space3),
+            ) {
+                if (sheetEntry.options.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                        verticalArrangement = Arrangement.spacedBy(spacing.space2),
+                    ) {
+                        ToneChip(
+                            label = "全部",
+                            selected = currentVal == null,
+                            onClick = {
+                                activeFilters.remove(sheetEntry.key)
+                                callbacks.onFilterChange(block.id.orEmpty(), activeFilters.toMap())
+                                activeSheetEntry = null
+                            },
+                        )
+                        sheetEntry.options.forEach { opt ->
+                            ToneChip(
+                                label = opt.label,
+                                selected = currentVal == opt.value,
+                                onClick = {
+                                    activeFilters[sheetEntry.key] = opt.value
+                                    callbacks.onFilterChange(block.id.orEmpty(), activeFilters.toMap())
+                                    activeSheetEntry = null
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    ToneTextField(
+                        value = customInput,
+                        onValueChange = { customInput = it },
+                        label = sheetEntry.label,
+                        placeholder = "输入筛选条件",
+                        onSubmit = {
+                            val trimmed = customInput.trim()
+                            if (trimmed.isEmpty()) {
+                                activeFilters.remove(sheetEntry.key)
+                            } else {
+                                activeFilters[sheetEntry.key] = trimmed
+                            }
+                            callbacks.onFilterChange(block.id.orEmpty(), activeFilters.toMap())
+                            activeSheetEntry = null
+                        },
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                    ) {
+                        ToneButton(
+                            label = "清除筛选",
+                            onClick = {
+                                activeFilters.remove(sheetEntry.key)
+                                callbacks.onFilterChange(block.id.orEmpty(), activeFilters.toMap())
+                                activeSheetEntry = null
+                            },
+                            variant = ToneButtonVariant.Secondary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ToneButton(
+                            label = "应用筛选",
+                            onClick = {
+                                val trimmed = customInput.trim()
+                                if (trimmed.isEmpty()) {
+                                    activeFilters.remove(sheetEntry.key)
+                                } else {
+                                    activeFilters[sheetEntry.key] = trimmed
+                                }
+                                callbacks.onFilterChange(block.id.orEmpty(), activeFilters.toMap())
+                                activeSheetEntry = null
+                            },
+                            variant = ToneButtonVariant.Primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -734,16 +1046,28 @@ private fun RenderFormBlock(
         }
     }
     val errors = remember(block.id) { mutableStateMapOf<String, String>() }
+    var advancedExpanded by remember(block.id) { mutableStateOf(false) }
+    var scrollTrigger by remember(block.id) { mutableIntStateOf(0) }
+    val advancedBringIntoView = remember { BringIntoViewRequester() }
 
     val primaryFields = fields.take(4)
     val advancedFields = fields.drop(4)
+    val advancedFieldKeys = remember(advancedFields) { advancedFields.map { it.fieldKey }.toSet() }
+
+    LaunchedEffect(scrollTrigger) {
+        if (scrollTrigger > 0) {
+            advancedBringIntoView.bringIntoView()
+        }
+    }
 
     val submit: () -> Unit = {
         errors.clear()
-        fields.forEach { field ->
-            if (field.required && values[field.fieldKey].isNullOrBlank()) {
-                errors[field.fieldKey] = "请填写${field.label}"
-            }
+        val validationErrors = validateFormFieldValues(fields = fields, values = values)
+        errors.putAll(validationErrors)
+        val hasAdvancedError = validationErrors.keys.any { it in advancedFieldKeys }
+        if (hasAdvancedError) {
+            advancedExpanded = true
+            scrollTrigger += 1
         }
         if (errors.isEmpty()) {
             callbacks.onFormSubmit(block.id.orEmpty(), block.action?.actionUri, values.toMap())
@@ -775,7 +1099,18 @@ private fun RenderFormBlock(
             }
 
             if (advancedFields.isNotEmpty()) {
-                ToneL2Disclosure(title = "展开更多选项 (${advancedFields.size})") {
+                val advancedErrorCount = advancedFields.count { errors.containsKey(it.fieldKey) }
+                val disclosureTitle = if (advancedErrorCount > 0) {
+                    "更多选项 (${advancedFields.size}) · $advancedErrorCount 项待修正"
+                } else {
+                    "展开更多选项 (${advancedFields.size})"
+                }
+                ToneL2Disclosure(
+                    title = disclosureTitle,
+                    modifier = Modifier.bringIntoViewRequester(advancedBringIntoView),
+                    expanded = advancedExpanded,
+                    onExpandedChange = { advancedExpanded = it },
+                ) {
                     Column(verticalArrangement = Arrangement.spacedBy(spacing.fieldGap)) {
                         advancedFields.forEach { field ->
                             RenderFormField(
@@ -817,7 +1152,7 @@ private fun RenderFormField(
     val spacing = ToneTheme.spacing
     val label = if (field.required) "${field.label} *" else field.label
 
-    when (field.type.lowercase()) {
+    when (field.type.lowercase(Locale.ROOT)) {
         "select" -> {
             Column(verticalArrangement = Arrangement.spacedBy(spacing.space1_5)) {
                 ToneText(
@@ -845,34 +1180,13 @@ private fun RenderFormField(
 
         "checkbox" -> {
             val checked = value.equals("true", ignoreCase = true)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = spacing.minTouchTarget)
-                    .clip(ToneTheme.shapes.md)
-                    .clickable(role = Role.Checkbox) { onChange((!checked).toString()) }
-                    .padding(vertical = spacing.space2),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(spacing.space3),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(ToneTheme.shapes.sm)
-                        .background(if (checked) colors.primary else colors.bgInput, ToneTheme.shapes.sm)
-                        .border(1.5.dp, if (checked) colors.primary else colors.borderControl, ToneTheme.shapes.sm),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (checked) {
-                        ToneText(
-                            text = "✓",
-                            color = colors.inkOnPrimary,
-                            style = ToneTheme.typography.xs,
-                        )
-                    }
-                }
-                ToneText(text = label, color = colors.ink, style = ToneTheme.typography.base)
-            }
+            ToneCheckbox(
+                checked = checked,
+                onCheckedChange = { next -> onChange(next.toString()) },
+                label = label,
+                errorText = error,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
 
         "textarea" -> {
@@ -922,6 +1236,7 @@ private fun RenderDiffReviewBlock(
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
+    val arrow = if (LocalLayoutDirection.current == LayoutDirection.Rtl) "←" else "→"
 
     ToneSurface(
         modifier = modifier.fillMaxWidth(),
@@ -965,7 +1280,7 @@ private fun RenderDiffReviewBlock(
                             textDecoration = TextDecoration.LineThrough,
                         )
                         ToneText(
-                            text = "→",
+                            text = arrow,
                             color = colors.inkFaint,
                             style = ToneTheme.typography.sm,
                         )
@@ -994,13 +1309,10 @@ private fun RenderApprovalActionCard(
     val spacing = ToneTheme.spacing
     val allowNote = (block.props?.get("allow_note") as? JsonPrimitive)?.booleanOrNull ?: true
     var note by remember(block.id) { mutableStateOf("") }
-    val riskLevel = block.riskLevel?.uppercase()
-    val riskTone = when (riskLevel) {
-        "L3" -> ToneSemanticTone.Danger
-        "L2" -> ToneSemanticTone.Warning
-        "L1" -> ToneSemanticTone.Info
-        else -> ToneSemanticTone.Neutral
-    }
+    val riskDisplay = remember(block.riskLevel) { mapApprovalRiskDisplay(block.riskLevel) }
+    val rawStatus = block.props?.stringField("status")
+    val decidedStatus = remember(rawStatus) { mapApprovalStatusDisplay(rawStatus) }
+    val isDecided = decidedStatus != null
 
     ToneSurface(
         modifier = modifier.fillMaxWidth(),
@@ -1027,9 +1339,16 @@ private fun RenderApprovalActionCard(
                     style = ToneTheme.typography.lg,
                     modifier = Modifier.weight(1f),
                 )
-                if (!riskLevel.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.width(spacing.space2))
-                    ToneBadge(label = riskLevel, tone = riskTone)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(spacing.space1_5),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (decidedStatus != null) {
+                        ToneBadge(label = decidedStatus.first, tone = decidedStatus.second)
+                    }
+                    if (riskDisplay != null) {
+                        ToneBadge(label = riskDisplay.first, tone = riskDisplay.second)
+                    }
                 }
             }
 
@@ -1067,7 +1386,7 @@ private fun RenderApprovalActionCard(
                 }
             }
 
-            if (allowNote) {
+            if (allowNote && !isDecided) {
                 ToneTextField(
                     value = note,
                     onValueChange = { note = it },
@@ -1078,34 +1397,42 @@ private fun RenderApprovalActionCard(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(spacing.space3),
-            ) {
-                ToneButton(
-                    label = "拒绝",
-                    onClick = {
-                        callbacks.onReject(
-                            block.id.orEmpty(),
-                            block.action?.actionUri,
-                            note.trim().takeIf { it.isNotEmpty() },
-                        )
-                    },
-                    variant = ToneButtonVariant.Danger,
-                    modifier = Modifier.weight(1f),
+            if (decidedStatus != null) {
+                ToneText(
+                    text = "该审批已处理（${decidedStatus.first}），不可重复操作。",
+                    color = colors.inkMuted,
+                    style = ToneTheme.typography.sm,
                 )
-                ToneButton(
-                    label = "批准",
-                    onClick = {
-                        callbacks.onApprove(
-                            block.id.orEmpty(),
-                            block.action?.actionUri,
-                            note.trim().takeIf { it.isNotEmpty() },
-                        )
-                    },
-                    variant = ToneButtonVariant.Primary,
-                    modifier = Modifier.weight(1f),
-                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+                ) {
+                    ToneButton(
+                        label = "拒绝",
+                        onClick = {
+                            callbacks.onReject(
+                                block.id.orEmpty(),
+                                block.action?.actionUri,
+                                note.trim().takeIf { it.isNotEmpty() },
+                            )
+                        },
+                        variant = ToneButtonVariant.DangerOutline,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ToneButton(
+                        label = "批准",
+                        onClick = {
+                            callbacks.onApprove(
+                                block.id.orEmpty(),
+                                block.action?.actionUri,
+                                note.trim().takeIf { it.isNotEmpty() },
+                            )
+                        },
+                        variant = ToneButtonVariant.Primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
@@ -1117,7 +1444,7 @@ private fun RenderExportDocButton(
     callbacks: ToneIrCallbacks,
     modifier: Modifier,
 ) {
-    val format = block.action?.format?.uppercase()?.takeIf { it.isNotBlank() } ?: "PDF"
+    val format = block.action?.format?.uppercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: "PDF"
     val paperSize = block.action?.paperSize?.takeIf { it.isNotBlank() } ?: "A4"
     val label = block.title?.takeIf { it.isNotBlank() } ?: "导出文档"
 
@@ -1128,7 +1455,7 @@ private fun RenderExportDocButton(
     ) {
         ToneButton(
             label = label,
-            onClick = { callbacks.onExport(block.id.orEmpty(), format.lowercase(), paperSize) },
+            onClick = { callbacks.onExport(block.id.orEmpty(), format.lowercase(Locale.ROOT), paperSize) },
             variant = ToneButtonVariant.Secondary,
         )
         ToneBadge(label = "$format · $paperSize", tone = ToneSemanticTone.Neutral)
@@ -1141,7 +1468,13 @@ private fun RenderRunAgentButton(
     callbacks: ToneIrCallbacks,
     modifier: Modifier,
 ) {
-    var running by remember(block.id) { mutableStateOf(false) }
+    val spacing = ToneTheme.spacing
+    val scope = rememberCoroutineScope()
+    var localStatus by remember(block.id) { mutableStateOf<ToneIrActionStatus>(ToneIrActionStatus.Idle) }
+    val externalStatus = block.id?.let { callbacks.actionStatusByBlockId[it] }
+    val effectiveStatus = externalStatus ?: localStatus
+    val isRunning = effectiveStatus is ToneIrActionStatus.Running
+
     val label = block.title?.takeIf { it.isNotBlank() } ?: "运行任务"
     val actionUri = block.action?.actionUri ?: block.action?.target
 
@@ -1149,20 +1482,48 @@ private fun RenderRunAgentButton(
         block.action?.params?.entries?.associate { (k, v) -> k to v.asDisplayText() }.orEmpty()
     }
 
-    ToneButton(
-        label = label,
-        onClick = {
-            if (actionUri != null) {
-                running = true
-                callbacks.onAction(actionUri, paramsMap)
-                running = false
-            }
-        },
+    Column(
         modifier = modifier,
-        variant = ToneButtonVariant.Primary,
-        loading = running,
-        enabled = actionUri != null,
-    )
+        verticalArrangement = Arrangement.spacedBy(spacing.space2),
+    ) {
+        ToneButton(
+            label = label,
+            onClick = {
+                if (actionUri == null || isRunning) return@ToneButton
+                val suspendHandler = callbacks.onActionSuspend
+                if (suspendHandler != null) {
+                    scope.launch {
+                        localStatus = ToneIrActionStatus.Running
+                        localStatus = suspendHandler(actionUri, paramsMap)
+                    }
+                } else {
+                    callbacks.onAction(actionUri, paramsMap)
+                }
+            },
+            variant = ToneButtonVariant.Primary,
+            loading = isRunning,
+            enabled = actionUri != null && !isRunning,
+        )
+
+        if (effectiveStatus != ToneIrActionStatus.Idle && effectiveStatus !is ToneIrActionStatus.Running) {
+            ToneIrActionStatusBanner(
+                status = effectiveStatus,
+                onOpenApproval = { approvalId ->
+                    val targetUri = if (!approvalId.isNullOrBlank()) {
+                        "fdb://default/approvals/approval/$approvalId"
+                    } else {
+                        "fdb://default/approvals"
+                    }
+                    callbacks.onOpenDeepLink(targetUri)
+                },
+                onDismiss = if (externalStatus == null) {
+                    { localStatus = ToneIrActionStatus.Idle }
+                } else {
+                    null
+                },
+            )
+        }
+    }
 }
 
 private fun JsonObject.stringField(key: String): String? =

@@ -60,7 +60,9 @@ import com.fdbase.mobile.core.network.TriggerConversationRunResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -442,6 +444,9 @@ class ChatViewModelTest {
             listMessagesResult = AppResult.Failure(
                 HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")),
             )
+            sendResult = AppResult.Failure(
+                HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")),
+            )
         }
         val scheduler = FakeOutboxSyncScheduler()
         val vm = ChatViewModel(
@@ -559,6 +564,142 @@ class ChatViewModelTest {
         assertEquals(12L, payload.lastReadSeq)
         assertEquals(listOf("srv_1"), scheduler.scheduledServerIds)
     }
+
+    @Test
+    fun `background outbox replay updates ChatViewModel uiState automatically, clears pending badge, and shows assistant reply`() = runTest {
+        val cache = FakeChatCacheStore().apply {
+            cacheMessages(
+                endpoint.serverId,
+                "conv_replay_live",
+                listOf(
+                    ChatMessage(id = "m_hist", conversationId = "conv_replay_live", role = ChatMessageRole.ASSISTANT, content = "历史消息", seq = 1L),
+                ),
+            )
+        }
+        val api = FakeChatApiClient().apply {
+            listMessagesResult = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")))
+            sendResult = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")))
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_replay_live",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> emptyFlow() },
+            offlineCacheStore = cache,
+            outboxSyncScheduler = FakeOutboxSyncScheduler(),
+        )
+
+        vm.loadMessages()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isOffline)
+
+        vm.onComposerInputChanged("离线发送等待回放")
+        vm.sendMessage()
+        advanceUntilIdle()
+        assertEquals(2, vm.uiState.value.messages.size)
+        val pendingKey = vm.uiState.value.messages.last().outboxIdempotencyKey!!
+        assertTrue(vm.uiState.value.messages.last().isPendingOutbox)
+
+        // Simulate phase-1 delivered (user message persisted, payload updated with deliveredUserMessageId, outbox still pending)
+        val halfDeliveredPayload = FdbNetworkJson.instance.encodeToString(
+            OutboxChatDraftPayload.serializer(),
+            OutboxChatDraftPayload(
+                conversationId = "conv_replay_live",
+                content = "离线发送等待回放",
+                triggerRun = true,
+                deliveredUserMessageId = "srv_u_2",
+                deliveredSeq = 2L,
+            ),
+        )
+        cache.updateOutboxPayload(pendingKey, halfDeliveredPayload)
+        cache.upsertMessages(
+            endpoint.serverId,
+            "conv_replay_live",
+            listOf(
+                ChatMessage(id = "srv_u_2", conversationId = "conv_replay_live", role = ChatMessageRole.USER, content = "离线发送等待回放", seq = 2L),
+            ),
+        )
+        advanceUntilIdle()
+        // Dedup MUST prevent duplicate user bubbles during phase-2 retry!
+        assertEquals(2, vm.uiState.value.messages.size)
+        assertEquals(listOf("m_hist", "srv_u_2"), vm.uiState.value.messages.map { it.message.id })
+        assertFalse(vm.uiState.value.messages.any { it.isPendingOutbox })
+
+        // Simulate background worker completing replay: writes assistant reply & removes outbox mutation
+        cache.upsertMessages(
+            endpoint.serverId,
+            "conv_replay_live",
+            listOf(
+                ChatMessage(id = "srv_a_3", conversationId = "conv_replay_live", role = ChatMessageRole.ASSISTANT, content = "后台回放完成回复", seq = 3L),
+            ),
+        )
+        cache.removeOutboxMutation(pendingKey)
+        advanceUntilIdle()
+
+        val finalState = vm.uiState.value
+        assertFalse(finalState.isOffline)
+        assertEquals(3, finalState.messages.size)
+        assertEquals(listOf("m_hist", "srv_u_2", "srv_a_3"), finalState.messages.map { it.message.id })
+        assertTrue(finalState.messages.none { it.isPendingOutbox })
+    }
+
+    @Test
+    fun `after offline send M1 and network recovery, sending M2 directly delivers online and resets isOffline`() = runTest {
+        val cache = FakeChatCacheStore()
+        val api = FakeChatApiClient().apply {
+            listMessagesResult = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")))
+            sendResult = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline")))
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_recover",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> emptyFlow() },
+            offlineCacheStore = cache,
+            outboxSyncScheduler = FakeOutboxSyncScheduler(),
+        )
+
+        vm.loadMessages()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isOffline)
+
+        // Send M1 while offline -> enqueues to outbox
+        vm.onComposerInputChanged("M1 离线消息")
+        vm.sendMessage()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isOffline)
+        assertEquals(1, cache.listPendingOutboxMutations(endpoint.serverId).size)
+
+        // Network recovers; send M2 directly WITHOUT reloading
+        api.sendResult = AppResult.Success(
+            SendMessageResult(
+                userMessage = ChatMessage(
+                    id = "srv_m2",
+                    conversationId = "conv_recover",
+                    role = ChatMessageRole.USER,
+                    content = "M2 联网直发",
+                    seq = 20L,
+                ),
+                lastSeq = 20L,
+            ),
+        )
+        api.triggerRunResult = AppResult.Success(
+            TriggerConversationRunResult(
+                run = AgentRunSummary(id = "run_m2", status = "completed", output = "M2 实时回复"),
+            ),
+        )
+
+        vm.onComposerInputChanged("M2 联网直发")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertFalse(state.isOffline)
+        assertTrue(state.messages.any { it.message.id == "srv_m2" && !it.isPendingOutbox })
+        assertTrue(state.messages.any { it.message.content == "M2 实时回复" })
+        // M2 was NOT queued into outbox (only M1 remains)
+        assertEquals(1, cache.listPendingOutboxMutations(endpoint.serverId).size)
+    }
 }
 
 private class FakeOutboxSyncScheduler : OutboxSyncScheduler {
@@ -569,8 +710,8 @@ private class FakeOutboxSyncScheduler : OutboxSyncScheduler {
 }
 
 private class FakeChatCacheStore : OfflineCacheStore {
-    private val messages = mutableMapOf<String, List<ChatMessage>>()
-    private val outbox = linkedMapOf<String, OutboxMutation>()
+    private val messagesFlow = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
+    private val outboxFlow = MutableStateFlow<Map<String, OutboxMutation>>(linkedMapOf())
 
     override suspend fun clearServerCache(serverId: String) = Unit
     override suspend fun upsertServerProfile(profile: ServerProfile) = Unit
@@ -585,29 +726,56 @@ private class FakeChatCacheStore : OfflineCacheStore {
     override suspend fun readConversations(serverId: String): List<ConversationSummary> = emptyList()
     override fun observeConversations(serverId: String): Flow<List<ConversationSummary>> = emptyFlow()
     override suspend fun cacheMessages(serverId: String, conversationId: String, messages: List<ChatMessage>) {
-        this.messages["$serverId/$conversationId"] = messages
+        val next = HashMap(messagesFlow.value)
+        next["$serverId/$conversationId"] = messages
+        messagesFlow.value = next
+    }
+    override suspend fun upsertMessages(serverId: String, conversationId: String, messages: List<ChatMessage>) {
+        val key = "$serverId/$conversationId"
+        val existing = messagesFlow.value[key].orEmpty().associateByTo(LinkedHashMap()) { it.id }
+        for (m in messages) existing[m.id] = m
+        val next = HashMap(messagesFlow.value)
+        next[key] = existing.values.toList()
+        messagesFlow.value = next
     }
     override suspend fun readMessages(serverId: String, conversationId: String): List<ChatMessage> =
-        messages["$serverId/$conversationId"].orEmpty()
-    override fun observeMessages(serverId: String, conversationId: String): Flow<List<ChatMessage>> = emptyFlow()
+        messagesFlow.value["$serverId/$conversationId"].orEmpty()
+    override fun observeMessages(serverId: String, conversationId: String): Flow<List<ChatMessage>> =
+        messagesFlow.map { map -> map["$serverId/$conversationId"].orEmpty() }
     override suspend fun cacheApprovals(serverId: String, approvals: List<ApprovalItem>) = Unit
     override suspend fun readApprovals(serverId: String): List<ApprovalItem> = emptyList()
     override fun observeApprovals(serverId: String): Flow<List<ApprovalItem>> = emptyFlow()
     override suspend fun cacheBrand(serverId: String, brand: BrandConfig, etag: String?) = Unit
     override suspend fun readBrand(serverId: String): BrandConfig? = null
     override suspend fun enqueueOutboxMutation(mutation: OutboxMutation) {
-        outbox[mutation.idempotencyKey] = mutation
+        val next = LinkedHashMap(outboxFlow.value)
+        next[mutation.idempotencyKey] = mutation
+        outboxFlow.value = next
     }
     override suspend fun listPendingOutboxMutations(serverId: String): List<OutboxMutation> =
-        outbox.values.filter { it.serverId == serverId }.sortedBy { it.createdAtEpochMs }
+        outboxFlow.value.values.filter { it.serverId == serverId }.sortedBy { it.createdAtEpochMs }
+    override fun observePendingOutboxMutations(serverId: String): Flow<List<OutboxMutation>> =
+        outboxFlow.map { map -> map.values.filter { it.serverId == serverId }.sortedBy { it.createdAtEpochMs } }
     override suspend fun listAllPendingOutboxMutations(): List<OutboxMutation> =
-        outbox.values.sortedBy { it.createdAtEpochMs }
+        outboxFlow.value.values.sortedBy { it.createdAtEpochMs }
+    override suspend fun findOutboxMutation(idempotencyKey: String): OutboxMutation? =
+        outboxFlow.value[idempotencyKey]
+    override suspend fun updateOutboxPayload(idempotencyKey: String, payloadJson: String) {
+        val existing = outboxFlow.value[idempotencyKey] ?: return
+        val next = LinkedHashMap(outboxFlow.value)
+        next[idempotencyKey] = existing.copy(payloadJson = payloadJson)
+        outboxFlow.value = next
+    }
     override suspend fun recordOutboxFailure(idempotencyKey: String, lastError: String?) {
-        val existing = outbox[idempotencyKey] ?: return
-        outbox[idempotencyKey] = existing.copy(attemptCount = existing.attemptCount + 1, lastError = lastError)
+        val existing = outboxFlow.value[idempotencyKey] ?: return
+        val next = LinkedHashMap(outboxFlow.value)
+        next[idempotencyKey] = existing.copy(attemptCount = existing.attemptCount + 1, lastError = lastError)
+        outboxFlow.value = next
     }
     override suspend fun removeOutboxMutation(idempotencyKey: String) {
-        outbox.remove(idempotencyKey)
+        val next = LinkedHashMap(outboxFlow.value)
+        next.remove(idempotencyKey)
+        outboxFlow.value = next
     }
 }
 

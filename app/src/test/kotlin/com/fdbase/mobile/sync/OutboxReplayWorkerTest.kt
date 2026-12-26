@@ -227,7 +227,7 @@ class OutboxReplayWorkerTest {
                 activeServerSessionProvider = MutableActiveServerSessionProvider(),
             )
 
-            val worker = buildOutboxWorker(store, registry)
+            val worker = buildOutboxWorker(store, registry, vault)
             val result = worker.doWork()
 
             assertEquals(ListenableWorker.Result.success(), result)
@@ -317,21 +317,162 @@ class OutboxReplayWorkerTest {
         assertEquals(2, remaining.size)
         assertTrue(remaining.all { it.attemptCount == 1 })
 
-        // Verify actual Worker returns Result.retry() when network endpoint is unreachable
+        // Verify actual Worker returns Result.retry() when authenticated server endpoint is unreachable
+        val errVault = InMemoryWorkerVault().apply {
+            saveCredentials("srv-err", ServerCredentials(bearerToken = "tok-err"))
+        }
         val workerRegistry = FdbServerRegistry(
             appContext = context,
-            credentialVault = InMemoryWorkerVault(),
+            credentialVault = errVault,
             dispatchers = DefaultAppDispatchers(),
             foregroundState = MutableAppForegroundState(initialForeground = false),
             activeServerSessionProvider = MutableActiveServerSessionProvider(),
         )
-        val retryResult = buildOutboxWorker(store, workerRegistry).doWork()
+        val retryResult = buildOutboxWorker(store, workerRegistry, errVault).doWork()
         assertEquals(ListenableWorker.Result.retry(), retryResult)
+    }
+
+    @Test
+    fun twoPhaseHalfSuccessPersistsDeliveredUserMessageIdAndSkipsSendMessageOnRetry() = runBlocking {
+        val database = FdbaseDatabase.create(context, dbName).also { db = it }
+        val store = RoomOfflineCacheStore.fromDatabase(database)
+        store.upsertServerProfile(
+            ServerProfile(id = "srv-2p", name = "TwoPhase", baseUrl = "https://two.example", isActive = true),
+        )
+        store.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey = "idem-2p-1",
+                serverId = "srv-2p",
+                mutationType = OutboxMutationType.SEND_CHAT_DRAFT,
+                payloadJson = FdbNetworkJson.instance.encodeToString(
+                    OutboxChatDraftPayload.serializer(),
+                    OutboxChatDraftPayload(conversationId = "conv-2p", content = "两阶段幂等测试", triggerRun = true),
+                ),
+                createdAtEpochMs = 1_000L,
+            ),
+        )
+
+        val vault = InMemoryWorkerVault().apply {
+            saveCredentials("srv-2p", ServerCredentials(bearerToken = "tok-2p"))
+        }
+
+        // Pass 1: sendMessage succeeds (seq=10), triggerConversationRun fails with 503
+        val apiPass1 = StubReplayApiClient(
+            sendOutcome = AppResult.Success(
+                SendMessageResult(
+                    userMessage = ChatMessage(
+                        id = "srv_msg_10",
+                        conversationId = "conv-2p",
+                        role = ChatMessageRole.USER,
+                        content = "两阶段幂等测试",
+                        seq = 10L,
+                    ),
+                    lastSeq = 10L,
+                ),
+            ),
+            triggerOutcome = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(503))),
+        )
+        val outcome1 = OutboxMutationReplayer(store, apiPass1, credentialVault = vault).replayPending()
+        assertTrue(outcome1.shouldRetry)
+        assertEquals(1, apiPass1.sendCalls)
+        assertEquals(1, apiPass1.triggerCalls)
+
+        // Verify deliveredUserMessageId and deliveredSeq were persisted into outbox payload
+        val pendingAfterPass1 = store.listPendingOutboxMutations("srv-2p").single()
+        val updatedPayload = FdbNetworkJson.instance.decodeFromString(
+            OutboxChatDraftPayload.serializer(),
+            pendingAfterPass1.payloadJson,
+        )
+        assertEquals("srv_msg_10", updatedPayload.deliveredUserMessageId)
+        assertEquals(10L, updatedPayload.deliveredSeq)
+        assertEquals(listOf("srv_msg_10"), store.readMessages("srv-2p", "conv-2p").map { it.id })
+
+        // Pass 2: triggerConversationRun succeeds -> MUST NOT re-call sendMessage
+        val apiPass2 = StubReplayApiClient(
+            sendOutcome = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(500))),
+            triggerOutcome = AppResult.Success(
+                TriggerConversationRunResult(
+                    run = AgentRunSummary(id = "run_2p", status = "completed", output = "两阶段恢复回复"),
+                ),
+            ),
+        )
+        val outcome2 = OutboxMutationReplayer(store, apiPass2, credentialVault = vault).replayPending()
+        assertFalse(outcome2.shouldRetry)
+        assertEquals(1, outcome2.succeededCount)
+        assertEquals(0, apiPass2.sendCalls)
+        assertEquals(1, apiPass2.triggerCalls)
+        assertTrue(store.listAllPendingOutboxMutations().isEmpty())
+
+        val cachedAfterPass2 = store.readMessages("srv-2p", "conv-2p")
+        assertEquals(2, cachedAfterPass2.size)
+        assertEquals("srv_msg_10", cachedAfterPass2[0].id)
+        assertEquals("两阶段恢复回复", cachedAfterPass2[1].content)
+        assertEquals(11L, cachedAfterPass2[1].seq)
+    }
+
+    @Test
+    fun logoutRaceWipeServerDuringInFlightHttpPreventsDirtyWriteToMessageCacheAndSkipsUnauthenticated() = runBlocking {
+        val database = FdbaseDatabase.create(context, dbName).also { db = it }
+        val store = RoomOfflineCacheStore.fromDatabase(database)
+        store.upsertServerProfile(
+            ServerProfile(id = "srv-logout", name = "Logout", baseUrl = "https://logout.example", isActive = true),
+        )
+        store.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey = "idem-logout-1",
+                serverId = "srv-logout",
+                mutationType = OutboxMutationType.SEND_CHAT_DRAFT,
+                payloadJson = FdbNetworkJson.instance.encodeToString(
+                    OutboxChatDraftPayload.serializer(),
+                    OutboxChatDraftPayload(conversationId = "conv-logout", content = "登出竞态消息", triggerRun = true),
+                ),
+                createdAtEpochMs = 1_000L,
+            ),
+        )
+
+        // 1. Unauthenticated server (no credentials) is skipped cleanly without network call or retry loop
+        val emptyVault = InMemoryWorkerVault()
+        val apiNoCreds = StubReplayApiClient()
+        val skippedOutcome = OutboxMutationReplayer(store, apiNoCreds, credentialVault = emptyVault).replayPending()
+        assertFalse(skippedOutcome.shouldRetry)
+        assertEquals(1, skippedOutcome.skippedUnauthenticatedCount)
+        assertEquals(0, apiNoCreds.sendCalls)
+
+        // 2. Authenticated server logs out (`wipeServer` + `clearServer`) while HTTP sendMessage is in flight
+        val activeVault = InMemoryWorkerVault().apply {
+            saveCredentials("srv-logout", ServerCredentials(bearerToken = "tok-logout"))
+        }
+        val racingApi = StubReplayApiClient(
+            onSendInvoked = {
+                store.wipeServer("srv-logout")
+                activeVault.clearServer("srv-logout")
+            },
+            sendOutcome = AppResult.Success(
+                SendMessageResult(
+                    userMessage = ChatMessage(
+                        id = "dirty_user_msg",
+                        conversationId = "conv-logout",
+                        role = ChatMessageRole.USER,
+                        content = "登出竞态消息",
+                        seq = 5L,
+                    ),
+                    run = AgentRunSummary(id = "inline_run", status = "completed"),
+                ),
+            ),
+        )
+        val raceOutcome = OutboxMutationReplayer(store, racingApi, credentialVault = activeVault).replayPending()
+        assertFalse(raceOutcome.shouldRetry)
+        assertEquals(1, racingApi.sendCalls)
+        assertEquals(0, racingApi.triggerCalls)
+        // message_cache and outbox_mutations MUST remain completely empty (zero dirty write)
+        assertTrue(store.readMessages("srv-logout", "conv-logout").isEmpty())
+        assertTrue(store.listPendingOutboxMutations("srv-logout").isEmpty())
     }
 
     private fun buildOutboxWorker(
         store: OfflineCacheStore,
         registry: FdbServerRegistry,
+        credentialVault: CredentialVault,
     ): OutboxReplayWorker {
         val factory = object : WorkerFactory() {
             override fun createWorker(
@@ -343,6 +484,7 @@ class OutboxReplayWorkerTest {
                 workerParams = workerParameters,
                 offlineCacheStore = store,
                 serverRegistry = registry,
+                credentialVault = credentialVault,
             )
         }
         return TestListenableWorkerBuilder<OutboxReplayWorker>(context)
@@ -394,7 +536,10 @@ private class StubReplayApiClient(
         TriggerConversationRunResult(run = AgentRunSummary(id = "r1", status = "running")),
     ),
     private val markReadOutcome: AppResult<Boolean> = AppResult.Success(true),
+    private val onSendInvoked: (suspend () -> Unit)? = null,
 ) : FdbaseApiClient {
+    var sendCalls: Int = 0
+    var triggerCalls: Int = 0
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
     override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
     override suspend fun fetchCapabilitiesWithEtag(baseUrl: String, ifNoneMatch: String?): AppResult<CachedResponse<ServerCapabilities>> =
@@ -430,14 +575,24 @@ private class StubReplayApiClient(
         AppResult.Success(ConversationUnreadSummary())
     override suspend fun listMessages(endpoint: ServerEndpoint, conversationId: String, afterSeq: Long?, limit: Int?): AppResult<List<ChatMessage>> =
         AppResult.Success(emptyList())
-    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> =
-        sendOutcome
-    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest, idempotencyKey: String?): AppResult<SendMessageResult> =
-        sendOutcome
-    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest): AppResult<TriggerConversationRunResult> =
-        triggerOutcome
-    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest, idempotencyKey: String?): AppResult<TriggerConversationRunResult> =
-        triggerOutcome
+    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> {
+        sendCalls++
+        onSendInvoked?.invoke()
+        return sendOutcome
+    }
+    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest, idempotencyKey: String?): AppResult<SendMessageResult> {
+        sendCalls++
+        onSendInvoked?.invoke()
+        return sendOutcome
+    }
+    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest): AppResult<TriggerConversationRunResult> {
+        triggerCalls++
+        return triggerOutcome
+    }
+    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest, idempotencyKey: String?): AppResult<TriggerConversationRunResult> {
+        triggerCalls++
+        return triggerOutcome
+    }
     override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> =
         AppResult.Success(true)
     override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> =

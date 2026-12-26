@@ -24,6 +24,10 @@ data class OutboxChatDraftPayload(
     val content: String,
     @SerialName("trigger_run")
     val triggerRun: Boolean = true,
+    @SerialName("delivered_user_message_id")
+    val deliveredUserMessageId: String? = null,
+    @SerialName("delivered_seq")
+    val deliveredSeq: Long? = null,
 )
 
 @Serializable

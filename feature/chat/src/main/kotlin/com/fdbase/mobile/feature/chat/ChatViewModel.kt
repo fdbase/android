@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -137,8 +138,16 @@ class ChatViewModel internal constructor(
     val effects: Flow<ChatEffect> = _effects.receiveAsFlow()
 
     private var sseJob: Job? = null
+    private var cacheObserveJob: Job? = null
+    private var observedConversationId: String? = null
     private var lastSeq: Long? = null
     private var lastMarkedReadSeq: Long = 0L
+
+    init {
+        if (initialConversationId.isNotBlank()) {
+            startObservingConversationCache(initialConversationId)
+        }
+    }
 
     fun bindConversation(targetConversationId: String) {
         val clean = targetConversationId.trim()
@@ -160,6 +169,7 @@ class ChatViewModel internal constructor(
                 )
             }
         }
+        startObservingConversationCache(clean)
         loadMessages()
     }
 
@@ -177,6 +187,7 @@ class ChatViewModel internal constructor(
                     )
                 }
             }
+            startObservingConversationCache(conversationId)
             val cachedTitle = if (_uiState.value.title == "对话") {
                 offlineCacheStore.readConversations(endpoint.serverId)
                     .firstOrNull { it.id == conversationId }
@@ -273,16 +284,6 @@ class ChatViewModel internal constructor(
         )
 
         viewModelScope.launch {
-            if (currentState.isOffline) {
-                enqueueOfflineChatDraft(
-                    idempotencyKey = idempotencyKey,
-                    optimisticMessage = optimisticMessage,
-                    content = trimmed,
-                    alreadyAppended = false,
-                )
-                return@launch
-            }
-
             _uiState.update { state ->
                 state.copy(
                     composerInput = "",
@@ -328,6 +329,10 @@ class ChatViewModel internal constructor(
                             isStreaming = inlineRunId != null,
                             activeRunId = inlineRunId,
                         )
+                    }
+
+                    if (serverUserMsg != null && conversationId.isNotBlank() && endpoint.serverId.isNotBlank()) {
+                        offlineCacheStore.upsertMessages(endpoint.serverId, conversationId, listOf(serverUserMsg))
                     }
 
                     if (inlineRunId != null) {
@@ -421,18 +426,109 @@ class ChatViewModel internal constructor(
         outboxSyncScheduler.scheduleReplay(endpoint.serverId)
     }
 
-    private suspend fun readPendingDraftItemsForConversation(convId: String): List<ChatMessageUiItem> {
-        if (endpoint.serverId.isBlank() || convId.isBlank()) return emptyList()
-        return offlineCacheStore.listPendingOutboxMutations(endpoint.serverId)
-            .filter { it.mutationType == OutboxMutationType.SEND_CHAT_DRAFT }
-            .mapNotNull { mutation ->
-                val payload = runCatching {
-                    json.decodeFromString(OutboxChatDraftPayload.serializer(), mutation.payloadJson)
-                }.getOrNull() ?: return@mapNotNull null
-                if (payload.conversationId != convId || payload.content.isBlank()) {
-                    return@mapNotNull null
+    private data class PendingDraftEntry(
+        val uiItem: ChatMessageUiItem,
+        val deliveredUserMessageId: String?,
+    )
+
+    private fun startObservingConversationCache(targetConversationId: String) {
+        if (endpoint.serverId.isBlank() || targetConversationId.isBlank()) return
+        if (observedConversationId == targetConversationId && cacheObserveJob?.isActive == true) return
+        cacheObserveJob?.cancel()
+        observedConversationId = targetConversationId
+        var hasReceivedInitialSnapshot = false
+        var hadPendingDrafts = false
+        var lastCachedIds: Set<String> = emptySet()
+        cacheObserveJob = viewModelScope.launch {
+            combine(
+                offlineCacheStore.observeMessages(endpoint.serverId, targetConversationId),
+                offlineCacheStore.observePendingOutboxMutations(endpoint.serverId),
+            ) { cachedMessages, pendingMutations ->
+                cachedMessages to extractPendingDrafts(targetConversationId, pendingMutations)
+            }.collect { (cachedMessages, pendingDrafts) ->
+                if (targetConversationId != conversationId) return@collect
+                val cachedMaxSeq = cachedMessages.mapNotNull { it.seq }.maxOrNull()
+                if (cachedMaxSeq != null && (lastSeq == null || cachedMaxSeq > (lastSeq ?: Long.MIN_VALUE))) {
+                    lastSeq = cachedMaxSeq
                 }
-                ChatMessageUiItem(
+                val cachedIds = cachedMessages.mapTo(HashSet()) { it.id }
+                val hasNewCachedMessages = hasReceivedInitialSnapshot &&
+                    cachedIds.isNotEmpty() &&
+                    cachedIds != lastCachedIds
+                val outboxDrained = hadPendingDrafts && pendingDrafts.isEmpty()
+                hasReceivedInitialSnapshot = true
+                hadPendingDrafts = pendingDrafts.isNotEmpty()
+                lastCachedIds = cachedIds
+
+                _uiState.update { state ->
+                    if (state.conversationId != targetConversationId) return@update state
+                    val existingInlineToneIrById = state.messages
+                        .mapNotNull { item -> item.inlineToneIr?.let { item.message.id to it } }
+                        .toMap()
+                    val mergedFromCache = mergeMessagesWithPendingDrafts(cachedMessages, pendingDrafts)
+                        .map { item ->
+                            val preservedIr = existingInlineToneIrById[item.message.id]
+                            if (preservedIr != null && item.inlineToneIr == null) {
+                                item.copy(inlineToneIr = preservedIr)
+                            } else {
+                                item
+                            }
+                        }
+                    val mergedIds = mergedFromCache.mapTo(HashSet()) { it.message.id }
+                    val preservedEphemeral = if (state.isStreaming || state.isSending) {
+                        state.messages.filter { item ->
+                            item.message.id !in mergedIds && (
+                                item.message.isStreaming ||
+                                    (state.isSending && !item.isPendingOutbox && item.message.id.startsWith("outbox_"))
+                                )
+                        }
+                    } else {
+                        emptyList()
+                    }
+
+                    val nextMessages = if (
+                        mergedFromCache.isEmpty() &&
+                        pendingDrafts.isEmpty() &&
+                        !hasNewCachedMessages &&
+                        !outboxDrained &&
+                        state.messages.isNotEmpty()
+                    ) {
+                        state.messages
+                    } else {
+                        mergedFromCache + preservedEphemeral
+                    }
+
+                    val clearStaleOfflineBanner =
+                        state.isOffline && pendingDrafts.isEmpty() && (outboxDrained || hasNewCachedMessages)
+                    state.copy(
+                        messages = nextMessages.toImmutableList(),
+                        isOffline = if (clearStaleOfflineBanner) false else state.isOffline,
+                        error = if (clearStaleOfflineBanner) null else state.error,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun readPendingDraftItemsForConversation(convId: String): List<PendingDraftEntry> {
+        if (endpoint.serverId.isBlank() || convId.isBlank()) return emptyList()
+        return extractPendingDrafts(convId, offlineCacheStore.listPendingOutboxMutations(endpoint.serverId))
+    }
+
+    private fun extractPendingDrafts(
+        convId: String,
+        mutations: List<OutboxMutation>,
+    ): List<PendingDraftEntry> = mutations
+        .filter { it.mutationType == OutboxMutationType.SEND_CHAT_DRAFT }
+        .mapNotNull { mutation ->
+            val payload = runCatching {
+                json.decodeFromString(OutboxChatDraftPayload.serializer(), mutation.payloadJson)
+            }.getOrNull() ?: return@mapNotNull null
+            if (payload.conversationId != convId || payload.content.isBlank()) {
+                return@mapNotNull null
+            }
+            PendingDraftEntry(
+                uiItem = ChatMessageUiItem(
                     message = ChatMessage(
                         id = "outbox_${mutation.idempotencyKey}",
                         conversationId = convId,
@@ -441,18 +537,24 @@ class ChatViewModel internal constructor(
                     ),
                     isPendingOutbox = true,
                     outboxIdempotencyKey = mutation.idempotencyKey,
-                )
-            }
-    }
+                ),
+                deliveredUserMessageId = payload.deliveredUserMessageId?.takeIf { it.isNotBlank() },
+            )
+        }
 
     private fun mergeMessagesWithPendingDrafts(
         baseMessages: List<ChatMessage>,
-        pendingDrafts: List<ChatMessageUiItem>,
+        pendingDrafts: List<PendingDraftEntry>,
     ): List<ChatMessageUiItem> {
         val baseItems = baseMessages.map { msg -> ChatMessageUiItem(message = msg) }
         if (pendingDrafts.isEmpty()) return baseItems
         val existingIds = baseItems.mapTo(HashSet()) { it.message.id }
-        val nonDuplicateDrafts = pendingDrafts.filterNot { it.message.id in existingIds }
+        val nonDuplicateDrafts = pendingDrafts
+            .filterNot { draft ->
+                draft.uiItem.message.id in existingIds ||
+                    (draft.deliveredUserMessageId != null && draft.deliveredUserMessageId in existingIds)
+            }
+            .map { it.uiItem }
         return baseItems + nonDuplicateDrafts
     }
 
@@ -476,6 +578,7 @@ class ChatViewModel internal constructor(
                     (assistantMsg != null && !assistantMsg.isStreaming && assistantMsg.content.isNotBlank())
 
                 if (isCompleted) {
+                    val fallbackSeq = lastSeq?.takeIf { it > 0L }?.plus(1L) ?: 0L
                     val resolvedAssistant = assistantMsg?.copy(isStreaming = false)
                         ?: triggered.run?.output?.takeIf { it.isNotBlank() }?.let { out ->
                             ChatMessage(
@@ -483,11 +586,16 @@ class ChatViewModel internal constructor(
                                 conversationId = conversationId,
                                 role = ChatMessageRole.ASSISTANT,
                                 content = out,
+                                seq = fallbackSeq,
                                 runId = runId,
                                 isStreaming = false,
                             )
                         }
                     if (resolvedAssistant != null) {
+                        val resolvedSeq = resolvedAssistant.seq
+                        if (resolvedSeq != null && resolvedSeq > 0L && (lastSeq == null || resolvedSeq > (lastSeq ?: Long.MIN_VALUE))) {
+                            lastSeq = resolvedSeq
+                        }
                         _uiState.update { state ->
                             state.copy(
                                 messages = (state.messages + ChatMessageUiItem(resolvedAssistant)).toImmutableList(),
@@ -585,6 +693,8 @@ class ChatViewModel internal constructor(
     }
 
     override fun onCleared() {
+        cacheObserveJob?.cancel()
+        cacheObserveJob = null
         disconnectStream()
         super.onCleared()
     }

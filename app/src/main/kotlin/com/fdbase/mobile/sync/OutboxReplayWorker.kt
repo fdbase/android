@@ -21,6 +21,7 @@ import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.SendMessageRequest
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
+import com.fdbase.mobile.core.security.CredentialVault
 import com.fdbase.mobile.di.FdbServerRegistry
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
@@ -38,6 +39,8 @@ import java.util.UUID
  *   to prevent infinite battery-draining retries.
  * - 5xx, 408, 429, or transient network failure -> increments `attempt_count`, records diagnostic,
  *   and returns [Result.retry].
+ * - Missing/revoked credentials or concurrent logout (`wipeServer`) -> skips without sending or
+ *   writing stale cache rows.
  */
 @HiltWorker
 class OutboxReplayWorker @AssistedInject constructor(
@@ -45,6 +48,7 @@ class OutboxReplayWorker @AssistedInject constructor(
     @Assisted workerParams: WorkerParameters,
     private val offlineCacheStore: OfflineCacheStore,
     private val serverRegistry: FdbServerRegistry,
+    private val credentialVault: CredentialVault,
 ) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result {
@@ -52,6 +56,7 @@ class OutboxReplayWorker @AssistedInject constructor(
             val replayer = OutboxMutationReplayer(
                 offlineCacheStore = offlineCacheStore,
                 apiClient = serverRegistry.apiClient,
+                credentialVault = credentialVault,
                 hydrateServerPins = { serverId, baseUrl ->
                     serverRegistry.hydrateSpkiPinsForServer(serverId, baseUrl)
                 },
@@ -79,6 +84,7 @@ internal data class OutboxReplayOutcome(
     val succeededCount: Int = 0,
     val droppedPermanentCount: Int = 0,
     val retryableFailureCount: Int = 0,
+    val skippedUnauthenticatedCount: Int = 0,
 ) {
     val shouldRetry: Boolean
         get() = retryableFailureCount > 0
@@ -87,6 +93,7 @@ internal data class OutboxReplayOutcome(
 internal class OutboxMutationReplayer(
     private val offlineCacheStore: OfflineCacheStore,
     private val apiClient: FdbaseApiClient,
+    private val credentialVault: CredentialVault? = null,
     private val hydrateServerPins: suspend (serverId: String, baseUrl: String) -> Unit = { _, _ -> },
     private val json: Json = FdbNetworkJson.instance,
 ) {
@@ -97,7 +104,6 @@ internal class OutboxMutationReplayer(
             return OutboxReplayOutcome()
         }
 
-        val profilesById = offlineCacheStore.listServerProfiles().associateBy { it.id }
         val orderedMutations = if (prioritizedServerId != null) {
             val primary = allMutations.filter { it.serverId == prioritizedServerId }
             val rest = allMutations.filterNot { it.serverId == prioritizedServerId }
@@ -112,13 +118,27 @@ internal class OutboxMutationReplayer(
         var succeeded = 0
         var dropped = 0
         var retryable = 0
+        var skipped = 0
 
         for (mutation in orderedMutations) {
-            val profile = profilesById[mutation.serverId]
+            // Re-read server profile & credentials in real time before every mutation
+            val profile = offlineCacheStore.readServerProfile(mutation.serverId)
             if (profile == null || profile.baseUrl.isBlank()) {
                 FdbLogger.w(TAG, "Dropping orphaned outbox mutation ${mutation.idempotencyKey} for missing server")
                 offlineCacheStore.removeOutboxMutation(mutation.idempotencyKey)
                 dropped++
+                continue
+            }
+
+            if (!hasValidCredentials(profile.id)) {
+                FdbLogger.w(TAG, "Skipping outbox mutation ${mutation.idempotencyKey}: server credentials missing/revoked")
+                skipped++
+                continue
+            }
+
+            // Verify mutation was not already wiped by concurrent logout
+            if (offlineCacheStore.findOutboxMutation(mutation.idempotencyKey) == null) {
+                skipped++
                 continue
             }
 
@@ -145,9 +165,10 @@ internal class OutboxMutationReplayer(
                         continue
                     }
 
-                    when (val stepOutcome = replayChatDraft(endpoint, mutation, payload)) {
+                    when (replayChatDraft(endpoint, mutation, payload)) {
                         StepResult.Succeeded -> succeeded++
                         StepResult.PermanentDrop -> dropped++
+                        StepResult.Skipped -> skipped++
                         StepResult.RetryLater -> {
                             blockedConversations.add(convScopeKey)
                             retryable++
@@ -168,6 +189,7 @@ internal class OutboxMutationReplayer(
                     when (replayMarkRead(endpoint, mutation, payload)) {
                         StepResult.Succeeded -> succeeded++
                         StepResult.PermanentDrop -> dropped++
+                        StepResult.Skipped -> skipped++
                         StepResult.RetryLater -> retryable++
                     }
                 }
@@ -183,7 +205,18 @@ internal class OutboxMutationReplayer(
             succeededCount = succeeded,
             droppedPermanentCount = dropped,
             retryableFailureCount = retryable,
+            skippedUnauthenticatedCount = skipped,
         )
+    }
+
+    private suspend fun hasValidCredentials(serverId: String): Boolean {
+        val vault = credentialVault ?: return true
+        return vault.readCredentials(serverId)?.hasAuthSecret == true
+    }
+
+    private suspend fun isMutationStillLive(serverId: String, idempotencyKey: String): Boolean {
+        if (!hasValidCredentials(serverId)) return false
+        return offlineCacheStore.findOutboxMutation(idempotencyKey) != null
     }
 
     private suspend fun replayChatDraft(
@@ -191,27 +224,50 @@ internal class OutboxMutationReplayer(
         mutation: OutboxMutation,
         payload: OutboxChatDraftPayload,
     ): StepResult {
-        val sendReq = SendMessageRequest(
-            content = payload.content,
-            contentMd = payload.content,
-            message = payload.content,
-        )
-        val sendResult = apiClient.sendMessage(
-            endpoint = endpoint,
-            conversationId = payload.conversationId,
-            request = sendReq,
-            idempotencyKey = mutation.idempotencyKey,
-        )
+        val alreadyDeliveredMessageId = payload.deliveredUserMessageId?.takeIf { it.isNotBlank() }
+        var deliveredUserMessageId = alreadyDeliveredMessageId
+        var deliveredSeq = payload.deliveredSeq?.takeIf { it > 0L }
+        var shouldTriggerRun = payload.triggerRun
+        val deliveredMessages = mutableListOf<ChatMessage>()
 
-        val sent = when (sendResult) {
-            is AppResult.Success -> sendResult.value
-            is AppResult.Failure -> return handleFailure(mutation, sendResult.error)
+        if (deliveredUserMessageId == null) {
+            val sendReq = SendMessageRequest(
+                content = payload.content,
+                contentMd = payload.content,
+                message = payload.content,
+            )
+            val sendResult = apiClient.sendMessage(
+                endpoint = endpoint,
+                conversationId = payload.conversationId,
+                request = sendReq,
+                idempotencyKey = mutation.idempotencyKey,
+            )
+
+            val sent = when (sendResult) {
+                is AppResult.Success -> sendResult.value
+                is AppResult.Failure -> {
+                    if (!isMutationStillLive(endpoint.serverId, mutation.idempotencyKey)) {
+                        return StepResult.Skipped
+                    }
+                    return handleFailure(mutation, sendResult.error)
+                }
+            }
+
+            sent.userMessage?.let(deliveredMessages::add)
+            deliveredUserMessageId = sent.userMessage?.id?.takeIf { it.isNotBlank() }
+                ?: "sent_${mutation.idempotencyKey}"
+            deliveredSeq = (sent.userMessage?.seq ?: sent.lastSeq)?.takeIf { it > 0L }
+            if (sent.run?.id != null) {
+                shouldTriggerRun = false
+            }
         }
 
-        val deliveredMessages = mutableListOf<ChatMessage>()
-        sent.userMessage?.let(deliveredMessages::add)
+        if (shouldTriggerRun) {
+            // Re-check before phase-2 network call in case logout happened while phase-1 was in flight
+            if (!isMutationStillLive(endpoint.serverId, mutation.idempotencyKey)) {
+                return StepResult.Skipped
+            }
 
-        if (payload.triggerRun && sent.run?.id == null) {
             val triggerResult = apiClient.triggerConversationRun(
                 endpoint = endpoint,
                 conversationId = payload.conversationId,
@@ -230,7 +286,7 @@ internal class OutboxMutationReplayer(
                                     conversationId = payload.conversationId,
                                     role = ChatMessageRole.ASSISTANT,
                                     content = run.output.orEmpty(),
-                                    seq = sent.userMessage?.seq?.takeIf { it > 0L }?.plus(1L) ?: 0L,
+                                    seq = deliveredSeq?.takeIf { it > 0L }?.plus(1L) ?: 0L,
                                     runId = run.id,
                                     isStreaming = false,
                                 )
@@ -239,12 +295,35 @@ internal class OutboxMutationReplayer(
                 }
 
                 is AppResult.Failure -> {
-                    if (deliveredMessages.isNotEmpty()) {
+                    if (!isMutationStillLive(endpoint.serverId, mutation.idempotencyKey)) {
+                        return StepResult.Skipped
+                    }
+                    val disposition = OutboxErrorClassifier.classifyReplayFailure(triggerResult.error)
+                    if (disposition == OutboxFailureDisposition.RETRY &&
+                        alreadyDeliveredMessageId == null
+                    ) {
+                        val updatedPayloadJson = json.encodeToString(
+                            OutboxChatDraftPayload.serializer(),
+                            payload.copy(
+                                deliveredUserMessageId = deliveredUserMessageId,
+                                deliveredSeq = deliveredSeq,
+                            ),
+                        )
+                        offlineCacheStore.updateOutboxPayload(mutation.idempotencyKey, updatedPayloadJson)
+                    }
+                    if (deliveredMessages.isNotEmpty() &&
+                        isMutationStillLive(endpoint.serverId, mutation.idempotencyKey)
+                    ) {
                         offlineCacheStore.upsertMessages(endpoint.serverId, payload.conversationId, deliveredMessages)
                     }
                     return handleFailure(mutation, triggerResult.error)
                 }
             }
+        }
+
+        // Guard against concurrent logout (`wipeServer`) before persisting HTTP response into message_cache
+        if (!isMutationStillLive(endpoint.serverId, mutation.idempotencyKey)) {
+            return StepResult.Skipped
         }
 
         if (deliveredMessages.isNotEmpty()) {
@@ -261,11 +340,19 @@ internal class OutboxMutationReplayer(
     ): StepResult {
         return when (val res = apiClient.markConversationRead(endpoint, payload.conversationId, payload.lastReadSeq)) {
             is AppResult.Success -> {
+                if (!isMutationStillLive(endpoint.serverId, mutation.idempotencyKey)) {
+                    return StepResult.Skipped
+                }
                 offlineCacheStore.removeOutboxMutation(mutation.idempotencyKey)
                 StepResult.Succeeded
             }
 
-            is AppResult.Failure -> handleFailure(mutation, res.error)
+            is AppResult.Failure -> {
+                if (!isMutationStillLive(endpoint.serverId, mutation.idempotencyKey)) {
+                    return StepResult.Skipped
+                }
+                handleFailure(mutation, res.error)
+            }
         }
     }
 
@@ -297,6 +384,7 @@ internal class OutboxMutationReplayer(
         Succeeded,
         PermanentDrop,
         RetryLater,
+        Skipped,
     }
 
     companion object {

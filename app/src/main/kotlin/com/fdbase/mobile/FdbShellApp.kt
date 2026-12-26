@@ -22,10 +22,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -680,10 +682,30 @@ private fun AuthenticatedShell(
 
     val selectedBottomIndex = visibleTabs.indexOf(selectedTab).coerceAtLeast(0)
 
-    val navContent: @Composable () -> Unit = {
-        NavDisplay(
+    val latestPopBack by rememberUpdatedState(popBack)
+    val latestHubViewModel by rememberUpdatedState(hubViewModel)
+    val latestApprovalsViewModel by rememberUpdatedState(approvalsViewModel)
+    val latestSpacesViewModel by rememberUpdatedState(spacesViewModel)
+    val latestSettingsViewModel by rememberUpdatedState(settingsViewModel)
+    val latestHubSpaces by rememberUpdatedState(hubUiState.spaces)
+    val latestSpacesList by rememberUpdatedState(spacesUiState.spaces)
+    val latestOnOpenExternalUrl by rememberUpdatedState(onOpenExternalUrl)
+    val latestOnOpenDeepLink by rememberUpdatedState(onOpenDeepLink)
+    val latestOnBrandUpdated by rememberUpdatedState(onBrandUpdated)
+    val latestOnOrgModeChanged by rememberUpdatedState(onOrgModeChanged)
+    val latestOnPendingApprovalsCountChanged by rememberUpdatedState(onPendingApprovalsCountChanged)
+    val latestOnSessionExpired by rememberUpdatedState(onSessionExpired)
+    val latestOnRequestBiometric by rememberUpdatedState(onRequestBiometric)
+    val latestOnLoggedOut by rememberUpdatedState(onLoggedOut)
+    val latestOnSwitchServer by rememberUpdatedState(onSwitchServer)
+    val latestOnAddServer by rememberUpdatedState(onAddServer)
+    val latestOnCopyDiagnostic by rememberUpdatedState(onCopyDiagnostic)
+
+    val navContent = remember(backStack, server.id, sessionEpoch) {
+        movableContentOf {
+            NavDisplay(
                 backStack = backStack,
-                onBack = popBack,
+                onBack = { latestPopBack() },
                 entryDecorators = listOf(
                     rememberSaveableStateHolderNavEntryDecorator(),
                     rememberViewModelStoreNavEntryDecorator(),
@@ -691,7 +713,7 @@ private fun AuthenticatedShell(
                 entryProvider = entryProvider {
                     entry<FdbNavKey.Hub> {
                         HubRoute(
-                            viewModel = hubViewModel,
+                            viewModel = latestHubViewModel,
                             onOpenConversation = { convId ->
                                 backStack.add(FdbNavKey.Chat(conversationId = convId))
                             },
@@ -707,18 +729,18 @@ private fun AuthenticatedShell(
                             onOpenVoiceCapture = {
                                 backStack.add(FdbNavKey.VoiceCapture)
                             },
-                            onOpenExternalUrl = onOpenExternalUrl,
-                            onOpenDeepLink = onOpenDeepLink,
-                            onBrandUpdated = onBrandUpdated,
-                            onOrgModeChanged = onOrgModeChanged,
-                            onPendingApprovalsCountChanged = onPendingApprovalsCountChanged,
-                            onSessionExpired = onSessionExpired,
+                            onOpenExternalUrl = { latestOnOpenExternalUrl(it) },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
+                            onBrandUpdated = { latestOnBrandUpdated(it) },
+                            onOrgModeChanged = { latestOnOrgModeChanged(it) },
+                            onPendingApprovalsCountChanged = { latestOnPendingApprovalsCountChanged(it) },
+                            onSessionExpired = { latestOnSessionExpired() },
                         )
                     }
 
                     entry<FdbNavKey.ExtensionView> { extKey ->
                         HubRoute(
-                            viewModel = hubViewModel,
+                            viewModel = latestHubViewModel,
                             onOpenConversation = { convId ->
                                 backStack.add(FdbNavKey.Chat(conversationId = convId))
                             },
@@ -734,12 +756,12 @@ private fun AuthenticatedShell(
                             onOpenVoiceCapture = {
                                 backStack.add(FdbNavKey.VoiceCapture)
                             },
-                            onOpenExternalUrl = onOpenExternalUrl,
-                            onOpenDeepLink = onOpenDeepLink,
-                            onBrandUpdated = onBrandUpdated,
-                            onOrgModeChanged = onOrgModeChanged,
-                            onPendingApprovalsCountChanged = onPendingApprovalsCountChanged,
-                            onSessionExpired = onSessionExpired,
+                            onOpenExternalUrl = { latestOnOpenExternalUrl(it) },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
+                            onBrandUpdated = { latestOnBrandUpdated(it) },
+                            onOrgModeChanged = { latestOnOrgModeChanged(it) },
+                            onPendingApprovalsCountChanged = { latestOnPendingApprovalsCountChanged(it) },
+                            onSessionExpired = { latestOnSessionExpired() },
                             initialPluginSlug = extKey.pluginSlug,
                         )
                     }
@@ -754,9 +776,9 @@ private fun AuthenticatedShell(
                         ChatRoute(
                             viewModel = chatViewModel,
                             conversationId = chatKey.conversationId,
-                            onNavigateBack = popBack,
-                            onSessionRevoked = onSessionExpired,
-                            onOpenDeepLink = onOpenDeepLink,
+                            onNavigateBack = { latestPopBack() },
+                            onSessionRevoked = { latestOnSessionExpired() },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
                             onOpenApprovalDetail = { approvalId ->
                                 if (!approvalId.isNullOrBlank()) {
                                     navigateToNavKey(backStack, FdbNavKey.ApprovalDetail(approvalId))
@@ -769,30 +791,34 @@ private fun AuthenticatedShell(
 
                     entry<FdbNavKey.Approvals> {
                         ApprovalsRoute(
-                            viewModel = approvalsViewModel,
-                            onPendingCountChanged = onPendingApprovalsCountChanged,
-                            onRequestBiometric = onRequestBiometric,
-                            onSessionExpired = onSessionExpired,
+                            viewModel = latestApprovalsViewModel,
+                            onPendingCountChanged = { latestOnPendingApprovalsCountChanged(it) },
+                            onRequestBiometric = { title, subtitle, onResult ->
+                                latestOnRequestBiometric(title, subtitle, onResult)
+                            },
+                            onSessionExpired = { latestOnSessionExpired() },
                         )
                     }
 
                     entry<FdbNavKey.ApprovalDetail> { detailKey ->
                         ApprovalsRoute(
-                            viewModel = approvalsViewModel,
-                            onPendingCountChanged = onPendingApprovalsCountChanged,
-                            onRequestBiometric = onRequestBiometric,
-                            onSessionExpired = onSessionExpired,
+                            viewModel = latestApprovalsViewModel,
+                            onPendingCountChanged = { latestOnPendingApprovalsCountChanged(it) },
+                            onRequestBiometric = { title, subtitle, onResult ->
+                                latestOnRequestBiometric(title, subtitle, onResult)
+                            },
+                            onSessionExpired = { latestOnSessionExpired() },
                             initialApprovalId = detailKey.approvalId,
-                            onBackFromDeepLink = popBack,
+                            onBackFromDeepLink = { latestPopBack() },
                         )
                     }
 
                     entry<FdbNavKey.Spaces> {
                         SpacesRoute(
-                            viewModel = spacesViewModel,
-                            onOpenExternalUrl = onOpenExternalUrl,
-                            onSessionExpired = onSessionExpired,
-                            onOpenDeepLink = onOpenDeepLink,
+                            viewModel = latestSpacesViewModel,
+                            onOpenExternalUrl = { latestOnOpenExternalUrl(it) },
+                            onSessionExpired = { latestOnSessionExpired() },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
                             onOpenApprovalDetail = { approvalId ->
                                 if (!approvalId.isNullOrBlank()) {
                                     backStack.add(FdbNavKey.ApprovalDetail(approvalId = approvalId))
@@ -805,12 +831,12 @@ private fun AuthenticatedShell(
 
                     entry<FdbNavKey.SpaceDetail> { spaceKey ->
                         SpacesRoute(
-                            viewModel = spacesViewModel,
-                            onOpenExternalUrl = onOpenExternalUrl,
-                            onSessionExpired = onSessionExpired,
+                            viewModel = latestSpacesViewModel,
+                            onOpenExternalUrl = { latestOnOpenExternalUrl(it) },
+                            onSessionExpired = { latestOnSessionExpired() },
                             initialSpaceSlug = spaceKey.slug,
-                            onBackFromDeepLink = popBack,
-                            onOpenDeepLink = onOpenDeepLink,
+                            onBackFromDeepLink = { latestPopBack() },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
                             onOpenApprovalDetail = { approvalId ->
                                 if (!approvalId.isNullOrBlank()) {
                                     backStack.add(FdbNavKey.ApprovalDetail(approvalId = approvalId))
@@ -823,12 +849,12 @@ private fun AuthenticatedShell(
 
                     entry<FdbNavKey.Settings> {
                         SettingsRoute(
-                            viewModel = settingsViewModel,
-                            onLoggedOut = onLoggedOut,
-                            onSessionExpired = onSessionExpired,
-                            onServerSwitched = onSwitchServer,
-                            onAddServerRequested = onAddServer,
-                            onCopyDiagnostic = onCopyDiagnostic,
+                            viewModel = latestSettingsViewModel,
+                            onLoggedOut = { latestOnLoggedOut() },
+                            onSessionExpired = { latestOnSessionExpired() },
+                            onServerSwitched = { latestOnSwitchServer(it) },
+                            onAddServerRequested = { latestOnAddServer() },
+                            onCopyDiagnostic = { latestOnCopyDiagnostic(it) },
                         )
                     }
 
@@ -838,12 +864,13 @@ private fun AuthenticatedShell(
                         )
                         VoiceCaptureRoute(
                             viewModel = voiceViewModel,
-                            availableTargetSpaces = spacesUiState.spaces.ifEmpty { hubUiState.spaces },
-                            onNavigateBack = popBack,
+                            availableTargetSpaces = latestSpacesList.ifEmpty { latestHubSpaces },
+                            onNavigateBack = { latestPopBack() },
                         )
                     }
                 },
-        )
+            )
+        }
     }
 
     BoxWithConstraints(

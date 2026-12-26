@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -51,82 +50,150 @@ import com.fdbase.mobile.core.tone.ToneSemanticTone
 import com.fdbase.mobile.core.tone.ToneText
 import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.tone.tabularNums
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.Closeable
 import java.util.UUID
 
-internal class PdfPreviewSession(
-    private val tempFile: File,
-    private val fileDescriptor: ParcelFileDescriptor,
-    private val renderer: PdfRenderer,
-) : Closeable {
-    val pageCount: Int = renderer.pageCount
+internal interface PdfDocumentBackend<T> {
+    val pageCount: Int
+    fun renderPage(pageIndex: Int, backgroundArgb: Int, maxWidthPx: Int): T?
+    fun close()
+}
+
+internal object PdfPaginationMath {
+    fun clampPage(pageIndex: Int, pageCount: Int): Int {
+        if (pageCount <= 0) return 0
+        return pageIndex.coerceIn(0, pageCount - 1)
+    }
+
+    fun previousPage(currentPage: Int, pageCount: Int): Int {
+        if (pageCount <= 0) return 0
+        return (clampPage(currentPage, pageCount) - 1).coerceAtLeast(0)
+    }
+
+    fun nextPage(currentPage: Int, pageCount: Int): Int {
+        if (pageCount <= 0) return 0
+        return (clampPage(currentPage, pageCount) + 1).coerceAtMost(pageCount - 1)
+    }
+}
+
+internal class PdfPreviewSession<T>(
+    private val backend: PdfDocumentBackend<T>,
+    private val tempFile: File?,
+    private val serialDispatcher: CoroutineDispatcher,
+) {
+    private val mutex = Mutex()
+    val pageCount: Int = backend.pageCount
 
     @Volatile
     private var closed: Boolean = false
 
-    fun renderPage(
+    val isClosed: Boolean
+        get() = closed
+
+    suspend fun renderPage(
         pageIndex: Int,
         backgroundArgb: Int,
         maxWidthPx: Int = MAX_PDF_RENDER_WIDTH_PX,
-    ): Bitmap? {
-        if (closed || pageIndex !in 0 until pageCount) return null
-        return runCatching {
-            renderer.openPage(pageIndex).use { page ->
-                val rawWidth = page.width.coerceAtLeast(1)
-                val rawHeight = page.height.coerceAtLeast(1)
-                val scale = (maxWidthPx.toFloat() / rawWidth.toFloat()).coerceIn(0.5f, 2.0f)
-                val targetWidth = (rawWidth * scale).toInt().coerceAtLeast(1)
-                val targetHeight = (rawHeight * scale).toInt().coerceAtLeast(1)
-                val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-                Canvas(bitmap).drawColor(backgroundArgb)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                bitmap
-            }
-        }.getOrNull()
+    ): T? = withContext(serialDispatcher) {
+        mutex.withLock {
+            if (closed || pageIndex !in 0 until pageCount) return@withLock null
+            runCatching {
+                backend.renderPage(
+                    pageIndex = pageIndex,
+                    backgroundArgb = backgroundArgb,
+                    maxWidthPx = maxWidthPx,
+                )
+            }.getOrNull()
+        }
     }
 
-    override fun close() {
-        if (closed) return
-        closed = true
-        runCatching { renderer.close() }
-        runCatching { fileDescriptor.close() }
-        runCatching { tempFile.delete() }
+    suspend fun close() {
+        withContext(NonCancellable + serialDispatcher) {
+            mutex.withLock {
+                if (closed) return@withLock
+                closed = true
+                runCatching { backend.close() }
+                runCatching { tempFile?.delete() }
+            }
+        }
     }
 
     companion object {
-        private const val MAX_PDF_RENDER_WIDTH_PX = 1440
+        internal const val MAX_PDF_RENDER_WIDTH_PX = 1440
 
-        fun open(cacheDir: File, bytes: ByteArray): PdfPreviewSession? {
-            val tempFile = runCatching {
-                File(cacheDir, "fdb_pdf_${UUID.randomUUID()}.pdf").apply {
+        @OptIn(ExperimentalCoroutinesApi::class)
+        fun createSerialDispatcher(): CoroutineDispatcher =
+            Dispatchers.IO.limitedParallelism(1)
+
+        suspend fun open(
+            cacheDir: File,
+            bytes: ByteArray,
+            serialDispatcher: CoroutineDispatcher = createSerialDispatcher(),
+        ): PdfPreviewSession<Bitmap>? = withContext(serialDispatcher) {
+            var tempFile: File? = null
+            var pfd: ParcelFileDescriptor? = null
+            var renderer: PdfRenderer? = null
+            try {
+                val createdFile = File(cacheDir, "fdb_pdf_${UUID.randomUUID()}.pdf").apply {
                     writeBytes(bytes)
                 }
-            }.getOrNull() ?: return null
+                tempFile = createdFile
+                val openedPfd = ParcelFileDescriptor.open(createdFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                pfd = openedPfd
+                val openedRenderer = PdfRenderer(openedPfd)
+                renderer = openedRenderer
 
-            val pfd = runCatching {
-                ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
-            }.getOrElse {
-                runCatching { tempFile.delete() }
-                return null
+                PdfPreviewSession(
+                    backend = AndroidPdfDocumentBackend(
+                        fileDescriptor = openedPfd,
+                        renderer = openedRenderer,
+                    ),
+                    tempFile = createdFile,
+                    serialDispatcher = serialDispatcher,
+                )
+            } catch (t: Throwable) {
+                runCatching { renderer?.close() }
+                runCatching { pfd?.close() }
+                runCatching { tempFile?.delete() }
+                if (t is CancellationException) throw t
+                null
             }
-
-            val renderer = runCatching {
-                PdfRenderer(pfd)
-            }.getOrElse {
-                runCatching { pfd.close() }
-                runCatching { tempFile.delete() }
-                return null
-            }
-
-            return PdfPreviewSession(
-                tempFile = tempFile,
-                fileDescriptor = pfd,
-                renderer = renderer,
-            )
         }
+    }
+}
+
+private class AndroidPdfDocumentBackend(
+    private val fileDescriptor: ParcelFileDescriptor,
+    private val renderer: PdfRenderer,
+) : PdfDocumentBackend<Bitmap> {
+    override val pageCount: Int = renderer.pageCount
+
+    override fun renderPage(pageIndex: Int, backgroundArgb: Int, maxWidthPx: Int): Bitmap? {
+        return renderer.openPage(pageIndex).use { page ->
+            val rawWidth = page.width.coerceAtLeast(1)
+            val rawHeight = page.height.coerceAtLeast(1)
+            val scale = (maxWidthPx.toFloat() / rawWidth.toFloat()).coerceIn(0.5f, 2.0f)
+            val targetWidth = (rawWidth * scale).toInt().coerceAtLeast(1)
+            val targetHeight = (rawHeight * scale).toInt().coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+            Canvas(bitmap).drawColor(backgroundArgb)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmap
+        }
+    }
+
+    override fun close() {
+        runCatching { renderer.close() }
+        runCatching { fileDescriptor.close() }
     }
 }
 
@@ -295,34 +362,69 @@ internal fun NativePdfPreviewCard(
     val spacing = ToneTheme.spacing
     val context = LocalContext.current
     val pageBgArgb = colors.bgSurface.toArgb()
+    val serialDispatcher = remember(binary) { PdfPreviewSession.createSerialDispatcher() }
 
-    var session by remember(binary) { mutableStateOf<PdfPreviewSession?>(null) }
+    var session by remember(binary) { mutableStateOf<PdfPreviewSession<Bitmap>?>(null) }
+    var isOpening by remember(binary) { mutableStateOf(true) }
     var openFailed by remember(binary) { mutableStateOf(false) }
     var currentPage by remember(binary) { mutableIntStateOf(0) }
     var renderedPageBitmap by remember(binary) { mutableStateOf<ImageBitmap?>(null) }
+    var isRenderingPage by remember(binary) { mutableStateOf(false) }
+    var pageRenderFailed by remember(binary) { mutableStateOf(false) }
+    var renderAttempt by remember(binary) { mutableIntStateOf(0) }
 
-    DisposableEffect(binary) {
-        val opened = PdfPreviewSession.open(context.cacheDir, binary.bytes)
-        session = opened
-        openFailed = opened == null || opened.pageCount <= 0
+    LaunchedEffect(binary) {
+        var openedSession: PdfPreviewSession<Bitmap>? = null
+        isOpening = true
+        openFailed = false
         currentPage = 0
-        onDispose {
-            renderedPageBitmap = null
-            opened?.close()
+        renderedPageBitmap = null
+        isRenderingPage = false
+        pageRenderFailed = false
+        renderAttempt = 0
+        try {
+            openedSession = PdfPreviewSession.open(
+                cacheDir = context.cacheDir,
+                bytes = binary.bytes,
+                serialDispatcher = serialDispatcher,
+            )
+            if (openedSession != null && openedSession.pageCount > 0) {
+                session = openedSession
+                openFailed = false
+            } else {
+                openedSession?.close()
+                openedSession = null
+                session = null
+                openFailed = true
+            }
+            isOpening = false
+            awaitCancellation()
+        } finally {
+            val toClose = openedSession ?: session
             session = null
+            renderedPageBitmap = null
+            withContext(NonCancellable + serialDispatcher) {
+                toClose?.close()
+            }
         }
     }
 
-    LaunchedEffect(session, currentPage, pageBgArgb) {
+    LaunchedEffect(session, currentPage, pageBgArgb, renderAttempt) {
         val activeSession = session ?: return@LaunchedEffect
         if (activeSession.pageCount <= 0) return@LaunchedEffect
-        val bitmap = withContext(Dispatchers.IO) {
-            activeSession.renderPage(
-                pageIndex = currentPage,
-                backgroundArgb = pageBgArgb,
-            )?.asImageBitmap()
+        isRenderingPage = true
+        pageRenderFailed = false
+        val bitmap = activeSession.renderPage(
+            pageIndex = currentPage,
+            backgroundArgb = pageBgArgb,
+        )?.asImageBitmap()
+        if (bitmap != null) {
+            renderedPageBitmap = bitmap
+            pageRenderFailed = false
+        } else if (!activeSession.isClosed) {
+            pageRenderFailed = true
         }
-        renderedPageBitmap = bitmap
+        isRenderingPage = false
     }
 
     ToneCard(modifier = modifier.fillMaxWidth()) {
@@ -360,6 +462,38 @@ internal fun NativePdfPreviewCard(
                     )
                 }
 
+                isOpening -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp)
+                            .clip(ToneTheme.shapes.md)
+                            .background(colors.bgSubtle)
+                            .padding(spacing.space4),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ToneText(
+                            text = "正在加载 PDF 文档…",
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.sm,
+                        )
+                    }
+                }
+
+                pageRenderFailed -> {
+                    ToneInlineBanner(
+                        title = "第 ${currentPage + 1} 页渲染失败",
+                        message = "当前页面暂无法预览，可重试或切换其他页面查看。",
+                        tone = ToneSemanticTone.Warning,
+                    )
+                    ToneButton(
+                        label = "重试当前页",
+                        onClick = { renderAttempt += 1 },
+                        variant = ToneButtonVariant.Secondary,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
                 renderedPageBitmap != null -> {
                     val bitmap = renderedPageBitmap
                     if (bitmap != null) {
@@ -381,33 +515,58 @@ internal fun NativePdfPreviewCard(
                             )
                         }
                     }
-
-                    val totalPages = session?.pageCount ?: 0
-                    if (totalPages > 1) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            ToneButton(
-                                label = "上一页",
-                                onClick = { if (currentPage > 0) currentPage -= 1 },
-                                variant = ToneButtonVariant.Secondary,
-                                enabled = currentPage > 0,
-                            )
-                            ToneText(
-                                text = "${currentPage + 1} / $totalPages",
-                                color = colors.inkSecondary,
-                                style = ToneTheme.typography.sm.tabularNums(),
-                            )
-                            ToneButton(
-                                label = "下一页",
-                                onClick = { if (currentPage + 1 < totalPages) currentPage += 1 },
-                                variant = ToneButtonVariant.Secondary,
-                                enabled = currentPage + 1 < totalPages,
-                            )
-                        }
+                    if (isRenderingPage) {
+                        ToneText(
+                            text = "正在切换至第 ${currentPage + 1} 页…",
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.xs.tabularNums(),
+                        )
                     }
+                }
+
+                else -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp)
+                            .clip(ToneTheme.shapes.md)
+                            .background(colors.bgSubtle)
+                            .padding(spacing.space4),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ToneText(
+                            text = "正在渲染第 ${currentPage + 1} 页…",
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.sm.tabularNums(),
+                        )
+                    }
+                }
+            }
+
+            val totalPages = session?.pageCount ?: 0
+            if (!openFailed && totalPages > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ToneButton(
+                        label = "上一页",
+                        onClick = { currentPage = PdfPaginationMath.previousPage(currentPage, totalPages) },
+                        variant = ToneButtonVariant.Secondary,
+                        enabled = currentPage > 0,
+                    )
+                    ToneText(
+                        text = "${currentPage + 1} / $totalPages",
+                        color = colors.inkSecondary,
+                        style = ToneTheme.typography.sm.tabularNums(),
+                    )
+                    ToneButton(
+                        label = "下一页",
+                        onClick = { currentPage = PdfPaginationMath.nextPage(currentPage, totalPages) },
+                        variant = ToneButtonVariant.Secondary,
+                        enabled = currentPage + 1 < totalPages,
+                    )
                 }
             }
         }

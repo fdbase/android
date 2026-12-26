@@ -190,6 +190,47 @@ class PairQrScannerTest {
         assertNull(vm.uiState.value.pairConfirmation)
     }
 
+    @Test
+    fun `camera bind guard unbinds instead of binding when disposed or executor already shut down`() {
+        val guard = CameraXBindGuard()
+        var bindCalls = 0
+        var unbindCalls = 0
+
+        // Disposed before future completes -> must unbind and skip bind
+        guard.markDisposed()
+        val boundAfterDispose = guard.onProviderReady(
+            isExecutorShutdown = false,
+            getProvider = { "provider_1" },
+            unbind = { unbindCalls++ },
+            bind = { bindCalls++ },
+        )
+        assertEquals(false, boundAfterDispose)
+        assertEquals(0, bindCalls)
+        assertEquals(1, unbindCalls)
+
+        // Executor shut down before future completes -> must unbind and skip bind
+        val guard2 = CameraXBindGuard()
+        val boundAfterShutdown = guard2.onProviderReady(
+            isExecutorShutdown = true,
+            getProvider = { "provider_2" },
+            unbind = { unbindCalls++ },
+            bind = { bindCalls++ },
+        )
+        assertEquals(false, boundAfterShutdown)
+        assertEquals(0, bindCalls)
+        assertEquals(2, unbindCalls)
+
+        // Active guard + running executor -> binds normally
+        val boundWhenActive = guard2.onProviderReady(
+            isExecutorShutdown = false,
+            getProvider = { "provider_3" },
+            unbind = { unbindCalls++ },
+            bind = { bindCalls++ },
+        )
+        assertTrue(boundWhenActive)
+        assertEquals(1, bindCalls)
+    }
+
     private fun renderQrToLuminance(content: String, size: Int): ByteArray {
         val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
         val out = ByteArray(size * size)

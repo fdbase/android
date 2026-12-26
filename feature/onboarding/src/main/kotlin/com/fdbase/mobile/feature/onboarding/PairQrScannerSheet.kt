@@ -182,88 +182,120 @@ private fun CameraXQrPreviewBox(
         }
     }
     val decoder = remember { ZxingQrCodeFrameDecoder() }
-    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val handled = remember { AtomicBoolean(false) }
 
     DisposableEffect(lifecycleOwner, previewView) {
         val mainExecutor = ContextCompat.getMainExecutor(context)
+        val analysisExecutor = Executors.newSingleThreadExecutor()
+        val bindGuard = CameraXBindGuard()
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         var boundProvider: ProcessCameraProvider? = null
 
         cameraProviderFuture.addListener(
             {
-                try {
-                    val provider = cameraProviderFuture.get()
-                    boundProvider = provider
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
+                if (bindGuard.isDisposed || analysisExecutor.isShutdown) {
+                    runCatching {
+                        if (cameraProviderFuture.isDone && !cameraProviderFuture.isCancelled) {
+                            cameraProviderFuture.get().unbindAll()
+                        }
                     }
-                    val imageAnalysis = ImageAnalysis.Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-                        .also { analysis ->
-                            analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                                try {
-                                    if (!handled.get() && imageProxy.planes.isNotEmpty()) {
-                                        val yPlane = imageProxy.planes[0]
-                                        val luminance = extractYPlaneLuminance(
-                                            buffer = yPlane.buffer,
-                                            width = imageProxy.width,
-                                            height = imageProxy.height,
-                                            rowStride = yPlane.rowStride,
-                                            pixelStride = yPlane.pixelStride,
-                                        )
-                                        val decoded = decoder.decodeLuminance(
-                                            luminance = luminance,
-                                            width = imageProxy.width,
-                                            height = imageProxy.height,
-                                        )
-                                        if (decoded != null) {
-                                            when (
-                                                val outcome = PairQrPayloadValidator.parseAndValidate(
-                                                    rawText = decoded,
-                                                    allowDebugLoopbackHttp = allowDebugLoopbackHttp,
+                    return@addListener
+                }
+                try {
+                    bindGuard.onProviderReady(
+                        isExecutorShutdown = analysisExecutor.isShutdown,
+                        getProvider = { cameraProviderFuture.get() },
+                        unbind = { provider -> provider.unbindAll() },
+                        bind = { provider ->
+                            boundProvider = provider
+                            val preview = Preview.Builder().build().also {
+                                it.surfaceProvider = previewView.surfaceProvider
+                            }
+                            val imageAnalysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .build()
+                                .also { analysis ->
+                                    analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                                        try {
+                                            if (!bindGuard.isDisposed && !handled.get() && imageProxy.planes.isNotEmpty()) {
+                                                val yPlane = imageProxy.planes[0]
+                                                val luminance = extractYPlaneLuminance(
+                                                    buffer = yPlane.buffer,
+                                                    width = imageProxy.width,
+                                                    height = imageProxy.height,
+                                                    rowStride = yPlane.rowStride,
+                                                    pixelStride = yPlane.pixelStride,
                                                 )
-                                            ) {
-                                                is PairQrScanOutcome.ValidPair -> {
-                                                    if (handled.compareAndSet(false, true)) {
-                                                        mainExecutor.execute {
-                                                            onValidPair(outcome.origin, outcome.code)
+                                                val decoded = decoder.decodeLuminance(
+                                                    luminance = luminance,
+                                                    width = imageProxy.width,
+                                                    height = imageProxy.height,
+                                                )
+                                                if (decoded != null) {
+                                                    when (
+                                                        val outcome = PairQrPayloadValidator.parseAndValidate(
+                                                            rawText = decoded,
+                                                            allowDebugLoopbackHttp = allowDebugLoopbackHttp,
+                                                        )
+                                                    ) {
+                                                        is PairQrScanOutcome.ValidPair -> {
+                                                            if (!bindGuard.isDisposed && handled.compareAndSet(false, true)) {
+                                                                mainExecutor.execute {
+                                                                    if (!bindGuard.isDisposed) {
+                                                                        onValidPair(outcome.origin, outcome.code)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        is PairQrScanOutcome.InvalidPairLink -> {
+                                                            if (!bindGuard.isDisposed) {
+                                                                mainExecutor.execute {
+                                                                    if (!bindGuard.isDisposed) {
+                                                                        onInvalidQr(outcome.message)
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
-
-                                                is PairQrScanOutcome.InvalidPairLink -> {
-                                                    mainExecutor.execute {
-                                                        onInvalidQr(outcome.message)
-                                                    }
-                                                }
                                             }
+                                        } catch (_: Exception) {
+                                            // Ignore transient frame decode exceptions; finally always closes imageProxy.
+                                        } finally {
+                                            imageProxy.close()
                                         }
                                     }
-                                } finally {
-                                    imageProxy.close()
                                 }
-                            }
-                        }
 
-                    provider.unbindAll()
-                    provider.bindToLifecycle(
-                        lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        imageAnalysis,
+                            provider.unbindAll()
+                            provider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                imageAnalysis,
+                            )
+                        },
                     )
                 } catch (_: Exception) {
-                    mainExecutor.execute { onCameraUnavailable() }
+                    if (!bindGuard.isDisposed) {
+                        mainExecutor.execute {
+                            if (!bindGuard.isDisposed) {
+                                onCameraUnavailable()
+                            }
+                        }
+                    }
                 }
             },
             mainExecutor,
         )
 
         onDispose {
+            bindGuard.markDisposed()
+            runCatching { cameraProviderFuture.cancel(true) }
             runCatching { boundProvider?.unbindAll() }
-            analysisExecutor.shutdown()
+            boundProvider = null
+            analysisExecutor.shutdownNow()
         }
     }
 
@@ -288,5 +320,33 @@ private fun CameraXQrPreviewBox(
                 .border(2.dp, colors.accent, shapes.md)
                 .padding(8.dp),
         )
+    }
+}
+
+internal class CameraXBindGuard {
+    private val disposed = AtomicBoolean(false)
+
+    val isDisposed: Boolean
+        get() = disposed.get()
+
+    fun markDisposed(): Boolean = disposed.compareAndSet(false, true)
+
+    inline fun <T> onProviderReady(
+        isExecutorShutdown: Boolean,
+        getProvider: () -> T,
+        unbind: (T) -> Unit,
+        bind: (T) -> Unit,
+    ): Boolean {
+        if (isDisposed || isExecutorShutdown) {
+            runCatching { unbind(getProvider()) }
+            return false
+        }
+        val provider = getProvider()
+        if (isDisposed || isExecutorShutdown) {
+            runCatching { unbind(provider) }
+            return false
+        }
+        bind(provider)
+        return true
     }
 }

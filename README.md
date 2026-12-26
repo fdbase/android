@@ -102,9 +102,7 @@ python3 scripts/check-android-constitution.py
 | [`fdbase/desktop`](https://github.com/fdbase/desktop) | Cross-platform Electron thin shell (`< 3,000 LOC`) + native Rust `edge/` daemon (zero embedded PG17/Docker) |
 | **`fdbase/android`** *(this repo)* | Official pure-native Android (Kotlin 2 + Jetpack Compose) client with native 14+9 L1 Tone IR |
 | [`fdbase/ios`](https://github.com/fdbase/ios) | Official pure-native iOS (Swift 6 + SwiftUI) client with native 14+9 L1 Tone IR |
-| [`fdbase/plugins`](https://github.com/fdbase/plugins) | Official Gold-certified cloud code plugins |
-| [`fdbase/templates`](https://github.com/fdbase/templates) | Official zero-code industry templates & pure-JSON OKLCH Tone UI v1.3 themes |
-| [`fdbase/registry`](https://github.com/fdbase/registry) | Ed25519-signed ecosystem catalog (`https://fdbase.com/registry/index.json`) |
+| [`fdbase/plugins`](https://github.com/fdbase/plugins) | Unified pure Apache-2.0 official ecosystem (53 plugins, `officekit/`, zero-code `templates/` & `themes/`, Ed25519-signed `registry/`) |
 | [`fdbase/site`](https://github.com/fdbase/site) | Official website (`https://fdbase.com`) & Cloudflare R2 edge gateway (`/releases/*` & `/registry/*`) |
 
 ## License

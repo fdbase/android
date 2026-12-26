@@ -12,6 +12,7 @@ import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.common.RingBufferLogSink
 import com.fdbase.mobile.core.diagnostics.FDBCrashHandler
 import com.fdbase.mobile.core.network.MutableAppForegroundState
+import com.fdbase.mobile.push.PushTransport
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
 
@@ -32,6 +33,9 @@ class FDBaseApplication : Application(), Configuration.Provider {
 
     @Inject
     lateinit var runtimeConfig: AppRuntimeConfig
+
+    @Inject
+    lateinit var pushTransport: PushTransport
 
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()

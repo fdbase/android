@@ -131,7 +131,7 @@ fun ApprovalsRoute(
 }
 
 @Composable
-private fun ApprovalsListScreen(
+fun ApprovalsListScreen(
     state: ApprovalsUiState,
     onRefresh: () -> Unit,
     onSelectFilter: (ApprovalFilter) -> Unit,

@@ -31,11 +31,13 @@ FDBase 官方移动端采用 **Android（`github.com/fdbase/android`）与 iOS�
 
 ```text
 github.com/fdbase/android
-├── app/                                      # 薄 Android 应用壳（Hilt KSP、Nav3、SessionScopedViewModelStoreHost、WorkManager Outbox、>=600dp ToneNavigationRail）与宪法测试
+├── app/                                      # 薄 Android 应用壳（Hilt KSP、Nav3、play/foss 双轨、零泄露推送、BaselineProfile、>=600dp ToneNavigationRail）与宪法测试
+├── baselineprofile/                          # ART Baseline Profile 生成器模块（com.android.test）
+├── benchmark/                                # Macrobenchmark 性能门禁模块（com.android.test，TTID < 400ms & < 1% 掉帧）
 ├── build-logic/                              # Gradle Convention Plugins
 ├── core/                                     # 9 个核心模块（model/common/tone/toneir/security/network/database/diagnostics/voicecapture）
 ├── feature/                                  # 11 个垂直 Feature（onboarding/hub/chat/approvals/spaces/settings/voicecapture/kb/tables/calendar/ontology）
-├── gradle/                                   # Gradle Wrapper + libs.versions.toml（21-module Gradle DAG）
+├── gradle/                                   # Gradle Wrapper + libs.versions.toml（23-module Gradle DAG）
 ├── contracts/
 │   ├── tone-tokens.json                      # Tone UI v1.3 (TN-BRAND-111) SSOT -> ToneTokens.kt
 │   ├── tone-ir-golden.json                   # L1 Tone IR (14 blocks + 9 charts) + ui-manifest 黄金向量
@@ -186,5 +188,5 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
 3. **Tone UI v1.3 Token Codegen & 静态设计门禁（`TONE-ANDROID-001..012`）**：
    - 从 `contracts/tone-tokens.json` 生成 `contracts/generated/ToneTokens.kt` 并执行 `python3 scripts/generate-tone-tokens.py --check` 与 `python3 -m unittest scripts/test_generate_tone_tokens.py -v` 漂移与单测检查（禁止手改生成文件）；
    - 运行 `python3 scripts/check-android-constitution.py` 静态规则扫描（详见 [TONE_UI_MOBILE_SPEC.md §6](TONE_UI_MOBILE_SPEC.md)）：拦截硬编码颜色、Material 3 渗漏、`< 12sp` 字号、静息无限动画、跨 Feature 互引、L0 黑话与原始报错直透。
-4. **纯 `ubuntu-latest` Android 独立构建与分发**：
-   - Gradle 9 + OpenJDK 21 执行 `./gradlew check :app:assembleDebug :app:assembleRelease --stacktrace`（21-module DAG 全量 JVM/Robolectric/宪法单测 + Release R8 Full Mode + ShrinkResources），并覆盖纯原生 `ToneMarkdownText`、平板 `>= 600.dp` `ToneNavigationRail`、WorkManager Outbox、1B 语音 Stage 3B 闭环、3B 双通道默认关闭诊断以及知识库/多维表/日程/本体四大扩展工作区。
+4. **纯 `ubuntu-latest` Android 独立构建、Roborazzi 截图回归与 `play`/`foss` 双轨分发**：
+   - Gradle 9 + OpenJDK 21 执行 `./gradlew check :app:assembleFossDebug :app:assemblePlayDebug :app:assembleFossRelease :app:assemblePlayRelease :app:assembleFossDebugAndroidTest :baselineprofile:assemble :benchmark:assemble :core:tone:verifyRoborazziDebug :core:toneir:verifyRoborazziDebug :app:verifyRoborazziFossDebug :app:verifyRoborazziPlayDebug --stacktrace`（23-module DAG 全量 JVM/Robolectric/Roborazzi/宪法单测 + 双轨 Release R8 Full Mode + ShrinkResources + `<= 18 MiB` 预算门禁），并由 Tag 驱动的 `.github/workflows/release.yml` 产出双轨签名 APK 与 `SHA256SUMS.txt`。

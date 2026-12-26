@@ -38,16 +38,18 @@ Sibling native mobile client: **[`fdbase/ios`](https://github.com/fdbase/ios)** 
 | Document | Purpose |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Concise AI-Native execution constitution & hard redlines |
-| [docs/ANDROID_CONSTITUTION.md](docs/ANDROID_CONSTITUTION.md) | Pure native Android engineering constitution (Kotlin 2, Compose, 21-module Gradle DAG, `TONE-ANDROID-001..012`) |
+| [docs/ANDROID_CONSTITUTION.md](docs/ANDROID_CONSTITUTION.md) | Pure native Android engineering constitution (Kotlin 2, Compose, 23-module Gradle DAG, `TONE-ANDROID-001..012`) |
 | [docs/MOBILE_ARCHITECTURE.md](docs/MOBILE_ARCHITECTURE.md) | Standalone Android architecture, FDBase L2 OpenAPI/SSE contract inventory, security & upstream parity model |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | Architecture Decision Records (1B Voice Stage 3B, 2B Hilt KSP + Nav3 Session Isolation, 3B Dual-Route Diagnostics) |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Architecture Decision Records (1B Voice Stage 3B, 2B Hilt KSP + Nav3 Session Isolation, 3B Dual-Route Diagnostics, 3C 23-Module DAG / Roborazzi / Play+FOSS) |
 | [docs/TONE_UI_MOBILE_SPEC.md](docs/TONE_UI_MOBILE_SPEC.md) | Tone UI v1.3 (`TN-BRAND-111`) native Compose token mapping, 14+9 Tone IR spec & static rules |
 
 ## Repository Layout
 
 ```text
 .
-├── app/                                 # Thin Android shell (Hilt KSP, Nav3, SessionScopedViewModelStoreHost, WorkManager Outbox, >=600dp ToneNavigationRail)
+├── app/                                 # Thin Android shell (Hilt KSP, Nav3, play/foss flavors, ZeroLeak push, BaselineProfile, >=600dp ToneNavigationRail)
+├── baselineprofile/                     # ART Baseline Profile generator (com.android.test) for cold-start & navigation hot paths
+├── benchmark/                           # Macrobenchmark suite (com.android.test) enforcing TTID < 400ms & < 1% frame jank budgets
 ├── build-logic/                         # Gradle Convention Plugins (fdbase.android.*, fdbase.kotlin.jvm)
 ├── core/                                # 9 core modules: model, common, tone, toneir, security, network, database, diagnostics, voicecapture
 ├── feature/                             # 11 vertical features: onboarding, hub, chat, approvals, spaces, settings, voicecapture, kb, tables, calendar, ontology
@@ -64,13 +66,13 @@ Sibling native mobile client: **[`fdbase/ios`](https://github.com/fdbase/ios)** 
 │   ├── test_generate_tone_tokens.py     # Unit tests for deterministic token generation
 │   ├── check-android-repo.py            # Repo hygiene, links, contract lock, token drift & SHA-pinned CI gate
 │   └── check-android-constitution.py    # Static HCI v2.0 & TONE-ANDROID-001..012 constitution gate
-├── settings.gradle.kts                  # Root Gradle project (fdbase-android)
+├── settings.gradle.kts                  # Root Gradle project (fdbase-android, 23-module DAG)
 ├── build.gradle.kts
 ├── gradle.properties
 ├── gradlew / gradlew.bat
 ├── AGENTS.md                            # AI-Native repository constitution
 ├── VERSION                              # Independent Android release version source
-└── .github/workflows/ci.yml             # Pure Android ubuntu-latest JDK 21 CI + hygiene + CI Gate
+└── .github/workflows/                   # Pure ubuntu-latest JDK 21 CI (ci.yml) & tag-driven Play/FOSS release (release.yml)
 ```
 
 ## Local Verification
@@ -88,8 +90,8 @@ python3 scripts/check-android-repo.py
 # Run static HCI v2.0 & TONE-ANDROID-001..012 constitution gate
 python3 scripts/check-android-constitution.py
 
-# Run all Android JVM/Robolectric/constitution tests & assemble Debug + Release APKs
-./gradlew check :app:assembleDebug :app:assembleRelease --stacktrace
+# Run all Android JVM/Robolectric/constitution tests, Roborazzi screenshot verification & dual-flavor APKs
+./gradlew check :app:assembleFossDebug :app:assemblePlayDebug :app:assembleFossRelease :app:assemblePlayRelease :app:assembleFossDebugAndroidTest :baselineprofile:assemble :benchmark:assemble :core:tone:verifyRoborazziDebug :core:toneir:verifyRoborazziDebug :app:verifyRoborazziFossDebug :app:verifyRoborazziPlayDebug --stacktrace
 ```
 
 ## FDBase Open-Source Ecosystem

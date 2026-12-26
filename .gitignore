@@ -45,3 +45,7 @@ Thumbs.db
 !.vscode/extensions.json
 *.swp
 *~
+
+# Local agent / worktree task metadata
+.dotbox/
+.gemini-task/

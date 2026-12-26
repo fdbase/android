@@ -228,6 +228,9 @@ def extract_kotlin_string_literals(source: str) -> list[tuple[int, str]]:
     return literals
 
 
+PRODUCTION_SOURCE_SETS = ("/src/main/", "/src/foss/", "/src/play/")
+
+
 def collect_main_kotlin_files(repo_root: Path) -> list[Path]:
     files: list[Path] = []
     for root_name in ("app", "core", "feature"):
@@ -236,7 +239,7 @@ def collect_main_kotlin_files(repo_root: Path) -> list[Path]:
             continue
         for path in sorted(base.rglob("*.kt")):
             rel = path.relative_to(repo_root).as_posix()
-            if "/build/" in rel or "/src/main/" not in rel:
+            if "/build/" in rel or not any(src_set in rel for src_set in PRODUCTION_SOURCE_SETS):
                 continue
             files.append(path)
     return files

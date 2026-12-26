@@ -4,21 +4,51 @@ import android.app.Application
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.fdbase.mobile.core.common.AppRuntimeConfig
+import com.fdbase.mobile.core.common.FdbLogLevel
+import com.fdbase.mobile.core.common.FdbLogger
+import com.fdbase.mobile.core.common.RingBufferLogSink
+import com.fdbase.mobile.core.diagnostics.FDBCrashHandler
+import com.fdbase.mobile.core.network.MutableAppForegroundState
+import dagger.hilt.android.HiltAndroidApp
+import javax.inject.Inject
 
+@HiltAndroidApp
 class FDBaseApplication : Application() {
-    val container: FdbAppContainer by lazy { FdbAppContainer(this) }
+
+    @Inject
+    lateinit var crashHandler: FDBCrashHandler
+
+    @Inject
+    lateinit var foregroundState: MutableAppForegroundState
+
+    @Inject
+    lateinit var ringBufferLogSink: RingBufferLogSink
+
+    @Inject
+    lateinit var runtimeConfig: AppRuntimeConfig
 
     override fun onCreate() {
         super.onCreate()
-        container.crashHandler.install()
+        val logSink = if (runtimeConfig.allowDebugLoopbackHttp) {
+            FdbLogger.createCompositeSink(
+                ringBufferLogSink,
+                FdbLogger.createAndroidLogcatSink(minLevel = FdbLogLevel.DEBUG),
+            )
+        } else {
+            ringBufferLogSink
+        }
+        FdbLogger.installSink(logSink)
+
+        crashHandler.install()
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
-                    container.foregroundState.setForeground(true)
+                    foregroundState.setForeground(true)
                 }
 
                 override fun onStop(owner: LifecycleOwner) {
-                    container.foregroundState.setForeground(false)
+                    foregroundState.setForeground(false)
                 }
             },
         )

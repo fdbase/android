@@ -188,6 +188,49 @@ class SpacesViewModelTest {
         assertEquals(1, vm.uiState.value.searchHits.size)
         assertEquals("Q4 季度报告", vm.uiState.value.searchHits.single().title)
     }
+
+    @Test
+    fun `retryCurrentPane dispatches reload matching active pane`() = runTest {
+        val financeSpace = SpaceSummary(id = "s1", slug = "finance", name = "财务资料库")
+        val q4File = FileTreeNode(path = "q4.md", name = "q4.md", kind = FileTreeNodeKind.FILE, sizeBytes = 512)
+        val api = FakeSpacesApiClient().apply {
+            spacesList = listOf(financeSpace)
+            treeByPath[""] = listOf(q4File)
+            fileByPath["q4.md"] = SpaceFileContent(path = "q4.md", name = "q4.md", content = "ok", sizeBytes = 2)
+            searchHits = listOf(SearchHit(id = "h1", spaceSlug = "finance", path = "q4.md", title = "Q4", snippet = "ok"))
+        }
+        val vm = SpacesViewModel(endpoint, api, FakeSpacesCacheStore())
+
+        // LIST pane
+        vm.retryCurrentPane()
+        advanceUntilIdle()
+        assertEquals(1, api.listSpacesCalls)
+
+        // TREE pane
+        vm.openSpace(financeSpace)
+        advanceUntilIdle()
+        val treeBefore = api.fetchTreeCalls
+        vm.retryCurrentPane()
+        advanceUntilIdle()
+        assertEquals(treeBefore + 1, api.fetchTreeCalls)
+
+        // FILE_PREVIEW pane
+        vm.openTreeNode(q4File)
+        advanceUntilIdle()
+        val fileBefore = api.fetchFileCalls
+        vm.retryCurrentPane()
+        advanceUntilIdle()
+        assertEquals(fileBefore + 1, api.fetchFileCalls)
+
+        // SEARCH pane
+        vm.onSearchQueryChanged("Q4")
+        vm.submitSearch()
+        advanceUntilIdle()
+        val searchBefore = api.searchCalls
+        vm.retryCurrentPane()
+        advanceUntilIdle()
+        assertEquals(searchBefore + 1, api.searchCalls)
+    }
 }
 
 private class FakeSpacesCacheStore : OfflineCacheStore {
@@ -225,6 +268,10 @@ private class FakeSpacesApiClient : FdbaseApiClient {
     val treeByPath = mutableMapOf<String, List<FileTreeNode>>()
     val fileByPath = mutableMapOf<String, SpaceFileContent>()
     var searchHits: List<SearchHit> = emptyList()
+    var listSpacesCalls: Int = 0
+    var fetchTreeCalls: Int = 0
+    var fetchFileCalls: Int = 0
+    var searchCalls: Int = 0
 
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
     override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
@@ -246,14 +293,23 @@ private class FakeSpacesApiClient : FdbaseApiClient {
     override suspend fun listOidcProviders(baseUrl: String): AppResult<List<OidcProvider>> = AppResult.Success(emptyList())
     override suspend fun exchangeDesktopOidcCode(baseUrl: String, request: DesktopExchangeRequest): AppResult<LoginResponse> =
         AppResult.Success(LoginResponse())
-    override suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>> = AppResult.Success(spacesList)
-    override suspend fun fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?): AppResult<List<FileTreeNode>> =
-        AppResult.Success(treeByPath[path.orEmpty()].orEmpty())
-    override suspend fun fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String): AppResult<SpaceFileContent> =
-        fileByPath[path]?.let { AppResult.Success(it) }
+    override suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>> {
+        listSpacesCalls++
+        return AppResult.Success(spacesList)
+    }
+    override suspend fun fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?): AppResult<List<FileTreeNode>> {
+        fetchTreeCalls++
+        return AppResult.Success(treeByPath[path.orEmpty()].orEmpty())
+    }
+    override suspend fun fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String): AppResult<SpaceFileContent> {
+        fetchFileCalls++
+        return fileByPath[path]?.let { AppResult.Success(it) }
             ?: AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
-    override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> =
-        AppResult.Success(searchHits)
+    }
+    override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> {
+        searchCalls++
+        return AppResult.Success(searchHits)
+    }
     override suspend fun listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ConversationSummary>> =
         AppResult.Success(emptyList())
     override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> =

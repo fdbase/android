@@ -43,7 +43,7 @@ data class OnboardingUiState(
     val isPreviewingPair: Boolean = false,
     val pairConfirmation: PairConfirmationState? = null,
     val untrustedCertificate: UntrustedCertificatePrompt? = null,
-    val diagnosticsConsentEnabled: Boolean = true,
+    val diagnosticsConsentEnabled: Boolean = false,
     val error: HumanError? = null,
 ) {
     val isHardBlocked: Boolean

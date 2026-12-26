@@ -157,12 +157,18 @@ class ArchitectureConstitutionTest {
             "projects.core.network",
             "projects.core.database",
             "projects.core.security",
+            "projects.core.diagnostics",
+            "projects.core.voicecapture",
             "project(\":core:network\")",
             "project(':core:network')",
             "project(\":core:database\")",
             "project(':core:database')",
             "project(\":core:security\")",
             "project(':core:security')",
+            "project(\":core:diagnostics\")",
+            "project(':core:diagnostics')",
+            "project(\":core:voicecapture\")",
+            "project(':core:voicecapture')",
         )
         for (dep in forbiddenForToneIr) {
             if (toneIrGradle.contains(dep)) {
@@ -170,7 +176,119 @@ class ArchitectureConstitutionTest {
             }
         }
 
-        assertTrue(violations.isEmpty(), "Core DAG violations:\n${violations.joinToString("\n")}")
+        val diagnosticsGradle = File(androidRoot, "core/diagnostics/build.gradle.kts").readText()
+        val forbiddenForDiagnostics = listOf(
+            "projects.core.network",
+            "projects.core.database",
+            "projects.core.security",
+            "projects.core.tone",
+            "projects.core.toneir",
+            "projects.core.voicecapture",
+            "projects.feature.",
+        )
+        for (dep in forbiddenForDiagnostics) {
+            if (diagnosticsGradle.contains(dep)) {
+                violations.add(":core:diagnostics must not depend on $dep")
+            }
+        }
+
+        val voiceCaptureGradle = File(androidRoot, "core/voicecapture/build.gradle.kts").readText()
+        val forbiddenForVoiceCapture = listOf(
+            "projects.core.database",
+            "projects.core.security",
+            "projects.core.tone",
+            "projects.core.toneir",
+            "projects.core.diagnostics",
+            "projects.feature.",
+        )
+        for (dep in forbiddenForVoiceCapture) {
+            if (voiceCaptureGradle.contains(dep)) {
+                violations.add(":core:voicecapture must not depend on $dep")
+            }
+        }
+
+        val settingsText = File(androidRoot, "settings.gradle.kts").readText()
+        val requiredModules = listOf(
+            ":app",
+            ":core:model",
+            ":core:common",
+            ":core:tone",
+            ":core:toneir",
+            ":core:security",
+            ":core:network",
+            ":core:database",
+            ":core:diagnostics",
+            ":core:voicecapture",
+            ":feature:onboarding",
+            ":feature:hub",
+            ":feature:chat",
+            ":feature:approvals",
+            ":feature:spaces",
+            ":feature:settings",
+            ":feature:voicecapture",
+        )
+        for (module in requiredModules) {
+            if (!settingsText.contains("\"$module\"") && !settingsText.contains("'$module'")) {
+                violations.add("settings.gradle.kts missing expected module $module")
+            }
+        }
+
+        assertTrue(violations.isEmpty(), "Core DAG / 17-module violations:\n${violations.joinToString("\n")}")
+    }
+
+    @Test
+    fun `Wave 2A Hilt DI and Navigation 3 shell invariants hold across app and all 7 feature modules`() {
+        val violations = mutableListOf<String>()
+
+        val legacyContainer = File(androidRoot, "app/src/main/kotlin/com/fdbase/mobile/FdbAppContainer.kt")
+        if (legacyContainer.exists()) {
+            violations.add("Legacy manual container FdbAppContainer.kt must be removed")
+        }
+
+        val appClass = File(androidRoot, "app/src/main/kotlin/com/fdbase/mobile/FDBaseApplication.kt").readText()
+        if (!appClass.contains("@HiltAndroidApp")) {
+            violations.add("FDBaseApplication must be annotated with @HiltAndroidApp")
+        }
+
+        val mainActivity = File(androidRoot, "app/src/main/kotlin/com/fdbase/mobile/MainActivity.kt").readText()
+        if (!mainActivity.contains("@AndroidEntryPoint")) {
+            violations.add("MainActivity must be annotated with @AndroidEntryPoint")
+        }
+
+        val shellApp = File(androidRoot, "app/src/main/kotlin/com/fdbase/mobile/FdbShellApp.kt").readText()
+        for (token in listOf("NavDisplay", "rememberNavBackStack", "entryProvider", "hiltViewModel")) {
+            if (!shellApp.contains(token)) {
+                violations.add("FdbShellApp.kt must use Navigation 3 + Hilt token '$token'")
+            }
+        }
+
+        val manualVmRememberRegex = Regex("""remember\s*(?:\([^)]*\))?\s*\{\s*\w+ViewModel\s*\(""")
+        for (file in collectAllMainKotlinFiles()) {
+            val relative = rel(file)
+            if (!relative.startsWith("app/") && !relative.startsWith("feature/")) continue
+            val text = file.readText()
+            if (manualVmRememberRegex.containsMatchIn(text)) {
+                violations.add("$relative manually constructs a ViewModel inside remember { ... }")
+            }
+        }
+
+        val featureViewModels = listOf(
+            "feature/onboarding/src/main/kotlin/com/fdbase/mobile/feature/onboarding/OnboardingViewModel.kt",
+            "feature/hub/src/main/kotlin/com/fdbase/mobile/feature/hub/HubViewModel.kt",
+            "feature/chat/src/main/kotlin/com/fdbase/mobile/feature/chat/ChatViewModel.kt",
+            "feature/approvals/src/main/kotlin/com/fdbase/mobile/feature/approvals/ApprovalsViewModel.kt",
+            "feature/spaces/src/main/kotlin/com/fdbase/mobile/feature/spaces/SpacesViewModel.kt",
+            "feature/settings/src/main/kotlin/com/fdbase/mobile/feature/settings/SettingsViewModel.kt",
+            "feature/voicecapture/src/main/kotlin/com/fdbase/mobile/feature/voicecapture/VoiceCaptureViewModel.kt",
+        )
+        for (vmPath in featureViewModels) {
+            val file = File(androidRoot, vmPath)
+            if (!file.isFile || !file.readText().contains("@HiltViewModel")) {
+                violations.add("$vmPath must be annotated with @HiltViewModel")
+            }
+        }
+
+        assertTrue(violations.isEmpty(), "Hilt/Nav3 architecture violations:\n${violations.joinToString("\n")}")
     }
 
     @Test

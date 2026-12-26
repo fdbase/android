@@ -293,6 +293,70 @@ class ToneConstitutionGuardrailTest {
         assertTrue(violations.isEmpty(), "TONE-ANDROID-011 L0 copy violations:\n${violations.joinToString("\n")}")
     }
 
+    @Test
+    fun `TONE-ANDROID-011 forbids technical jargon and 3+ dot chains in Kotlin UI L0 string literals`() {
+        val jargonTokens = listOf(
+            "localhost",
+            "127.0.0.1",
+            "SPKI",
+            "PG17",
+            "OIDC",
+            "PKCE",
+            "Slug",
+            "Acme",
+            "Lorem",
+        )
+        val stringLiteralRegex = Regex(""""([^"\\]*(?:\\.[^"\\]*)*)"""")
+        val uiFiles = collectAllMainKotlinFiles().filter { file ->
+            val p = rel(file)
+            (p.startsWith("app/") || p.startsWith("feature/")) &&
+                (file.name.endsWith("Route.kt") ||
+                    file.name.endsWith("Screen.kt") ||
+                    file.name == "FdbShellApp.kt")
+        }
+        assertTrue(uiFiles.isNotEmpty(), "Expected UI Route/Screen Kotlin files")
+
+        val violations = mutableListOf<String>()
+        for (file in uiFiles) {
+            for ((lineNumber, line) in codeLines(file)) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("import ") ||
+                    trimmed.startsWith("package ") ||
+                    trimmed.contains("ToneL2Disclosure") ||
+                    trimmed.contains("testTag(") ||
+                    trimmed.contains("FdbLogger.") ||
+                    trimmed.contains("const val ") ||
+                    trimmed.contains("diagnostic") ||
+                    trimmed.contains("spkiSha256")
+                ) {
+                    continue
+                }
+                for (match in stringLiteralRegex.findAll(line)) {
+                    val literal = match.groupValues[1]
+                    if (literal.isBlank() ||
+                        literal.startsWith("http://") ||
+                        literal.startsWith("https://") ||
+                        literal.startsWith("fdb://") ||
+                        literal.startsWith("/") ||
+                        literal.startsWith("sha256/")
+                    ) {
+                        continue
+                    }
+                    val staticText = literal.replace(Regex("""\$\{[^}]*\}|\$[A-Za-z_]\w*"""), "")
+                    for (jargon in jargonTokens) {
+                        if (staticText.contains(jargon, ignoreCase = true)) {
+                            violations.add("${rel(file)}:$lineNumber L0 UI string contains jargon '$jargon': \"$literal\"")
+                        }
+                    }
+                    if (staticText.count { it == '·' } >= 2) {
+                        violations.add("${rel(file)}:$lineNumber L0 UI string contains 3+ dot-chain segments: \"$literal\"")
+                    }
+                }
+            }
+        }
+        assertTrue(violations.isEmpty(), "TONE-ANDROID-011 Kotlin UI L0 copy violations:\n${violations.joinToString("\n")}")
+    }
+
     private fun codeLines(file: File): List<Pair<Int, String>> {
         val result = mutableListOf<Pair<Int, String>>()
         var inBlockComment = false

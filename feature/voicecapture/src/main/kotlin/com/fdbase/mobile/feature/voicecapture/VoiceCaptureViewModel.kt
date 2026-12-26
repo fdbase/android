@@ -1,14 +1,19 @@
 package com.fdbase.mobile.feature.voicecapture
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.AppRuntimeConfig
 import com.fdbase.mobile.core.model.MeetingPromotionOptions
 import com.fdbase.mobile.core.model.SpaceSummary
+import com.fdbase.mobile.core.network.ActiveServerSessionProvider
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.voicecapture.AudioInputDevice
 import com.fdbase.mobile.core.voicecapture.VoiceCaptureEngine
+import com.fdbase.mobile.core.voicecapture.VoiceCaptureEngineProvider
 import com.fdbase.mobile.core.voicecapture.VoiceCaptureStartRequest
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -18,21 +23,64 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import javax.inject.Inject
 
 /**
  * Strict-UDF Lifecycle [ViewModel] coordinating pure-native 6-layer voice capture,
  * offline VFS segment flushing, audio input device switching, plugin availability degradation,
  * and explicit `personal-*` promotion confirmation (enforcing `ArchitectureConstitutionTest`).
  */
-class VoiceCaptureViewModel(
+@HiltViewModel
+class VoiceCaptureViewModel internal constructor(
+    private val savedStateHandle: SavedStateHandle,
     private val endpoint: ServerEndpoint,
     private val engine: VoiceCaptureEngine,
     private val deviceId: String,
-    private val sourceSpaceSlug: String? = null,
-    private val sourceSpaceId: String? = null,
-    private val scope: CoroutineScope? = null,
-    meetingsPluginInstalled: Boolean = true,
+    private val sourceSpaceSlug: String?,
+    private val sourceSpaceId: String?,
+    private val scope: CoroutineScope?,
+    meetingsPluginInstalled: Boolean,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        activeServerProvider: ActiveServerSessionProvider,
+        engineProvider: VoiceCaptureEngineProvider,
+        runtimeConfig: AppRuntimeConfig,
+    ) : this(
+        savedStateHandle,
+        resolveEndpoint(savedStateHandle, activeServerProvider),
+        engineProvider.engineFor(
+            serverId = resolveEndpoint(savedStateHandle, activeServerProvider).serverId,
+            baseUrl = resolveEndpoint(savedStateHandle, activeServerProvider).baseUrl,
+        ),
+        runtimeConfig.deviceId(),
+        savedStateHandle.get<String>(KEY_SOURCE_SPACE_SLUG),
+        savedStateHandle.get<String>(KEY_SOURCE_SPACE_ID),
+        null,
+        true,
+    )
+
+    constructor(
+        endpoint: ServerEndpoint,
+        engine: VoiceCaptureEngine,
+        deviceId: String,
+        sourceSpaceSlug: String? = null,
+        sourceSpaceId: String? = null,
+        scope: CoroutineScope? = null,
+        meetingsPluginInstalled: Boolean = true,
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    ) : this(
+        savedStateHandle,
+        endpoint,
+        engine,
+        deviceId,
+        sourceSpaceSlug,
+        sourceSpaceId,
+        scope,
+        meetingsPluginInstalled,
+    )
 
     private val workScope: CoroutineScope
         get() = scope ?: viewModelScope
@@ -315,5 +363,27 @@ class VoiceCaptureViewModel(
     fun close() {
         onCleared()
         scope?.cancel()
+    }
+
+    companion object {
+        private const val KEY_SERVER_ID = "voice_server_id"
+        private const val KEY_BASE_URL = "voice_base_url"
+        private const val KEY_SOURCE_SPACE_SLUG = "voice_source_space_slug"
+        private const val KEY_SOURCE_SPACE_ID = "voice_source_space_id"
+
+        private fun resolveEndpoint(
+            savedStateHandle: SavedStateHandle,
+            activeServerProvider: ActiveServerSessionProvider,
+        ): ServerEndpoint {
+            val active = activeServerProvider.activeEndpoint
+            if (active != null) {
+                savedStateHandle[KEY_SERVER_ID] = active.serverId
+                savedStateHandle[KEY_BASE_URL] = active.baseUrl
+                return active
+            }
+            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty()
+            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty()
+            return ServerEndpoint(serverId = savedId, baseUrl = savedUrl)
+        }
     }
 }

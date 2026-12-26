@@ -1,8 +1,10 @@
 package com.fdbase.mobile.feature.onboarding
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.AppRuntimeConfig
 import com.fdbase.mobile.core.common.ErrorRecoveryAction
 import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.common.HumanError
@@ -25,6 +27,9 @@ import com.fdbase.mobile.core.security.OriginValidationResult
 import com.fdbase.mobile.core.security.PairCodeUriValidator
 import com.fdbase.mobile.core.security.PairUriRejectionReason
 import com.fdbase.mobile.core.security.ServerCredentials
+import com.fdbase.mobile.core.security.SpkiPinApprovalHandler
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -37,35 +42,176 @@ import kotlinx.coroutines.launch
 import java.net.URI
 import java.security.MessageDigest
 import java.util.UUID
+import javax.inject.Inject
 
-class OnboardingViewModel(
+@HiltViewModel
+class OnboardingViewModel internal constructor(
+    private val savedStateHandle: SavedStateHandle,
     private val apiClient: FdbaseApiClient,
     private val credentialVault: CredentialVault,
     private val offlineCacheStore: OfflineCacheStore,
-    private val oidcCoordinator: OidcPkceCoordinator = OidcPkceCoordinator(),
-    private val clientVersion: String = DEFAULT_CLIENT_VERSION,
-    private val allowDebugLoopbackHttp: Boolean = true,
-    private val deviceName: String = DEFAULT_DEVICE_NAME,
-    private val deviceIdProvider: () -> String = { UUID.randomUUID().toString() },
-    private val onSpkiPinApproved: (host: String, spkiSha256: String, replace: Boolean) -> Unit = { _, _, _ -> },
-    private val diagnosticsService: DiagnosticsService? = null,
-    private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
+    private val oidcCoordinator: OidcPkceCoordinator,
+    private val clientVersion: String,
+    private val allowDebugLoopbackHttp: Boolean,
+    private val deviceName: String,
+    private val deviceIdProvider: () -> String,
+    private val onSpkiPinApproved: (originOrHost: String, spkiSha256: String, replace: Boolean) -> Unit,
+    private val diagnosticsService: DiagnosticsService?,
+    private val clockEpochMs: () -> Long,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(OnboardingUiState())
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        apiClient: FdbaseApiClient,
+        credentialVault: CredentialVault,
+        offlineCacheStore: OfflineCacheStore,
+        oidcCoordinator: OidcPkceCoordinator,
+        diagnosticsService: DiagnosticsService,
+        runtimeConfig: AppRuntimeConfig,
+        spkiPinApprovalHandler: SpkiPinApprovalHandler,
+    ) : this(
+        savedStateHandle,
+        apiClient,
+        credentialVault,
+        offlineCacheStore,
+        oidcCoordinator,
+        runtimeConfig.clientVersion,
+        runtimeConfig.allowDebugLoopbackHttp,
+        runtimeConfig.deviceName,
+        runtimeConfig::deviceId,
+        { originOrHost: String, pin: String, replace: Boolean ->
+            spkiPinApprovalHandler.onSpkiPinApproved(originOrHost, pin, replace)
+        },
+        diagnosticsService,
+        { System.currentTimeMillis() },
+    )
+
+    constructor(
+        apiClient: FdbaseApiClient,
+        credentialVault: CredentialVault,
+        offlineCacheStore: OfflineCacheStore,
+        oidcCoordinator: OidcPkceCoordinator = OidcPkceCoordinator(),
+        clientVersion: String = DEFAULT_CLIENT_VERSION,
+        allowDebugLoopbackHttp: Boolean = true,
+        deviceName: String = DEFAULT_DEVICE_NAME,
+        deviceIdProvider: () -> String = { UUID.randomUUID().toString() },
+        onSpkiPinApproved: (host: String, spkiSha256: String, replace: Boolean) -> Unit = { _, _, _ -> },
+        diagnosticsService: DiagnosticsService? = null,
+        clockEpochMs: () -> Long = { System.currentTimeMillis() },
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    ) : this(
+        savedStateHandle,
+        apiClient,
+        credentialVault,
+        offlineCacheStore,
+        oidcCoordinator,
+        clientVersion,
+        allowDebugLoopbackHttp,
+        deviceName,
+        deviceIdProvider,
+        onSpkiPinApproved,
+        diagnosticsService,
+        clockEpochMs,
+    )
+
+    private val _uiState = MutableStateFlow(
+        OnboardingUiState(
+            serverUrlInput = savedStateHandle[KEY_SERVER_URL] ?: "",
+            usernameInput = savedStateHandle[KEY_USERNAME] ?: "",
+            pairCodeInput = savedStateHandle[KEY_PAIR_CODE] ?: "",
+            diagnosticsConsentEnabled = savedStateHandle[KEY_DIAG_CONSENT] ?: false,
+        ),
+    )
     val uiState: StateFlow<OnboardingUiState> = _uiState.asStateFlow()
 
     private val _effects = Channel<OnboardingEffect>(Channel.BUFFERED)
     val effects: Flow<OnboardingEffect> = _effects.receiveAsFlow()
 
     private var pendingOidcSession: OidcPkceSession? = null
-    private var pendingOidcOrigin: String? = null
-    private var pendingOidcServerId: String? = null
+    private var pendingOidcOrigin: String? = savedStateHandle[KEY_OIDC_ORIGIN]
+    private var pendingOidcServerId: String? = savedStateHandle[KEY_OIDC_SERVER_ID]
+    private var existingConsentConfirmed: Boolean = false
+    private var userModifiedDiagnosticsConsent: Boolean = savedStateHandle[KEY_DIAG_CONSENT_MODIFIED] ?: false
 
     val hasPendingOidcSession: Boolean
-        get() = pendingOidcSession != null
+        get() = pendingOidcSession != null || pendingOidcOrigin != null
+
+    init {
+        viewModelScope.launch {
+            val restoredSession = runCatching { credentialVault.readPendingOidcSession() }.getOrNull()
+            if (restoredSession != null && pendingOidcSession == null) {
+                pendingOidcSession = restoredSession
+                if (pendingOidcOrigin.isNullOrBlank()) {
+                    pendingOidcOrigin = restoredSession.serverOrigin
+                    savedStateHandle[KEY_OIDC_ORIGIN] = pendingOidcOrigin
+                }
+                if (pendingOidcServerId.isNullOrBlank() && !pendingOidcOrigin.isNullOrBlank()) {
+                    pendingOidcServerId = deriveServerId(pendingOidcOrigin.orEmpty())
+                    savedStateHandle[KEY_OIDC_SERVER_ID] = pendingOidcServerId
+                }
+            }
+            syncDiagnosticsPreferences()
+        }
+    }
+
+    private suspend fun syncDiagnosticsPreferences() {
+        val prefs = runCatching { diagnosticsService?.loadPreferences() }.getOrNull() ?: return
+        existingConsentConfirmed = prefs.consentConfirmed
+        if (!userModifiedDiagnosticsConsent) {
+            val syncedEnabled = prefs.consentConfirmed && (prefs.crashReportingEnabled || prefs.telemetryEnabled)
+            savedStateHandle[KEY_DIAG_CONSENT] = syncedEnabled
+            _uiState.update { it.copy(diagnosticsConsentEnabled = syncedEnabled) }
+        }
+    }
+
+    fun refreshDiagnosticsPreferencesIfUnmodified() {
+        if (userModifiedDiagnosticsConsent) return
+        viewModelScope.launch {
+            syncDiagnosticsPreferences()
+        }
+    }
+
+    suspend fun hasRestorableOidcSession(): Boolean {
+        if (pendingOidcSession != null) return true
+        val persisted = runCatching { credentialVault.readPendingOidcSession() }.getOrNull()
+        if (persisted != null) {
+            pendingOidcSession = persisted
+            if (pendingOidcOrigin.isNullOrBlank()) {
+                pendingOidcOrigin = persisted.serverOrigin
+                savedStateHandle[KEY_OIDC_ORIGIN] = pendingOidcOrigin
+            }
+            if (pendingOidcServerId.isNullOrBlank() && !pendingOidcOrigin.isNullOrBlank()) {
+                pendingOidcServerId = deriveServerId(pendingOidcOrigin.orEmpty())
+                savedStateHandle[KEY_OIDC_SERVER_ID] = pendingOidcServerId
+            }
+            return true
+        }
+        return false
+    }
+
+    fun resetForm() {
+        pendingOidcSession = null
+        pendingOidcOrigin = null
+        pendingOidcServerId = null
+        userModifiedDiagnosticsConsent = false
+        savedStateHandle.remove<String>(KEY_SERVER_URL)
+        savedStateHandle.remove<String>(KEY_USERNAME)
+        savedStateHandle.remove<String>(KEY_PAIR_CODE)
+        savedStateHandle.remove<String>(KEY_OIDC_ORIGIN)
+        savedStateHandle.remove<String>(KEY_OIDC_SERVER_ID)
+        savedStateHandle.remove<Boolean>(KEY_DIAG_CONSENT_MODIFIED)
+        _uiState.update { current ->
+            OnboardingUiState(diagnosticsConsentEnabled = current.diagnosticsConsentEnabled)
+        }
+        viewModelScope.launch {
+            runCatching { credentialVault.clearPendingOidcSession() }
+            syncDiagnosticsPreferences()
+        }
+    }
 
     fun onServerUrlChanged(value: String) {
+        savedStateHandle[KEY_SERVER_URL] = value
         _uiState.update { current ->
             current.copy(
                 serverUrlInput = value,
@@ -75,6 +221,7 @@ class OnboardingViewModel(
     }
 
     fun onUsernameChanged(value: String) {
+        savedStateHandle[KEY_USERNAME] = value
         _uiState.update { it.copy(usernameInput = value, error = null) }
     }
 
@@ -83,6 +230,7 @@ class OnboardingViewModel(
     }
 
     fun onPairCodeChanged(value: String) {
+        savedStateHandle[KEY_PAIR_CODE] = value
         _uiState.update { it.copy(pairCodeInput = value, error = null) }
     }
 
@@ -95,9 +243,13 @@ class OnboardingViewModel(
     }
 
     fun onDiagnosticsConsentChanged(enabled: Boolean) {
+        userModifiedDiagnosticsConsent = true
+        savedStateHandle[KEY_DIAG_CONSENT_MODIFIED] = true
+        savedStateHandle[KEY_DIAG_CONSENT] = enabled
         _uiState.update { it.copy(diagnosticsConsentEnabled = enabled) }
         viewModelScope.launch {
             diagnosticsService?.setOnboardingConsent(enabled)
+            existingConsentConfirmed = true
         }
     }
 
@@ -115,7 +267,7 @@ class OnboardingViewModel(
                     capabilities = null,
                     versionSkew = null,
                     skewWarningDismissed = false,
-                    oidcProviders = kotlinx.collections.immutable.persistentListOf(),
+                    oidcProviders = persistentListOf(),
                     untrustedCertificate = null,
                     error = null,
                 )
@@ -161,6 +313,7 @@ class OnboardingViewModel(
     fun confirmTrustCertificate() {
         val prompt = _uiState.value.untrustedCertificate ?: return
         val serverId = _uiState.value.serverId ?: return
+        val originKey = _uiState.value.normalizedServerUrl ?: prompt.host
         val pin = prompt.spkiSha256.trim()
         if (pin.isEmpty()) {
             _uiState.update { it.copy(untrustedCertificate = null) }
@@ -174,7 +327,7 @@ class OnboardingViewModel(
                 credentialVault.readSpkiPins(serverId) + pin
             }
             credentialVault.saveSpkiPins(serverId, updatedPins)
-            onSpkiPinApproved(prompt.host, pin, prompt.isPinMismatch)
+            onSpkiPinApproved(originKey, pin, prompt.isPinMismatch)
             _uiState.update { it.copy(untrustedCertificate = null, error = null) }
             probeServer()
         }
@@ -268,7 +421,13 @@ class OnboardingViewModel(
         if (state.isHardBlocked) return
 
         viewModelScope.launch {
-            val session = runCatching { oidcCoordinator.createSession(provider.slug) }.getOrNull()
+            val session = runCatching {
+                oidcCoordinator.createSession(
+                    providerSlug = provider.slug,
+                    serverOrigin = origin,
+                    allowDebugLoopbackHttp = allowDebugLoopbackHttp,
+                )
+            }.getOrNull()
             if (session == null) {
                 _uiState.update {
                     it.copy(
@@ -304,34 +463,52 @@ class OnboardingViewModel(
             pendingOidcSession = session
             pendingOidcOrigin = origin
             pendingOidcServerId = serverId
+            savedStateHandle[KEY_OIDC_ORIGIN] = origin
+            savedStateHandle[KEY_OIDC_SERVER_ID] = serverId
+            runCatching { credentialVault.savePendingOidcSession(session) }
             _effects.send(OnboardingEffect.LaunchCustomTab(authUrl))
         }
     }
 
     fun handleOidcCallback(callbackUri: String) {
-        val session = pendingOidcSession
-        val origin = pendingOidcOrigin
-        val serverId = pendingOidcServerId
-        if (session == null || origin == null || serverId == null) {
-            _uiState.update {
-                it.copy(
-                    error = HumanError(
-                        title = "登录回跳已失效",
-                        message = "请重新点击企业单点登录发起认证。",
-                        recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
-                    ),
-                )
+        viewModelScope.launch {
+            val session = pendingOidcSession
+                ?: runCatching { credentialVault.readPendingOidcSession() }.getOrNull()
+            val origin = pendingOidcOrigin ?: session?.serverOrigin
+            val serverId = pendingOidcServerId ?: origin?.let(::deriveServerId)
+            if (session == null || origin == null || serverId == null) {
+                _uiState.update {
+                    it.copy(
+                        error = HumanError(
+                            title = "登录回跳已失效",
+                            message = "请重新点击企业单点登录发起认证。",
+                            recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                        ),
+                    )
+                }
+                return@launch
             }
-            return
-        }
 
-        val verification = oidcCoordinator.verifyCallback(session, callbackUri)
-        pendingOidcSession = null
+            val verification = oidcCoordinator.verifyCallback(
+                expectedSession = session,
+                callbackUri = callbackUri,
+                allowDebugLoopbackHttp = allowDebugLoopbackHttp,
+            )
+            pendingOidcSession = null
+            pendingOidcOrigin = null
+            pendingOidcServerId = null
+            savedStateHandle.remove<String>(KEY_OIDC_ORIGIN)
+            savedStateHandle.remove<String>(KEY_OIDC_SERVER_ID)
+            runCatching { credentialVault.clearPendingOidcSession() }
 
-        when (verification) {
-            is OidcCallbackVerification.Verified -> {
-                viewModelScope.launch {
+            when (verification) {
+                is OidcCallbackVerification.Verified -> {
                     _uiState.update { it.copy(isAuthenticating = true, error = null) }
+                    // Hydrate saved SPKI pins before code exchange in case process died during Custom Tab flow
+                    val savedPins = runCatching { credentialVault.readSpkiPins(serverId) }.getOrDefault(emptySet())
+                    savedPins.forEach { pin ->
+                        onSpkiPinApproved(origin, pin, false)
+                    }
                     val request = DesktopExchangeRequest(
                         code = verification.code,
                         codeVerifier = verification.codeVerifier,
@@ -367,32 +544,32 @@ class OnboardingViewModel(
                         }
                     }
                 }
-            }
 
-            is OidcCallbackVerification.SessionExpired -> {
-                _uiState.update {
-                    it.copy(
-                        error = HumanError(
-                            title = "登录会话已超时",
-                            message = "为保障安全，请重新发起单点登录。",
-                            recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
-                        ),
-                    )
+                is OidcCallbackVerification.SessionExpired -> {
+                    _uiState.update {
+                        it.copy(
+                            error = HumanError(
+                                title = "登录会话已超时",
+                                message = "为保障安全，请重新发起单点登录。",
+                                recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                            ),
+                        )
+                    }
                 }
-            }
 
-            is OidcCallbackVerification.StateMismatch,
-            is OidcCallbackVerification.MissingAuthorizationCode,
-            is OidcCallbackVerification.ProviderError -> {
-                FdbLogger.w(TAG, "OIDC callback verification failed")
-                _uiState.update {
-                    it.copy(
-                        error = HumanError(
-                            title = "安全校验未通过",
-                            message = "登录回调校验失败，已自动取消本次登录，请重试。",
-                            recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
-                        ),
-                    )
+                is OidcCallbackVerification.StateMismatch,
+                is OidcCallbackVerification.MissingAuthorizationCode,
+                is OidcCallbackVerification.ProviderError -> {
+                    FdbLogger.w(TAG, "OIDC callback verification failed")
+                    _uiState.update {
+                        it.copy(
+                            error = HumanError(
+                                title = "安全校验未通过",
+                                message = "登录回调校验失败，已自动取消本次登录，请重试。",
+                                recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -419,6 +596,8 @@ class OnboardingViewModel(
             return
         }
         val serverId = deriveServerId(normalized)
+        savedStateHandle[KEY_SERVER_URL] = normalized
+        savedStateHandle[KEY_PAIR_CODE] = cleanCode
         _uiState.update {
             it.copy(
                 serverUrlInput = normalized,
@@ -541,6 +720,7 @@ class OnboardingViewModel(
                         serverVersion = _uiState.value.capabilities?.serverVersion,
                         spkiPin = existingPins.firstOrNull(),
                     )
+                    savedStateHandle.remove<String>(KEY_PAIR_CODE)
                     _uiState.update {
                         it.copy(
                             pairConfirmation = null,
@@ -587,7 +767,22 @@ class OnboardingViewModel(
         )
         offlineCacheStore.upsertServerProfile(profile)
         offlineCacheStore.setActiveServer(serverId)
-        diagnosticsService?.setOnboardingConsent(_uiState.value.diagnosticsConsentEnabled)
+        val service = diagnosticsService
+        if (service != null) {
+            if (!userModifiedDiagnosticsConsent) {
+                val persisted = runCatching { service.loadPreferences() }.getOrNull()
+                if (persisted != null) {
+                    existingConsentConfirmed = persisted.consentConfirmed
+                }
+            }
+            if (!existingConsentConfirmed || userModifiedDiagnosticsConsent) {
+                service.setOnboardingConsent(_uiState.value.diagnosticsConsentEnabled)
+                existingConsentConfirmed = true
+            }
+        }
+        userModifiedDiagnosticsConsent = false
+        savedStateHandle[KEY_DIAG_CONSENT_MODIFIED] = false
+        existingConsentConfirmed = true
         return profile
     }
 
@@ -665,7 +860,15 @@ class OnboardingViewModel(
         private const val TAG = "OnboardingViewModel"
         const val DEFAULT_CLIENT_VERSION = "0.1.0"
         const val DEFAULT_DEVICE_NAME = "Android"
-        const val DEFAULT_OIDC_REDIRECT_URI = "fdb://auth/callback"
+        const val DEFAULT_OIDC_REDIRECT_URI = OidcPkceCoordinator.DEFAULT_REDIRECT_URI
+
+        private const val KEY_SERVER_URL = "onboarding_server_url"
+        private const val KEY_USERNAME = "onboarding_username"
+        private const val KEY_PAIR_CODE = "onboarding_pair_code"
+        private const val KEY_DIAG_CONSENT = "onboarding_diag_consent"
+        private const val KEY_DIAG_CONSENT_MODIFIED = "onboarding_diag_consent_modified"
+        private const val KEY_OIDC_ORIGIN = "onboarding_oidc_origin"
+        private const val KEY_OIDC_SERVER_ID = "onboarding_oidc_server_id"
 
         private val SPKI_PATTERN = Regex("""sha256/[A-Za-z0-9+/=]{20,64}""")
         private val ACTUAL_SPKI_PATTERN = Regex("""actual=(sha256/[A-Za-z0-9+/=]{20,64})""")

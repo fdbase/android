@@ -20,7 +20,9 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
@@ -62,13 +64,18 @@ fun ChatRoute(
     onSessionRevoked: () -> Unit,
     onOpenDeepLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    conversationId: String? = null,
     onOpenApprovalDetail: (String?) -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(viewModel) {
-        viewModel.loadMessages()
+    LaunchedEffect(viewModel, conversationId) {
+        if (!conversationId.isNullOrBlank()) {
+            viewModel.bindConversation(conversationId)
+        } else {
+            viewModel.loadMessages()
+        }
     }
 
     LaunchedEffect(viewModel, lifecycleOwner) {
@@ -119,10 +126,25 @@ fun ChatScreen(
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
     val listState = rememberLazyListState()
+    val isNearBottom by remember(listState) {
+        derivedStateOf {
+            val total = listState.layoutInfo.totalItemsCount
+            if (total == 0) return@derivedStateOf true
+            val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            lastVisibleIndex >= total - 2
+        }
+    }
+    val lastMessageLength = state.messages.lastOrNull()?.message?.content?.length ?: 0
 
     LaunchedEffect(state.messages.size) {
-        if (state.messages.isNotEmpty()) {
+        if (state.messages.isNotEmpty() && (isNearBottom || state.messages.size <= 2)) {
             listState.animateScrollToItem(state.messages.lastIndex)
+        }
+    }
+
+    LaunchedEffect(state.isStreaming, lastMessageLength) {
+        if (state.isStreaming && isNearBottom && state.messages.isNotEmpty()) {
+            listState.scrollToItem(state.messages.lastIndex)
         }
     }
 

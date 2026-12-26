@@ -391,6 +391,33 @@ class ChatViewModelTest {
         assertEquals(ChatToolStepStatus.COMPLETED, assistant.toolSteps.single().status)
         assertEquals(12L, assistant.toolSteps.single().durationMs)
         assertEquals("Matched 1 document", assistant.toolSteps.single().humanSummary)
+        assertEquals("conv_live" to 9L, api.lastMarkedRead)
+    }
+
+    @Test
+    fun `blank conversationId resolves existing or creates new conversation without requesting default`() = runTest {
+        val api = FakeChatApiClient().apply {
+            conversationsList = emptyList()
+            createdConversation = ConversationSummary(id = "conv_created_99", title = "新对话")
+            historyMessages = listOf(
+                ChatMessage(id = "m10", conversationId = "conv_created_99", role = ChatMessageRole.ASSISTANT, content = "欢迎", seq = 10L),
+            )
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> emptyFlow() },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.loadMessages()
+        advanceUntilIdle()
+
+        assertEquals("conv_created_99", vm.uiState.value.conversationId)
+        assertEquals(1, api.createConversationCalls)
+        assertFalse(api.requestedMessageConversationIds.contains("default"))
+        assertEquals("conv_created_99" to 10L, api.lastMarkedRead)
     }
 }
 
@@ -435,6 +462,11 @@ private class FakeChatApiClient : FdbaseApiClient {
     var triggerRunCalls: Int = 0
     var cancelAgentRunCalls: Int = 0
     var lastCanceledRunId: String? = null
+    var conversationsList: List<ConversationSummary> = emptyList()
+    var createdConversation: ConversationSummary = ConversationSummary(id = "c1", title = "新对话")
+    var createConversationCalls: Int = 0
+    val requestedMessageConversationIds = mutableListOf<String>()
+    var lastMarkedRead: Pair<String, Long>? = null
 
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
     override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
@@ -464,13 +496,17 @@ private class FakeChatApiClient : FdbaseApiClient {
     override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> =
         AppResult.Success(emptyList())
     override suspend fun listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ConversationSummary>> =
-        AppResult.Success(emptyList())
-    override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> =
-        AppResult.Success(ConversationSummary(id = "c1", title = "新对话"))
+        AppResult.Success(conversationsList)
+    override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> {
+        createConversationCalls++
+        return AppResult.Success(createdConversation)
+    }
     override suspend fun fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?): AppResult<ConversationUnreadSummary> =
         AppResult.Success(ConversationUnreadSummary())
-    override suspend fun listMessages(endpoint: ServerEndpoint, conversationId: String, afterSeq: Long?, limit: Int?): AppResult<List<ChatMessage>> =
-        listMessagesResult ?: AppResult.Success(historyMessages)
+    override suspend fun listMessages(endpoint: ServerEndpoint, conversationId: String, afterSeq: Long?, limit: Int?): AppResult<List<ChatMessage>> {
+        requestedMessageConversationIds.add(conversationId)
+        return listMessagesResult ?: AppResult.Success(historyMessages)
+    }
     override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> =
         sendResult
     override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest): AppResult<TriggerConversationRunResult> {
@@ -481,8 +517,10 @@ private class FakeChatApiClient : FdbaseApiClient {
         stopCalls++
         return AppResult.Success(true)
     }
-    override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> =
-        AppResult.Success(true)
+    override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> {
+        lastMarkedRead = conversationId to lastReadSeq
+        return AppResult.Success(true)
+    }
     override suspend fun createAgentRun(endpoint: ServerEndpoint, request: CreateAgentRunRequest): AppResult<StartAgentRunResult> =
         AppResult.Success(StartAgentRunResult(run = HeadlessAgentRun(id = "run_1", status = "queued")))
     override suspend fun listAgentRuns(endpoint: ServerEndpoint, spaceSlug: String?, conversationId: String?, status: String?, limit: Int?, offset: Int?): AppResult<List<HeadlessAgentRun>> =

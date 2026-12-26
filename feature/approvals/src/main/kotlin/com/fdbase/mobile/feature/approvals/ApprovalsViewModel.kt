@@ -1,5 +1,6 @@
 package com.fdbase.mobile.feature.approvals
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
@@ -10,8 +11,11 @@ import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalDecisionAction
 import com.fdbase.mobile.core.model.ApprovalRiskLevel
 import com.fdbase.mobile.core.model.ApprovalStatus
+import com.fdbase.mobile.core.network.ActiveServerSessionProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.security.BiometricPreferenceStore
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.async
@@ -25,19 +29,65 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
+import javax.inject.Inject
 
-class ApprovalsViewModel(
+@HiltViewModel
+class ApprovalsViewModel internal constructor(
+    private val savedStateHandle: SavedStateHandle,
     private val endpoint: ServerEndpoint,
     private val apiClient: FdbaseApiClient,
     private val offlineCacheStore: OfflineCacheStore,
-    private val idempotencyKeyGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val biometricPreferenceStore: BiometricPreferenceStore?,
+    private val idempotencyKeyGenerator: () -> String,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        activeServerProvider: ActiveServerSessionProvider,
+        apiClient: FdbaseApiClient,
+        offlineCacheStore: OfflineCacheStore,
+        biometricPreferenceStore: BiometricPreferenceStore,
+    ) : this(
+        savedStateHandle,
+        resolveEndpoint(savedStateHandle, activeServerProvider),
+        apiClient,
+        offlineCacheStore,
+        biometricPreferenceStore,
+        { UUID.randomUUID().toString() },
+    )
+
+    constructor(
+        endpoint: ServerEndpoint,
+        apiClient: FdbaseApiClient,
+        offlineCacheStore: OfflineCacheStore,
+        idempotencyKeyGenerator: () -> String = { UUID.randomUUID().toString() },
+        biometricPreferenceStore: BiometricPreferenceStore? = null,
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    ) : this(
+        savedStateHandle,
+        endpoint,
+        apiClient,
+        offlineCacheStore,
+        biometricPreferenceStore,
+        idempotencyKeyGenerator,
+    )
 
     private val _uiState = MutableStateFlow(ApprovalsUiState())
     val uiState: StateFlow<ApprovalsUiState> = _uiState.asStateFlow()
 
     private val _effects = Channel<ApprovalsEffect>(Channel.BUFFERED)
     val effects: Flow<ApprovalsEffect> = _effects.receiveAsFlow()
+
+    init {
+        if (biometricPreferenceStore != null) {
+            viewModelScope.launch {
+                biometricPreferenceStore.requireBiometricConfirmation.collect { required ->
+                    _uiState.update { it.copy(requireBiometricConfirmation = required) }
+                }
+            }
+        }
+    }
 
     fun loadApprovals(filter: ApprovalFilter = _uiState.value.filter) {
         viewModelScope.launch {
@@ -315,5 +365,25 @@ class ApprovalsViewModel(
 
     fun clearError() {
         _uiState.update { it.copy(error = null) }
+    }
+
+    companion object {
+        private const val KEY_SERVER_ID = "approvals_server_id"
+        private const val KEY_BASE_URL = "approvals_base_url"
+
+        private fun resolveEndpoint(
+            savedStateHandle: SavedStateHandle,
+            activeServerProvider: ActiveServerSessionProvider,
+        ): ServerEndpoint {
+            val active = activeServerProvider.activeEndpoint
+            if (active != null) {
+                savedStateHandle[KEY_SERVER_ID] = active.serverId
+                savedStateHandle[KEY_BASE_URL] = active.baseUrl
+                return active
+            }
+            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty()
+            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty()
+            return ServerEndpoint(serverId = savedId, baseUrl = savedUrl)
+        }
     }
 }

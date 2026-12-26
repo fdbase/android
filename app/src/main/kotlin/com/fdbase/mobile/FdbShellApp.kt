@@ -1,28 +1,30 @@
 package com.fdbase.mobile
 
+import android.content.Context
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -33,8 +35,25 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.unit.dp
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.HasDefaultViewModelProviderFactory
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavBackStack
+import androidx.navigation3.runtime.NavKey
+import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.ui.NavDisplay
+import com.fdbase.mobile.core.common.AppDispatchers
 import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.AppRuntimeConfig
+import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.common.HumanError
+import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.diagnostics.DiagnosticsService
+import com.fdbase.mobile.core.diagnostics.FDBCrashHandler
 import com.fdbase.mobile.core.diagnostics.PendingCrashReport
 import com.fdbase.mobile.core.model.BrandConfig
 import com.fdbase.mobile.core.model.FdbDeepLinkParser
@@ -43,12 +62,15 @@ import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.ShellNavigationPolicy
 import com.fdbase.mobile.core.model.ShellTabKind
 import com.fdbase.mobile.core.model.ThemeMode
+import com.fdbase.mobile.core.network.FdbSseClient
+import com.fdbase.mobile.core.network.MutableActiveServerSessionProvider
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.security.CredentialVault
 import com.fdbase.mobile.core.tone.LocalToneContentColor
 import com.fdbase.mobile.core.tone.ToneBottomBar
 import com.fdbase.mobile.core.tone.ToneBottomBarItem
-import com.fdbase.mobile.core.tone.ToneBrandOverride
 import com.fdbase.mobile.core.tone.ToneBottomSheet
+import com.fdbase.mobile.core.tone.ToneBrandOverride
 import com.fdbase.mobile.core.tone.ToneButton
 import com.fdbase.mobile.core.tone.ToneButtonVariant
 import com.fdbase.mobile.core.tone.ToneL2Disclosure
@@ -56,6 +78,7 @@ import com.fdbase.mobile.core.tone.ToneText
 import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.toneir.ToneHumanErrorView
+import com.fdbase.mobile.di.FdbServerRegistry
 import com.fdbase.mobile.feature.approvals.ApprovalsRoute
 import com.fdbase.mobile.feature.approvals.ApprovalsViewModel
 import com.fdbase.mobile.feature.chat.ChatRoute
@@ -66,23 +89,44 @@ import com.fdbase.mobile.feature.onboarding.OnboardingRoute
 import com.fdbase.mobile.feature.onboarding.OnboardingViewModel
 import com.fdbase.mobile.feature.settings.SettingsRoute
 import com.fdbase.mobile.feature.settings.SettingsViewModel
+import com.fdbase.mobile.feature.spaces.SpacesPane
 import com.fdbase.mobile.feature.spaces.SpacesRoute
 import com.fdbase.mobile.feature.spaces.SpacesViewModel
+import com.fdbase.mobile.feature.voicecapture.VoiceCaptureRoute
+import com.fdbase.mobile.feature.voicecapture.VoiceCaptureViewModel
+import com.fdbase.mobile.navigation.FdbNavKey
+import com.fdbase.mobile.navigation.toShellNavKey
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URI
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class FdbShellDependencies @Inject constructor(
+    @ApplicationContext val appContext: Context,
+    val dispatchers: AppDispatchers,
+    val runtimeConfig: AppRuntimeConfig,
+    val offlineCacheStore: OfflineCacheStore,
+    val credentialVault: CredentialVault,
+    val diagnosticsService: DiagnosticsService,
+    val crashHandler: FDBCrashHandler,
+    val activeServerSessionProvider: MutableActiveServerSessionProvider,
+    val serverRegistry: FdbServerRegistry,
+)
 
 private enum class MainTab(
     val kind: ShellTabKind,
     val id: String,
     val label: String,
-    val route: FdbRoute,
+    val navKey: FdbNavKey,
 ) {
-    HUB(ShellTabKind.HUB, "hub", "指挥中心", FdbRoute.Hub),
-    APPROVALS(ShellTabKind.APPROVALS, "approvals", "审批", FdbRoute.Approvals),
-    SPACES(ShellTabKind.SPACES, "spaces", "空间", FdbRoute.Spaces),
-    SETTINGS(ShellTabKind.SETTINGS, "settings", "设置", FdbRoute.Settings),
+    HUB(ShellTabKind.HUB, "hub", "指挥中心", FdbNavKey.Hub),
+    APPROVALS(ShellTabKind.APPROVALS, "approvals", "审批", FdbNavKey.Approvals),
+    SPACES(ShellTabKind.SPACES, "spaces", "空间", FdbNavKey.Spaces),
+    SETTINGS(ShellTabKind.SETTINGS, "settings", "设置", FdbNavKey.Settings),
     ;
 
     companion object {
@@ -97,20 +141,24 @@ private enum class MainTab(
 
 @Composable
 fun FdbShellApp(
-    container: FdbAppContainer,
+    deps: FdbShellDependencies,
     themeMode: ThemeMode,
     pendingDeepLinkFlow: StateFlow<String?>,
     onConsumeDeepLink: () -> Unit,
+    onInitialRestoreComplete: () -> Unit = {},
     onLaunchCustomTab: (String) -> Unit,
     onOpenExternalUrl: (String) -> Unit,
     onCopyText: (String) -> Unit,
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val onboardingViewModel: OnboardingViewModel = hiltViewModel()
+    val sessionStoreHost: SessionScopedViewModelStoreHost = hiltViewModel()
+    val hostViewModelStoreOwner = LocalViewModelStoreOwner.current
 
     var isRestoringSession by remember { mutableStateOf(true) }
     var activeServer by remember { mutableStateOf<ServerProfile?>(null) }
-    var isAddingServer by remember { mutableStateOf(false) }
+    var isAddingServer by rememberSaveable { mutableStateOf(false) }
     var brandConfig by remember { mutableStateOf<BrandConfig?>(null) }
     var orgMode by remember { mutableStateOf<String?>(null) }
     var pendingApprovalsCount by remember { mutableIntStateOf(0) }
@@ -118,19 +166,20 @@ fun FdbShellApp(
     var crashNoteInput by remember { mutableStateOf("") }
     var isSendingCrash by remember { mutableStateOf(false) }
     var crashRecoveryError by remember { mutableStateOf<HumanError?>(null) }
+    var pendingPostAuthNavKey by remember { mutableStateOf<FdbNavKey?>(null) }
 
-    val backStack = remember { mutableStateListOf<FdbRoute>(FdbRoute.Hub) }
+    val backStack = rememberNavBackStack(FdbNavKey.Hub)
 
-    // Initial asynchronous session restore (zero blocking main-thread I/O)
-    LaunchedEffect(container) {
-        val restored = withContext(container.dispatchers.io) {
-            val server = container.offlineCacheStore.getActiveServerProfile()
-                ?: container.offlineCacheStore.listServerProfiles().firstOrNull()
+    // Initial asynchronous session & brand restore (zero blocking main-thread I/O, zero pre-consent telemetry)
+    LaunchedEffect(deps) {
+        val restored = withContext(deps.dispatchers.io) {
+            val server = deps.offlineCacheStore.getActiveServerProfile()
+                ?: deps.offlineCacheStore.listServerProfiles().firstOrNull()
             if (server != null) {
-                container.hydrateSpkiPinsForServer(server.id, server.baseUrl)
-                val creds = container.credentialVault.readCredentials(server.id)
+                deps.serverRegistry.hydrateSpkiPinsForServer(server.id, server.baseUrl)
+                val creds = deps.credentialVault.readCredentials(server.id)
                 if (creds?.hasAuthSecret == true) {
-                    val cachedBrand = container.offlineCacheStore.readBrand(server.id)
+                    val cachedBrand = deps.offlineCacheStore.readBrand(server.id)
                     server to cachedBrand
                 } else {
                     null
@@ -139,258 +188,274 @@ fun FdbShellApp(
                 null
             }
         }
-        val pendingCrash = withContext(container.dispatchers.io) {
-            container.collectHistoricalProcessExits()
-            container.diagnosticsService.listPendingCrashes().firstOrNull()
+        if (restored != null) {
+            val (server, cachedBrand) = restored
+            deps.activeServerSessionProvider.setActiveServer(server)
+            deps.serverRegistry.resetUnauthorizedGate(server.id)
+            activeServer = server
+            brandConfig = cachedBrand
+        } else {
+            deps.activeServerSessionProvider.setActiveServer(null)
         }
-        activeServer = restored?.first
-        brandConfig = restored?.second
-        pendingCrashReport = pendingCrash
         isRestoringSession = false
+        onInitialRestoreComplete()
 
-        scope.launch {
-            container.diagnosticsService.sendTelemetryIfDue(
-                appVersion = container.clientVersion,
-                osVersion = "Android ${Build.VERSION.RELEASE ?: "unknown"} (API ${Build.VERSION.SDK_INT})",
-            )
+        // Collect historical exits & check pending crash reports only after consent is confirmed
+        val pendingCrash = withContext(deps.dispatchers.io) {
+            runCatching { deps.crashHandler.collectHistoricalProcessExits(deps.appContext) }
+            val prefs = deps.diagnosticsService.loadPreferences()
+            if (prefs.consentConfirmed && prefs.crashReportingEnabled) {
+                deps.diagnosticsService.listPendingCrashes().firstOrNull()
+            } else {
+                null
+            }
+        }
+        pendingCrashReport = pendingCrash
+
+        // Strictly respect 3B opt-in consent: NEVER send telemetry before consentConfirmed == true
+        withContext(deps.dispatchers.io) {
+            val prefs = deps.diagnosticsService.loadPreferences()
+            if (prefs.consentConfirmed && prefs.telemetryEnabled) {
+                runCatching {
+                    deps.diagnosticsService.sendTelemetryIfDue(
+                        appVersion = deps.runtimeConfig.clientVersion,
+                        osVersion = "Android ${Build.VERSION.RELEASE ?: "unknown"} (API ${Build.VERSION.SDK_INT})",
+                    )
+                }
+            }
         }
     }
 
-    val onboardingViewModel = remember(container) {
-        OnboardingViewModel(
-            apiClient = container.apiClient,
-            credentialVault = container.credentialVault,
-            offlineCacheStore = container.offlineCacheStore,
-            oidcCoordinator = container.oidcCoordinator,
-            clientVersion = container.clientVersion,
-            allowDebugLoopbackHttp = container.allowDebugLoopbackHttp,
-            diagnosticsService = container.diagnosticsService,
-            deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android" },
-            onSpkiPinApproved = { host, pin, replace -> container.registerSpkiPin(host, pin, replace = replace) },
-        )
-    }
-
-    // Consume deep links (`fdb://pair`, `fdb://auth/callback`, `fdb://hub|chat|approvals|spaces|settings`)
-    LaunchedEffect(pendingDeepLinkFlow, isRestoringSession) {
+    // Consume incoming `fdb://` deep links from Intent / Chrome Custom Tabs / QR scanner
+    val pendingDeepLink by pendingDeepLinkFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingDeepLink, activeServer, isAddingServer, isRestoringSession) {
+        val raw = pendingDeepLink ?: return@LaunchedEffect
         if (isRestoringSession) return@LaunchedEffect
-        pendingDeepLinkFlow.collect { rawUri ->
-            if (rawUri.isNullOrBlank()) return@collect
-            onConsumeDeepLink()
+        val route = FdbDeepLinkParser.parse(raw)
+        onConsumeDeepLink()
+        if (route == null) return@LaunchedEffect
 
-            val parsedUri = runCatching { URI(rawUri.trim()) }.getOrNull()
-            if (parsedUri?.scheme.equals("fdb", ignoreCase = true) &&
-                parsedUri?.host.equals("auth", ignoreCase = true)
-            ) {
-                if (onboardingViewModel.hasPendingOidcSession) {
-                    if (activeServer != null) {
-                        isAddingServer = true
-                    }
-                    onboardingViewModel.handleOidcCallback(rawUri)
-                }
-                return@collect
+        when (route) {
+            is FdbRoute.PairConfirm -> {
+                onboardingViewModel.resetForm()
+                isAddingServer = activeServer != null
+                onboardingViewModel.handlePairDeepLink(route.origin, route.code)
             }
 
-            when (val route = FdbDeepLinkParser.parse(rawUri)) {
-                is FdbRoute.AuthCallback -> {
-                    if (onboardingViewModel.hasPendingOidcSession) {
-                        if (activeServer != null) {
-                            isAddingServer = true
-                        }
-                        onboardingViewModel.handleOidcCallback(route.rawUri)
-                    }
-                }
-
-                is FdbRoute.PairConfirm -> {
-                    if (activeServer != null) {
+            is FdbRoute.AuthCallback -> {
+                val canRestoreOidc = onboardingViewModel.hasPendingOidcSession ||
+                    onboardingViewModel.hasRestorableOidcSession()
+                if (activeServer == null || isAddingServer || canRestoreOidc) {
+                    if (canRestoreOidc && activeServer != null) {
                         isAddingServer = true
                     }
-                    onboardingViewModel.handlePairDeepLink(route.origin, route.code)
+                    onboardingViewModel.handleOidcCallback(route.rawUri)
                 }
+            }
 
-                is FdbRoute.Hub,
-                is FdbRoute.Chat,
-                is FdbRoute.Approvals,
-                is FdbRoute.ApprovalDetail,
-                is FdbRoute.Spaces,
-                is FdbRoute.SpaceDetail,
-                is FdbRoute.Settings,
-                is FdbRoute.VoiceCapture,
-                is FdbRoute.ExtensionView -> {
-                    if (activeServer != null) {
-                        isAddingServer = false
-                        navigateToRoute(backStack, route)
-                    }
+            FdbRoute.Onboarding -> {
+                onboardingViewModel.resetForm()
+                isAddingServer = true
+            }
+
+            else -> {
+                val targetKey = route.toShellNavKey() ?: return@LaunchedEffect
+                if (activeServer != null) {
+                    isAddingServer = false
+                    navigateToNavKey(backStack, targetKey)
+                } else {
+                    pendingPostAuthNavKey = targetKey
                 }
-
-                FdbRoute.Onboarding, null -> Unit
             }
         }
+    }
+
+    val brandOverride = remember(brandConfig) {
+        brandConfig?.palette?.let(::ToneBrandOverride)
     }
 
     ToneTheme(
         themeMode = themeMode,
-        brandOverride = ToneBrandOverride.from(brandConfig?.palette),
+        brandOverride = brandOverride,
     ) {
         val colors = ToneTheme.colors
         val server = activeServer
 
-        when {
-            isRestoringSession -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(colors.bg),
-                )
-            }
+        if (isRestoringSession) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.bg),
+            )
+            return@ToneTheme
+        }
 
-            server == null || isAddingServer -> {
-                if (isAddingServer && server != null) {
-                    BackHandler { isAddingServer = false }
-                }
-                OnboardingRoute(
-                    viewModel = onboardingViewModel,
-                    onAuthenticated = { newProfile ->
-                        activeServer = newProfile
-                        brandConfig = null
+        if (server == null || isAddingServer) {
+            OnboardingRoute(
+                viewModel = onboardingViewModel,
+                onAuthenticated = { profile ->
+                    scope.launch {
+                        deps.serverRegistry.hydrateSpkiPinsForServer(profile.id, profile.baseUrl)
+                        deps.serverRegistry.resetUnauthorizedGate(profile.id)
+                        deps.activeServerSessionProvider.setActiveServer(profile)
+                        val nextBrand = withContext(deps.dispatchers.io) {
+                            deps.offlineCacheStore.readBrand(profile.id)
+                        }
+                        sessionStoreHost.clearSession(profile.id)
+                        onboardingViewModel.resetForm()
+                        activeServer = profile
+                        brandConfig = nextBrand
                         orgMode = null
                         pendingApprovalsCount = 0
                         isAddingServer = false
-                        backStack.clear()
-                        backStack.add(FdbRoute.Hub)
-                    },
-                    onLaunchCustomTab = onLaunchCustomTab,
-                    canNavigateBack = isAddingServer && server != null,
-                    onNavigateBack = { isAddingServer = false },
+                        val deferredTarget = pendingPostAuthNavKey
+                        pendingPostAuthNavKey = null
+                        resetBackStackTo(backStack, FdbNavKey.Hub)
+                        if (deferredTarget != null && deferredTarget != FdbNavKey.Hub) {
+                            navigateToNavKey(backStack, deferredTarget)
+                        }
+                    }
+                },
+                onLaunchCustomTab = onLaunchCustomTab,
+                canNavigateBack = server != null && isAddingServer,
+                onNavigateBack = { isAddingServer = false },
+            )
+        } else {
+            val transitionAfterServerSignOut: (ServerProfile, Boolean) -> Unit = { signedOutServer, expired ->
+                scope.launch {
+                    withContext(deps.dispatchers.io) {
+                        deps.offlineCacheStore.wipeServer(signedOutServer.id)
+                        deps.credentialVault.clearServer(signedOutServer.id)
+                        deps.serverRegistry.evictServerSession(
+                            serverId = signedOutServer.id,
+                            baseUrl = signedOutServer.baseUrl,
+                            reason = if (expired) "session_expired" else "logout",
+                        )
+                    }
+
+                    val nextActive = if (expired) {
+                        null
+                    } else {
+                        withContext(deps.dispatchers.io) {
+                            val remaining = deps.offlineCacheStore.listServerProfiles()
+                                .firstOrNull { it.id != signedOutServer.id }
+                            if (remaining != null) {
+                                deps.serverRegistry.hydrateSpkiPinsForServer(remaining.id, remaining.baseUrl)
+                                val creds = deps.credentialVault.readCredentials(remaining.id)
+                                if (creds?.hasAuthSecret == true) {
+                                    deps.offlineCacheStore.setActiveServer(remaining.id)
+                                    remaining to deps.offlineCacheStore.readBrand(remaining.id)
+                                } else {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
+                        }
+                    }
+
+                    // P0-2: Physically clear all session-scoped ViewModels & Nav3 entry ViewModels
+                    sessionStoreHost.clearSession(signedOutServer.id)
+                    onboardingViewModel.resetForm()
+
+                    if (nextActive != null) {
+                        val (nextServer, nextBrand) = nextActive
+                        deps.serverRegistry.resetUnauthorizedGate(nextServer.id)
+                        deps.activeServerSessionProvider.setActiveServer(nextServer)
+                        activeServer = nextServer
+                        brandConfig = nextBrand
+                    } else {
+                        deps.activeServerSessionProvider.setActiveServer(null)
+                        activeServer = null
+                        brandConfig = null
+                    }
+                    orgMode = null
+                    pendingApprovalsCount = 0
+                    isAddingServer = false
+                    resetBackStackTo(backStack, FdbNavKey.Hub)
+                }
+            }
+
+            val sessionEpoch = sessionStoreHost.sessionEpochFor(server.id)
+            val sessionHandle = remember(server.id, sessionEpoch, hostViewModelStoreOwner) {
+                sessionStoreHost.acquireSession(
+                    serverId = server.id,
+                    factoryDelegate = hostViewModelStoreOwner as? HasDefaultViewModelProviderFactory,
                 )
             }
 
-            else -> {
-                val transitionAfterServerSignOut: suspend (ServerProfile, Boolean) -> Unit = { endedServer, clearSpkiPins ->
-                    val nextActive = withContext(container.dispatchers.io) {
-                        container.abortAndPurgeVoiceCapture(
-                            serverId = endedServer.id,
-                            reason = if (clearSpkiPins) "logout" else "session_expired",
-                        )
-                        if (clearSpkiPins) {
-                            container.clearSpkiPinsForBaseUrl(endedServer.baseUrl)
-                        }
-                        val remaining = container.offlineCacheStore.listServerProfiles()
-                            .firstOrNull { candidate ->
-                                candidate.id != endedServer.id &&
-                                    container.credentialVault.readCredentials(candidate.id)?.hasAuthSecret == true
-                            }
-                        if (remaining != null) {
-                            container.offlineCacheStore.setActiveServer(remaining.id)
-                            container.hydrateSpkiPinsForServer(remaining.id, remaining.baseUrl)
-                            val nextBrand = container.offlineCacheStore.readBrand(remaining.id)
-                            remaining to nextBrand
-                        } else {
-                            null
-                        }
-                    }
-                    if (nextActive != null) {
-                        activeServer = nextActive.first
-                        brandConfig = nextActive.second
-                        orgMode = null
-                        pendingApprovalsCount = 0
-                        backStack.clear()
-                        backStack.add(FdbRoute.Hub)
-                    } else {
-                        activeServer = null
-                        brandConfig = null
-                        orgMode = null
-                        pendingApprovalsCount = 0
-                        backStack.clear()
-                        backStack.add(FdbRoute.Hub)
-                    }
-                }
-
-                AuthenticatedShell(
-                    container = container,
-                    server = server,
+            key(server.id, sessionHandle.epoch) {
+                CompositionLocalProvider(LocalViewModelStoreOwner provides sessionHandle.owner) {
+                    AuthenticatedShell(
+                        deps = deps,
+                        server = server,
+                        sessionEpoch = sessionHandle.epoch,
                     backStack = backStack,
                     orgMode = orgMode,
                     pendingApprovalsCount = pendingApprovalsCount,
                     onOrgModeChanged = { orgMode = it },
                     onPendingApprovalsCountChanged = { pendingApprovalsCount = it },
-                    onBrandUpdated = { brandConfig = it },
-                    onOpenExternalUrl = { url ->
-                        val resolved = resolveExternalUrl(server.baseUrl, url)
-                        if (resolved != null) onOpenExternalUrl(resolved)
+                    onBrandUpdated = { updated -> brandConfig = updated },
+                    onOpenExternalUrl = { candidate ->
+                        resolveExternalUrl(server.baseUrl, candidate)?.let(onOpenExternalUrl)
                     },
                     onOpenDeepLink = { uri ->
-                        FdbDeepLinkParser.parse(uri)?.let { route ->
-                            if (route is FdbRoute.PairConfirm) {
+                        val parsed = FdbDeepLinkParser.parse(uri)
+                        when (parsed) {
+                            is FdbRoute.PairConfirm -> {
+                                onboardingViewModel.resetForm()
                                 isAddingServer = true
-                                onboardingViewModel.handlePairDeepLink(route.origin, route.code)
-                            } else {
-                                navigateToRoute(backStack, route)
+                                onboardingViewModel.handlePairDeepLink(parsed.origin, parsed.code)
                             }
+                            is FdbRoute.AuthCallback -> Unit
+                            FdbRoute.Onboarding -> {
+                                onboardingViewModel.resetForm()
+                                isAddingServer = true
+                            }
+                            null -> Unit
+                            else -> parsed.toShellNavKey()?.let { navigateToNavKey(backStack, it) }
                         }
                     },
                     onCopyDiagnostic = onCopyText,
                     onRequestBiometric = onRequestBiometric,
-                    onSwitchServer = { switched ->
+                    onSwitchServer = { nextServer ->
                         scope.launch {
-                            val nextBrand = withContext(container.dispatchers.io) {
-                                if (switched.id != server.id) {
-                                    container.abortActiveVoiceCapture(server.id, reason = "server_switched")
-                                }
-                                container.hydrateSpkiPinsForServer(switched.id, switched.baseUrl)
-                                container.offlineCacheStore.readBrand(switched.id)
+                            deps.serverRegistry.abortActiveVoiceCapture(server.id, reason = "server_switched")
+                            deps.serverRegistry.hydrateSpkiPinsForServer(nextServer.id, nextServer.baseUrl)
+                            deps.serverRegistry.resetUnauthorizedGate(nextServer.id)
+                            deps.activeServerSessionProvider.setActiveServer(nextServer)
+                            val nextBrand = withContext(deps.dispatchers.io) {
+                                deps.offlineCacheStore.readBrand(nextServer.id)
                             }
+                            activeServer = nextServer
                             brandConfig = nextBrand
                             orgMode = null
                             pendingApprovalsCount = 0
-                            activeServer = switched
-                            backStack.clear()
-                            backStack.add(FdbRoute.Hub)
+                            resetBackStackTo(backStack, FdbNavKey.Hub)
                         }
                     },
-                    onAddServer = { isAddingServer = true },
-                    onSessionExpired = {
-                        scope.launch {
-                            withContext(container.dispatchers.io) {
-                                container.abortAndPurgeVoiceCapture(server.id, reason = "session_expired")
-                                val existing = container.credentialVault.readCredentials(server.id)
-                                if (existing != null && existing.spkiPins.isNotEmpty()) {
-                                    container.credentialVault.saveCredentials(
-                                        server.id,
-                                        existing.copy(
-                                            bearerToken = null,
-                                            sessionCookie = null,
-                                            refreshHint = null,
-                                            sessionId = null,
-                                            tokenExpiresAt = null,
-                                        ),
-                                    )
-                                } else {
-                                    container.credentialVault.clearServer(server.id)
-                                }
-                            }
-                            transitionAfterServerSignOut(server, false)
-                        }
+                    onAddServer = {
+                        onboardingViewModel.resetForm()
+                        isAddingServer = true
                     },
-                    onLoggedOut = {
-                        scope.launch {
-                            transitionAfterServerSignOut(server, true)
-                        }
-                    },
-                )
+                        onSessionExpired = { transitionAfterServerSignOut(server, true) },
+                        onLoggedOut = { transitionAfterServerSignOut(server, false) },
+                    )
+                }
             }
         }
-    
-        // Non-blocking Tone UI Crash Recovery Sheet
+
+        // Next-launch calm opt-in crash recovery sheet (never auto-sends without user confirmation)
         val activeCrash = pendingCrashReport
         ToneBottomSheet(
             visible = activeCrash != null,
             onDismissRequest = {
                 activeCrash?.let { report ->
                     scope.launch {
-                        container.diagnosticsService.discardPendingCrash(report.id)
+                        deps.diagnosticsService.discardPendingCrash(report.id)
                         crashNoteInput = ""
                         crashRecoveryError = null
-                        pendingCrashReport = container.diagnosticsService.listPendingCrashes().firstOrNull()
+                        pendingCrashReport = deps.diagnosticsService.listPendingCrashes().firstOrNull()
                     }
                 }
             },
@@ -434,10 +499,10 @@ fun FdbShellApp(
                             label = "忽略",
                             onClick = {
                                 scope.launch {
-                                    container.diagnosticsService.discardPendingCrash(activeCrash.id)
+                                    deps.diagnosticsService.discardPendingCrash(activeCrash.id)
                                     crashNoteInput = ""
                                     crashRecoveryError = null
-                                    pendingCrashReport = container.diagnosticsService.listPendingCrashes().firstOrNull()
+                                    pendingCrashReport = deps.diagnosticsService.listPendingCrashes().firstOrNull()
                                 }
                             },
                             variant = ToneButtonVariant.Secondary,
@@ -450,7 +515,7 @@ fun FdbShellApp(
                                 scope.launch {
                                     isSendingCrash = true
                                     crashRecoveryError = null
-                                    val res = container.diagnosticsService.sendPendingCrash(
+                                    val res = deps.diagnosticsService.sendPendingCrash(
                                         id = activeCrash.id,
                                         userNote = crashNoteInput.trim().takeIf { it.isNotEmpty() },
                                     )
@@ -458,7 +523,7 @@ fun FdbShellApp(
                                     when (res) {
                                         is AppResult.Success -> {
                                             crashNoteInput = ""
-                                            pendingCrashReport = container.diagnosticsService.listPendingCrashes().firstOrNull()
+                                            pendingCrashReport = deps.diagnosticsService.listPendingCrashes().firstOrNull()
                                         }
                                         is AppResult.Failure -> {
                                             crashRecoveryError = res.error
@@ -480,9 +545,10 @@ fun FdbShellApp(
 
 @Composable
 private fun AuthenticatedShell(
-    container: FdbAppContainer,
+    deps: FdbShellDependencies,
     server: ServerProfile,
-    backStack: MutableList<FdbRoute>,
+    sessionEpoch: Long,
+    backStack: NavBackStack<NavKey>,
     orgMode: String?,
     pendingApprovalsCount: Int,
     onOrgModeChanged: (String?) -> Unit,
@@ -501,96 +567,81 @@ private fun AuthenticatedShell(
         ServerEndpoint(serverId = server.id, baseUrl = server.baseUrl)
     }
 
-    val hubViewModel = remember(endpoint) {
-        HubViewModel(
-            endpoint = endpoint,
-            apiClient = container.apiClient,
-            offlineCacheStore = container.offlineCacheStore,
-            fallbackWorkspaceName = server.name,
-        )
-    }
-    val approvalsViewModel = remember(endpoint) {
-        ApprovalsViewModel(
-            endpoint = endpoint,
-            apiClient = container.apiClient,
-            offlineCacheStore = container.offlineCacheStore,
-        )
-    }
-    val spacesViewModel = remember(endpoint) {
-        SpacesViewModel(
-            endpoint = endpoint,
-            apiClient = container.apiClient,
-            offlineCacheStore = container.offlineCacheStore,
-        )
-    }
-    val settingsViewModel = remember(endpoint) {
-        SettingsViewModel(
-            endpoint = endpoint,
-            apiClient = container.apiClient,
-            credentialVault = container.credentialVault,
-            offlineCacheStore = container.offlineCacheStore,
-            themePreferenceStore = container.themePreferenceStore,
-            diagnosticsService = container.diagnosticsService,
-            appVersion = container.clientVersion,
-        )
+    // All feature ViewModels obtained exclusively through session-scoped Hilt ViewModelStore (ZERO raw remember construction)
+    val hubViewModel: HubViewModel = hiltViewModel(key = "hub_${server.id}_$sessionEpoch")
+    val approvalsViewModel: ApprovalsViewModel = hiltViewModel(key = "approvals_${server.id}_$sessionEpoch")
+    val spacesViewModel: SpacesViewModel = hiltViewModel(key = "spaces_${server.id}_$sessionEpoch")
+    val settingsViewModel: SettingsViewModel = hiltViewModel(key = "settings_${server.id}_$sessionEpoch")
+
+    // P0-2: React to single-flight HTTP 401 unauthorized events
+    LaunchedEffect(server.id) {
+        deps.serverRegistry.unauthorizedEvents.collect { expiredServerId ->
+            if (expiredServerId == server.id) {
+                onSessionExpired()
+            }
+        }
     }
 
+    // P0-2: Real-time auth revocation SSE stream (/api/v1/auth/events)
+    LaunchedEffect(server.id, server.baseUrl) {
+        try {
+            deps.serverRegistry.sseClientFor(server.baseUrl)
+                .streamAuthEvents(endpoint)
+                .collect { frame ->
+                    val eventName = frame.event.trim().lowercase()
+                    if (eventName == FdbSseClient.EVENT_AUTH_REVOKED ||
+                        eventName == FdbSseClient.EVENT_SESSION_REVOKED ||
+                        eventName == FdbSseClient.EVENT_KILL_SWITCH
+                    ) {
+                        onSessionExpired()
+                    }
+                }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            FdbLogger.w("AuthenticatedShell", "Auth SSE stream ended", t)
+        }
+    }
+
+    val hubUiState by hubViewModel.uiState.collectAsStateWithLifecycle()
     val approvalsUiState by approvalsViewModel.uiState.collectAsStateWithLifecycle()
     val spacesUiState by spacesViewModel.uiState.collectAsStateWithLifecycle()
-    val currentRoute = backStack.lastOrNull() ?: FdbRoute.Hub
+    val currentKey = (backStack.lastOrNull() as? FdbNavKey) ?: FdbNavKey.Hub
 
     val popBack: () -> Unit = {
         if (backStack.size > 1) {
             backStack.removeAt(backStack.lastIndex)
-        } else if (currentRoute != FdbRoute.Hub) {
-            backStack[0] = FdbRoute.Hub
+        } else if (currentKey != FdbNavKey.Hub) {
+            resetBackStackTo(backStack, FdbNavKey.Hub)
         }
     }
 
-    val hasInternalSubPane = (currentRoute is FdbRoute.Approvals && approvalsUiState.selectedApproval != null) ||
-        (currentRoute is FdbRoute.Spaces && spacesUiState.pane != com.fdbase.mobile.feature.spaces.SpacesPane.LIST)
+    val hasSpaceDetailInternalBack = currentKey is FdbNavKey.SpaceDetail && (
+        spacesUiState.pane == SpacesPane.FILE_PREVIEW ||
+            spacesUiState.pane == SpacesPane.SEARCH ||
+            (spacesUiState.pane == SpacesPane.TREE && spacesUiState.pathStack.isNotEmpty())
+        )
+
+    val hasInternalSubPane = (currentKey is FdbNavKey.Approvals && approvalsUiState.selectedApproval != null) ||
+        (currentKey is FdbNavKey.Spaces && spacesUiState.pane != SpacesPane.LIST) ||
+        hasSpaceDetailInternalBack
 
     // Predictive Back handling for sub-screens, internal panes & secondary tabs
-    BackHandler(enabled = hasInternalSubPane || backStack.size > 1 || currentRoute != FdbRoute.Hub) {
-        if (currentRoute is FdbRoute.Approvals && approvalsUiState.selectedApproval != null) {
+    BackHandler(enabled = hasInternalSubPane || backStack.size > 1 || currentKey != FdbNavKey.Hub) {
+        if (currentKey is FdbNavKey.Approvals && approvalsUiState.selectedApproval != null) {
             approvalsViewModel.closeDetail()
             return@BackHandler
         }
-        if (currentRoute is FdbRoute.Spaces && spacesViewModel.navigateUp()) {
+        if (currentKey is FdbNavKey.Spaces && spacesViewModel.navigateUp()) {
+            return@BackHandler
+        }
+        if (hasSpaceDetailInternalBack && spacesViewModel.navigateUp()) {
             return@BackHandler
         }
         popBack()
     }
 
-    if (currentRoute is FdbRoute.Chat) {
-        val convId = currentRoute.conversationId ?: "default"
-        val chatViewModel = remember(endpoint, convId) {
-            ChatViewModel(
-                endpoint = endpoint,
-                conversationId = convId,
-                apiClient = container.apiClient,
-                eventStreamSource = container.chatEventStreamSource(endpoint.baseUrl),
-                offlineCacheStore = container.offlineCacheStore,
-            )
-        }
-        DisposableEffect(chatViewModel) {
-            onDispose { chatViewModel.disconnectStream() }
-        }
-        ChatRoute(
-            viewModel = chatViewModel,
-            onNavigateBack = popBack,
-            onSessionRevoked = onSessionExpired,
-            onOpenDeepLink = onOpenDeepLink,
-            onOpenApprovalDetail = { approvalId ->
-                if (!approvalId.isNullOrBlank()) {
-                    navigateToRoute(backStack, FdbRoute.ApprovalDetail(approvalId))
-                } else {
-                    selectTopTab(backStack, MainTab.APPROVALS)
-                }
-            },
-        )
-        return
-    }
+    val showBottomBar = currentKey !is FdbNavKey.Chat && currentKey !is FdbNavKey.VoiceCapture
 
     val visibleTabs = remember(orgMode, pendingApprovalsCount) {
         ShellNavigationPolicy.visibleTabs(
@@ -599,11 +650,11 @@ private fun AuthenticatedShell(
         ).map(MainTab::fromKind)
     }
 
-    val selectedTab = when (currentRoute) {
-        FdbRoute.Hub, is FdbRoute.ExtensionView -> MainTab.HUB
-        FdbRoute.Approvals, is FdbRoute.ApprovalDetail -> MainTab.APPROVALS
-        FdbRoute.Spaces, is FdbRoute.SpaceDetail -> MainTab.SPACES
-        FdbRoute.Settings -> MainTab.SETTINGS
+    val selectedTab = when (currentKey) {
+        FdbNavKey.Hub, is FdbNavKey.ExtensionView -> MainTab.HUB
+        FdbNavKey.Approvals, is FdbNavKey.ApprovalDetail -> MainTab.APPROVALS
+        FdbNavKey.Spaces, is FdbNavKey.SpaceDetail -> MainTab.SPACES
+        FdbNavKey.Settings -> MainTab.SETTINGS
         else -> MainTab.HUB
     }
 
@@ -632,105 +683,204 @@ private fun AuthenticatedShell(
             .background(ToneTheme.colors.bg),
     ) {
         Box(modifier = Modifier.weight(1f)) {
-            when (currentRoute) {
-                FdbRoute.Hub, is FdbRoute.ExtensionView -> {
-                    val requestedPluginSlug = (currentRoute as? FdbRoute.ExtensionView)?.pluginSlug
-                    HubRoute(
-                        viewModel = hubViewModel,
-                        onOpenConversation = { convId ->
-                            backStack.add(FdbRoute.Chat(conversationId = convId))
-                        },
-                        onOpenApprovals = {
-                            selectTopTab(backStack, MainTab.APPROVALS)
-                        },
-                        onOpenApprovalDetail = { approvalId ->
-                            backStack.add(FdbRoute.ApprovalDetail(approvalId = approvalId))
-                        },
-                        onOpenSpace = { slug ->
-                            backStack.add(FdbRoute.SpaceDetail(slug = slug))
-                        },
-                        onOpenExternalUrl = onOpenExternalUrl,
-                        onOpenDeepLink = onOpenDeepLink,
-                        onBrandUpdated = onBrandUpdated,
-                        onOrgModeChanged = onOrgModeChanged,
-                        onPendingApprovalsCountChanged = onPendingApprovalsCountChanged,
-                        onSessionExpired = onSessionExpired,
-                        initialPluginSlug = requestedPluginSlug,
-                    )
-                }
-
-                FdbRoute.Approvals, is FdbRoute.ApprovalDetail -> {
-                    val detailId = (currentRoute as? FdbRoute.ApprovalDetail)?.approvalId
-                    ApprovalsRoute(
-                        viewModel = approvalsViewModel,
-                        onPendingCountChanged = onPendingApprovalsCountChanged,
-                        onRequestBiometric = onRequestBiometric,
-                        onSessionExpired = onSessionExpired,
-                        initialApprovalId = detailId,
-                        onBackFromDeepLink = if (detailId != null) popBack else null,
-                    )
-                }
-
-                FdbRoute.Spaces, is FdbRoute.SpaceDetail -> {
-                    val slug = (currentRoute as? FdbRoute.SpaceDetail)?.slug
-                    SpacesRoute(
-                        viewModel = spacesViewModel,
-                        onOpenExternalUrl = onOpenExternalUrl,
-                        onSessionExpired = onSessionExpired,
-                        initialSpaceSlug = slug,
-                        onOpenDeepLink = onOpenDeepLink,
-                        onOpenApprovalDetail = { approvalId ->
-                            if (!approvalId.isNullOrBlank()) {
-                                backStack.add(FdbRoute.ApprovalDetail(approvalId = approvalId))
-                            } else {
+            NavDisplay(
+                backStack = backStack,
+                onBack = popBack,
+                entryDecorators = listOf(
+                    rememberSaveableStateHolderNavEntryDecorator(),
+                    rememberViewModelStoreNavEntryDecorator(),
+                ),
+                entryProvider = entryProvider {
+                    entry<FdbNavKey.Hub> {
+                        HubRoute(
+                            viewModel = hubViewModel,
+                            onOpenConversation = { convId ->
+                                backStack.add(FdbNavKey.Chat(conversationId = convId))
+                            },
+                            onOpenApprovals = {
                                 selectTopTab(backStack, MainTab.APPROVALS)
-                            }
-                        },
-                    )
-                }
+                            },
+                            onOpenApprovalDetail = { approvalId ->
+                                backStack.add(FdbNavKey.ApprovalDetail(approvalId = approvalId))
+                            },
+                            onOpenSpace = { slug ->
+                                backStack.add(FdbNavKey.SpaceDetail(slug = slug))
+                            },
+                            onOpenVoiceCapture = {
+                                backStack.add(FdbNavKey.VoiceCapture)
+                            },
+                            onOpenExternalUrl = onOpenExternalUrl,
+                            onOpenDeepLink = onOpenDeepLink,
+                            onBrandUpdated = onBrandUpdated,
+                            onOrgModeChanged = onOrgModeChanged,
+                            onPendingApprovalsCountChanged = onPendingApprovalsCountChanged,
+                            onSessionExpired = onSessionExpired,
+                        )
+                    }
 
-                FdbRoute.Settings -> {
-                    SettingsRoute(
-                        viewModel = settingsViewModel,
-                        onLoggedOut = onLoggedOut,
-                        onServerSwitched = onSwitchServer,
-                        onAddServerRequested = onAddServer,
-                        onCopyDiagnostic = onCopyDiagnostic,
-                    )
-                }
+                    entry<FdbNavKey.ExtensionView> { extKey ->
+                        HubRoute(
+                            viewModel = hubViewModel,
+                            onOpenConversation = { convId ->
+                                backStack.add(FdbNavKey.Chat(conversationId = convId))
+                            },
+                            onOpenApprovals = {
+                                selectTopTab(backStack, MainTab.APPROVALS)
+                            },
+                            onOpenApprovalDetail = { approvalId ->
+                                backStack.add(FdbNavKey.ApprovalDetail(approvalId = approvalId))
+                            },
+                            onOpenSpace = { slug ->
+                                backStack.add(FdbNavKey.SpaceDetail(slug = slug))
+                            },
+                            onOpenVoiceCapture = {
+                                backStack.add(FdbNavKey.VoiceCapture)
+                            },
+                            onOpenExternalUrl = onOpenExternalUrl,
+                            onOpenDeepLink = onOpenDeepLink,
+                            onBrandUpdated = onBrandUpdated,
+                            onOrgModeChanged = onOrgModeChanged,
+                            onPendingApprovalsCountChanged = onPendingApprovalsCountChanged,
+                            onSessionExpired = onSessionExpired,
+                            initialPluginSlug = extKey.pluginSlug,
+                        )
+                    }
 
-                else -> Unit
-            }
+                    entry<FdbNavKey.Chat> { chatKey ->
+                        val chatViewModel: ChatViewModel = hiltViewModel(
+                            key = "chat_${server.id}_${sessionEpoch}_${chatKey.conversationId.orEmpty()}",
+                        )
+                        DisposableEffect(chatViewModel) {
+                            onDispose { chatViewModel.disconnectStream() }
+                        }
+                        ChatRoute(
+                            viewModel = chatViewModel,
+                            conversationId = chatKey.conversationId,
+                            onNavigateBack = popBack,
+                            onSessionRevoked = onSessionExpired,
+                            onOpenDeepLink = onOpenDeepLink,
+                            onOpenApprovalDetail = { approvalId ->
+                                if (!approvalId.isNullOrBlank()) {
+                                    navigateToNavKey(backStack, FdbNavKey.ApprovalDetail(approvalId))
+                                } else {
+                                    selectTopTab(backStack, MainTab.APPROVALS)
+                                }
+                            },
+                        )
+                    }
+
+                    entry<FdbNavKey.Approvals> {
+                        ApprovalsRoute(
+                            viewModel = approvalsViewModel,
+                            onPendingCountChanged = onPendingApprovalsCountChanged,
+                            onRequestBiometric = onRequestBiometric,
+                            onSessionExpired = onSessionExpired,
+                        )
+                    }
+
+                    entry<FdbNavKey.ApprovalDetail> { detailKey ->
+                        ApprovalsRoute(
+                            viewModel = approvalsViewModel,
+                            onPendingCountChanged = onPendingApprovalsCountChanged,
+                            onRequestBiometric = onRequestBiometric,
+                            onSessionExpired = onSessionExpired,
+                            initialApprovalId = detailKey.approvalId,
+                            onBackFromDeepLink = popBack,
+                        )
+                    }
+
+                    entry<FdbNavKey.Spaces> {
+                        SpacesRoute(
+                            viewModel = spacesViewModel,
+                            onOpenExternalUrl = onOpenExternalUrl,
+                            onSessionExpired = onSessionExpired,
+                            onOpenDeepLink = onOpenDeepLink,
+                            onOpenApprovalDetail = { approvalId ->
+                                if (!approvalId.isNullOrBlank()) {
+                                    backStack.add(FdbNavKey.ApprovalDetail(approvalId = approvalId))
+                                } else {
+                                    selectTopTab(backStack, MainTab.APPROVALS)
+                                }
+                            },
+                        )
+                    }
+
+                    entry<FdbNavKey.SpaceDetail> { spaceKey ->
+                        SpacesRoute(
+                            viewModel = spacesViewModel,
+                            onOpenExternalUrl = onOpenExternalUrl,
+                            onSessionExpired = onSessionExpired,
+                            initialSpaceSlug = spaceKey.slug,
+                            onBackFromDeepLink = popBack,
+                            onOpenDeepLink = onOpenDeepLink,
+                            onOpenApprovalDetail = { approvalId ->
+                                if (!approvalId.isNullOrBlank()) {
+                                    backStack.add(FdbNavKey.ApprovalDetail(approvalId = approvalId))
+                                } else {
+                                    selectTopTab(backStack, MainTab.APPROVALS)
+                                }
+                            },
+                        )
+                    }
+
+                    entry<FdbNavKey.Settings> {
+                        SettingsRoute(
+                            viewModel = settingsViewModel,
+                            onLoggedOut = onLoggedOut,
+                            onSessionExpired = onSessionExpired,
+                            onServerSwitched = onSwitchServer,
+                            onAddServerRequested = onAddServer,
+                            onCopyDiagnostic = onCopyDiagnostic,
+                        )
+                    }
+
+                    entry<FdbNavKey.VoiceCapture> {
+                        val voiceViewModel: VoiceCaptureViewModel = hiltViewModel(
+                            key = "voice_${server.id}_$sessionEpoch",
+                        )
+                        VoiceCaptureRoute(
+                            viewModel = voiceViewModel,
+                            availableTargetSpaces = spacesUiState.spaces.ifEmpty { hubUiState.spaces },
+                            onNavigateBack = popBack,
+                        )
+                    }
+                },
+            )
         }
 
-        ToneBottomBar(
-            items = bottomItems,
-            selectedIndex = selectedBottomIndex,
-            onSelect = { index ->
-                visibleTabs.getOrNull(index)?.let { tab ->
-                    selectTopTab(backStack, tab)
-                }
-            },
-        )
+        if (showBottomBar) {
+            ToneBottomBar(
+                items = bottomItems,
+                selectedIndex = selectedBottomIndex,
+                onSelect = { index ->
+                    visibleTabs.getOrNull(index)?.let { tab ->
+                        selectTopTab(backStack, tab)
+                    }
+                },
+            )
+        }
     }
 }
 
-private fun selectTopTab(backStack: MutableList<FdbRoute>, tab: MainTab) {
+private fun resetBackStackTo(backStack: NavBackStack<NavKey>, target: FdbNavKey) {
     backStack.clear()
-    backStack.add(tab.route)
+    backStack.add(target)
 }
 
-private fun navigateToRoute(backStack: MutableList<FdbRoute>, route: FdbRoute) {
-    when (route) {
-        FdbRoute.Hub, FdbRoute.Approvals, FdbRoute.Spaces, FdbRoute.Settings -> {
-            backStack.clear()
-            backStack.add(route)
+private fun selectTopTab(backStack: NavBackStack<NavKey>, tab: MainTab) {
+    resetBackStackTo(backStack, tab.navKey)
+}
+
+private fun navigateToNavKey(backStack: NavBackStack<NavKey>, target: FdbNavKey) {
+    when (target) {
+        FdbNavKey.Hub, FdbNavKey.Approvals, FdbNavKey.Spaces, FdbNavKey.Settings -> {
+            resetBackStackTo(backStack, target)
         }
         else -> {
             if (backStack.isEmpty()) {
-                backStack.add(FdbRoute.Hub)
+                backStack.add(FdbNavKey.Hub)
             }
-            backStack.add(route)
+            backStack.add(target)
         }
     }
 }
@@ -763,7 +913,6 @@ private fun TabVectorIcon(
 
         when (tab) {
             MainTab.HUB -> {
-                // Architectural 2x2 command grid
                 val cell = (w - pad * 3f) / 2f
                 val r = CornerRadius(2.dp.toPx(), 2.dp.toPx())
                 drawRoundRect(tint, Offset(pad, pad), Size(cell, cell), r, style = stroke)
@@ -773,7 +922,6 @@ private fun TabVectorIcon(
             }
 
             MainTab.APPROVALS -> {
-                // Rounded check box
                 drawRoundRect(
                     color = tint,
                     topLeft = Offset(pad, pad),
@@ -786,7 +934,6 @@ private fun TabVectorIcon(
             }
 
             MainTab.SPACES -> {
-                // Minimal folder outline
                 drawRoundRect(
                     color = tint,
                     topLeft = Offset(pad, h * 0.24f),
@@ -799,7 +946,6 @@ private fun TabVectorIcon(
             }
 
             MainTab.SETTINGS -> {
-                // Minimal sliders icon
                 drawLine(tint, Offset(pad, h * 0.30f), Offset(w - pad, h * 0.30f), strokeWidth, StrokeCap.Round)
                 drawLine(tint, Offset(pad, h * 0.70f), Offset(w - pad, h * 0.70f), strokeWidth, StrokeCap.Round)
                 drawCircle(tint, radius = 2.4.dp.toPx(), center = Offset(w * 0.36f, h * 0.30f), style = stroke)

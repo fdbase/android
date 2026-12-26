@@ -57,4 +57,10 @@ interface CredentialVault {
     suspend fun readSpkiPins(serverId: String): Set<String>
 
     suspend fun clearServer(serverId: String)
+
+    suspend fun savePendingOidcSession(session: OidcPkceSession) = Unit
+
+    suspend fun readPendingOidcSession(): OidcPkceSession? = null
+
+    suspend fun clearPendingOidcSession() = Unit
 }

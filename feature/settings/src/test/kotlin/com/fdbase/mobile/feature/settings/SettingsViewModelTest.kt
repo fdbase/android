@@ -184,6 +184,37 @@ class SettingsViewModelTest {
             assertTrue(cache.removedServers.contains(endpoint.serverId))
         }
     }
+
+    @Test
+    fun `diagnostics defaults to opt-in disabled and WORKSPACE_SERVER route and emits SessionExpired on 401`() = runTest {
+        val api = FakeSettingsApiClient().apply {
+            listSessionsResult = AppResult.Failure(
+                HumanErrorPresenter.present(ErrorCause.HttpStatus(401)),
+            )
+        }
+        val vm = SettingsViewModel(
+            endpoint = endpoint,
+            apiClient = api,
+            credentialVault = FakeSettingsVault(),
+            offlineCacheStore = FakeSettingsCacheStore(),
+            themePreferenceStore = FakeThemePreferenceStore(),
+        )
+
+        assertEquals(false, vm.uiState.value.crashReportingEnabled)
+        assertEquals(false, vm.uiState.value.telemetryEnabled)
+        assertEquals(
+            com.fdbase.mobile.core.diagnostics.DiagnosticsRoute.WORKSPACE_SERVER,
+            vm.uiState.value.diagnosticsRoute,
+        )
+
+        vm.effects.test {
+            vm.load()
+            advanceUntilIdle()
+            vm.handleErrorAction()
+            advanceUntilIdle()
+            assertEquals(SettingsEffect.SessionExpired, awaitItem())
+        }
+    }
 }
 
 private class FakeThemePreferenceStore(initial: ThemeMode = ThemeMode.SYSTEM) : ThemePreferenceStore {
@@ -246,6 +277,7 @@ private class FakeSettingsCacheStore : OfflineCacheStore {
 
 private class FakeSettingsApiClient : FdbaseApiClient {
     var sessions: List<ActiveAuthSession> = emptyList()
+    var listSessionsResult: AppResult<List<ActiveAuthSession>>? = null
     var logoutCalls: Int = 0
 
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> =
@@ -259,7 +291,8 @@ private class FakeSettingsApiClient : FdbaseApiClient {
     override suspend fun login(endpoint: ServerEndpoint, request: LoginRequest): AppResult<LoginResponse> = AppResult.Success(LoginResponse())
     override suspend fun fetchAuthMe(endpoint: ServerEndpoint): AppResult<ShellAuthMe> =
         AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
-    override suspend fun listAuthSessions(endpoint: ServerEndpoint): AppResult<List<ActiveAuthSession>> = AppResult.Success(sessions)
+    override suspend fun listAuthSessions(endpoint: ServerEndpoint): AppResult<List<ActiveAuthSession>> =
+        listSessionsResult ?: AppResult.Success(sessions)
     override suspend fun revokeAuthSession(endpoint: ServerEndpoint, sessionId: String): AppResult<Boolean> = AppResult.Success(true)
     override suspend fun logout(endpoint: ServerEndpoint): AppResult<Boolean> {
         logoutCalls++

@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -62,6 +63,7 @@ fun SpacesRoute(
     onSessionExpired: () -> Unit,
     modifier: Modifier = Modifier,
     initialSpaceSlug: String? = null,
+    onBackFromDeepLink: (() -> Unit)? = null,
     onOpenDeepLink: (String) -> Unit = {},
     onOpenApprovalDetail: (String?) -> Unit = {},
 ) {
@@ -72,6 +74,14 @@ fun SpacesRoute(
         viewModel.loadSpaces()
         if (!initialSpaceSlug.isNullOrBlank()) {
             viewModel.openSpaceBySlug(initialSpaceSlug)
+        }
+    }
+
+    DisposableEffect(viewModel, initialSpaceSlug) {
+        onDispose {
+            if (!initialSpaceSlug.isNullOrBlank()) {
+                viewModel.resetToList()
+            }
         }
     }
 
@@ -90,8 +100,17 @@ fun SpacesRoute(
 
     SpacesScreen(
         state = state,
-        onRefresh = viewModel::loadSpaces,
-        onNavigateUp = { viewModel.navigateUp() },
+        onRefresh = viewModel::retryCurrentPane,
+        onNavigateUp = {
+            val isAtDeepLinkRoot = !initialSpaceSlug.isNullOrBlank() &&
+                state.pane == SpacesPane.TREE &&
+                state.pathStack.isEmpty()
+            if (isAtDeepLinkRoot && onBackFromDeepLink != null) {
+                onBackFromDeepLink()
+            } else {
+                viewModel.navigateUp()
+            }
+        },
         onOpenSpace = viewModel::openSpace,
         onOpenTreeNode = viewModel::openTreeNode,
         onSearchQueryChanged = viewModel::onSearchQueryChanged,

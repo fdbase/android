@@ -38,6 +38,7 @@ import com.fdbase.mobile.core.tone.ToneBottomSheet
 import com.fdbase.mobile.core.tone.ToneButton
 import com.fdbase.mobile.core.tone.ToneButtonVariant
 import com.fdbase.mobile.core.tone.ToneCard
+import com.fdbase.mobile.core.tone.ToneCheckbox
 import com.fdbase.mobile.core.tone.ToneDivider
 import com.fdbase.mobile.core.tone.ToneIconButton
 import com.fdbase.mobile.core.tone.ToneInlineBanner
@@ -61,6 +62,10 @@ fun OnboardingRoute(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(viewModel) {
+        viewModel.refreshDiagnosticsPreferencesIfUnmodified()
+    }
 
     LaunchedEffect(viewModel, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -351,38 +356,20 @@ fun OnboardingScreen(
 
 
             ToneCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = spacing.minTouchTarget)
-                        .clickable(
-                            role = Role.Checkbox,
-                            onClick = { onDiagnosticsConsentChanged(!state.diagnosticsConsentEnabled) },
-                        )
-                        .semantics { testTag = "onboarding_diagnostics_consent" },
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(spacing.space3),
-                ) {
-                    ToneText(
-                        text = if (state.diagnosticsConsentEnabled) "☑" else "☐",
-                        color = if (state.diagnosticsConsentEnabled) colors.primary else colors.inkMuted,
-                        style = ToneTheme.typography.lg,
+                Column(verticalArrangement = Arrangement.spacedBy(spacing.space1_5)) {
+                    ToneCheckbox(
+                        checked = state.diagnosticsConsentEnabled,
+                        onCheckedChange = onDiagnosticsConsentChanged,
+                        label = "启用匿名崩溃报告与基础诊断（默认关闭）",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { testTag = "onboarding_diagnostics_consent" },
                     )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(spacing.space1),
-                    ) {
-                        ToneText(
-                            text = "发送匿名崩溃报告与基础遥测（可随时在设置中关闭）",
-                            color = colors.ink,
-                            style = ToneTheme.typography.sm,
-                        )
-                        ToneText(
-                            text = "仅包含脱敏后的稳定性诊断与匿名版本信息，不包含任何业务数据或账号凭据。",
-                            color = colors.inkMuted,
-                            style = ToneTheme.typography.xs,
-                        )
-                    }
+                    ToneText(
+                        text = "默认仅留存本地，登录工作区后可随时在「设置 → 诊断与遥测」中切换工作区通道或关闭。绝不包含任何业务数据或账号凭据。",
+                        color = colors.inkMuted,
+                        style = ToneTheme.typography.xs,
+                    )
                 }
             }
 

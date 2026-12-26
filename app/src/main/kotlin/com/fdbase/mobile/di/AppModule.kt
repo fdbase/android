@@ -16,6 +16,7 @@ import com.fdbase.mobile.core.diagnostics.DiagnosticsPreferences
 import com.fdbase.mobile.core.diagnostics.DiagnosticsService
 import com.fdbase.mobile.core.diagnostics.FDBCrashHandler
 import com.fdbase.mobile.core.network.ActiveServerSessionProvider
+import com.fdbase.mobile.core.network.ExpandedWorkspaceApiClient
 import com.fdbase.mobile.core.network.FdbSseClientProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.MutableActiveServerSessionProvider
@@ -149,6 +150,12 @@ object AppModule {
     fun provideFdbaseApiClient(
         registry: FdbServerRegistry,
     ): FdbaseApiClient = registry.apiClient
+
+    @Provides
+    @Singleton
+    fun provideExpandedWorkspaceApiClient(
+        registry: FdbServerRegistry,
+    ): ExpandedWorkspaceApiClient = registry.expandedWorkspaceApiClient
 
     @Provides
     @Singleton

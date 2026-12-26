@@ -38,7 +38,7 @@ Sibling native mobile client: **[`fdbase/ios`](https://github.com/fdbase/ios)** 
 | Document | Purpose |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Concise AI-Native execution constitution & hard redlines |
-| [docs/ANDROID_CONSTITUTION.md](docs/ANDROID_CONSTITUTION.md) | Pure native Android engineering constitution (Kotlin 2, Compose, 17-module Gradle DAG, `TONE-ANDROID-001..012`) |
+| [docs/ANDROID_CONSTITUTION.md](docs/ANDROID_CONSTITUTION.md) | Pure native Android engineering constitution (Kotlin 2, Compose, 21-module Gradle DAG, `TONE-ANDROID-001..012`) |
 | [docs/MOBILE_ARCHITECTURE.md](docs/MOBILE_ARCHITECTURE.md) | Standalone Android architecture, FDBase L2 OpenAPI/SSE contract inventory, security & upstream parity model |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Architecture Decision Records (1B Voice Stage 3B, 2B Hilt KSP + Nav3 Session Isolation, 3B Dual-Route Diagnostics) |
 | [docs/TONE_UI_MOBILE_SPEC.md](docs/TONE_UI_MOBILE_SPEC.md) | Tone UI v1.3 (`TN-BRAND-111`) native Compose token mapping, 14+9 Tone IR spec & static rules |
@@ -50,7 +50,7 @@ Sibling native mobile client: **[`fdbase/ios`](https://github.com/fdbase/ios)** 
 ├── app/                                 # Thin Android shell (Hilt KSP, Nav3, SessionScopedViewModelStoreHost, WorkManager Outbox, >=600dp ToneNavigationRail)
 ├── build-logic/                         # Gradle Convention Plugins (fdbase.android.*, fdbase.kotlin.jvm)
 ├── core/                                # 9 core modules: model, common, tone, toneir, security, network, database, diagnostics, voicecapture
-├── feature/                             # 7 vertical features: onboarding, hub, chat, approvals, spaces, settings, voicecapture
+├── feature/                             # 11 vertical features: onboarding, hub, chat, approvals, spaces, settings, voicecapture, kb, tables, calendar, ontology
 ├── gradle/                              # Gradle wrapper & libs.versions.toml version catalog
 ├── contracts/
 │   ├── tone-tokens.json                 # Tone UI v1.3 semantic token SSOT (synced from fdbase/fdbase)

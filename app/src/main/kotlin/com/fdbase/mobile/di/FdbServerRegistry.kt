@@ -30,12 +30,29 @@ import com.fdbase.mobile.core.network.ConversationUnreadSummary
 import com.fdbase.mobile.core.network.CreateAgentRunRequest
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.DecideApprovalResponse
+import com.fdbase.mobile.core.model.CalendarFreeBusyResult
+import com.fdbase.mobile.core.model.KbHealthOverview
+import com.fdbase.mobile.core.model.KbProposalDecisionResult
+import com.fdbase.mobile.core.model.KbProposalListResult
+import com.fdbase.mobile.core.model.KbSearchHit
+import com.fdbase.mobile.core.model.KbTaxonomyTerm
+import com.fdbase.mobile.core.model.OntologyActionOutcome
+import com.fdbase.mobile.core.model.OntologyObjectInstance
+import com.fdbase.mobile.core.model.OntologyObjectQueryResult
+import com.fdbase.mobile.core.model.OntologySchemaSummary
+import com.fdbase.mobile.core.model.WorkspaceCalendarEvent
+import com.fdbase.mobile.core.model.WorkspaceCalendarInfo
+import com.fdbase.mobile.core.model.WorkspaceTableDetail
+import com.fdbase.mobile.core.model.WorkspaceTableRecordQueryResult
+import com.fdbase.mobile.core.model.WorkspaceTableSummary
 import com.fdbase.mobile.core.network.DesktopExchangeRequest
 import com.fdbase.mobile.core.network.ExecuteOntologyActionRequest
+import com.fdbase.mobile.core.network.ExpandedWorkspaceApiClient
 import com.fdbase.mobile.core.network.FdbHttpClientFactory
 import com.fdbase.mobile.core.network.FdbSseClient
 import com.fdbase.mobile.core.network.FdbSseClientProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.OkHttpExpandedWorkspaceApiClient
 import com.fdbase.mobile.core.network.GetAgentRunResult
 import com.fdbase.mobile.core.network.HeadlessAgentRun
 import com.fdbase.mobile.core.network.LoginRequest
@@ -99,6 +116,7 @@ class FdbServerRegistry(
     private val approvedPinsByOrigin = ConcurrentHashMap<String, Set<String>>()
     private val httpClientsByOrigin = ConcurrentHashMap<String, OkHttpClient>()
     private val apiClientsByOrigin = ConcurrentHashMap<String, OkHttpFdbaseApiClient>()
+    private val expandedApiClientsByOrigin = ConcurrentHashMap<String, OkHttpExpandedWorkspaceApiClient>()
     private val sseClientsByOrigin = ConcurrentHashMap<String, FdbSseClient>()
     private val captureSyncClientsByOrigin = ConcurrentHashMap<String, OkHttpCaptureSessionSyncClient>()
     private val voiceCaptureEnginesByServer = ConcurrentHashMap<String, VoiceCaptureEngine>()
@@ -117,6 +135,12 @@ class FdbServerRegistry(
     val apiClient: FdbaseApiClient by lazy {
         OriginRoutingFdbaseApiClient { baseUrl ->
             apiClientForBaseUrl(baseUrl)
+        }
+    }
+
+    val expandedWorkspaceApiClient: ExpandedWorkspaceApiClient by lazy {
+        OriginRoutingExpandedWorkspaceApiClient { baseUrl ->
+            expandedApiClientForBaseUrl(baseUrl)
         }
     }
 
@@ -171,6 +195,18 @@ class FdbServerRegistry(
         val originKey = normalizeOriginKey(baseUrl) ?: DEFAULT_ORIGIN_KEY
         return apiClientsByOrigin.computeIfAbsent(originKey) {
             OkHttpFdbaseApiClient(
+                httpClient = httpClientForBaseUrl(baseUrl),
+                credentialVault = credentialVault,
+                dispatchers = dispatchers,
+                unauthorizedHandler = singleFlightUnauthorizedHandler,
+            )
+        }
+    }
+
+    fun expandedApiClientForBaseUrl(baseUrl: String): OkHttpExpandedWorkspaceApiClient {
+        val originKey = normalizeOriginKey(baseUrl) ?: DEFAULT_ORIGIN_KEY
+        return expandedApiClientsByOrigin.computeIfAbsent(originKey) {
+            OkHttpExpandedWorkspaceApiClient(
                 httpClient = httpClientForBaseUrl(baseUrl),
                 credentialVault = credentialVault,
                 dispatchers = dispatchers,
@@ -250,6 +286,7 @@ class FdbServerRegistry(
         if (originKey != null) {
             approvedPinsByOrigin.remove(originKey)
             apiClientsByOrigin.remove(originKey)
+            expandedApiClientsByOrigin.remove(originKey)
             sseClientsByOrigin.remove(originKey)
             captureSyncClientsByOrigin.remove(originKey)
             httpClientsByOrigin.remove(originKey)?.connectionPool?.evictAll()
@@ -582,4 +619,117 @@ private class OriginRoutingFdbaseApiClient(
         request: OntologyBatchQueryRequest,
     ): AppResult<OntologyBatchQueryResponse> =
         clientFor(endpoint.baseUrl).batchQueryOntology(endpoint = endpoint, request = request)
+}
+
+private class OriginRoutingExpandedWorkspaceApiClient(
+    private val clientFor: (String) -> OkHttpExpandedWorkspaceApiClient,
+) : ExpandedWorkspaceApiClient {
+    override suspend fun fetchKbHealth(endpoint: ServerEndpoint, spaceSlug: String): AppResult<KbHealthOverview> =
+        clientFor(endpoint.baseUrl).fetchKbHealth(endpoint, spaceSlug)
+
+    override suspend fun listKbTaxonomy(endpoint: ServerEndpoint, spaceSlug: String): AppResult<List<KbTaxonomyTerm>> =
+        clientFor(endpoint.baseUrl).listKbTaxonomy(endpoint, spaceSlug)
+
+    override suspend fun searchKb(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        query: String,
+        limit: Int,
+    ): AppResult<List<KbSearchHit>> =
+        clientFor(endpoint.baseUrl).searchKb(endpoint, spaceSlug, query, limit)
+
+    override suspend fun listKbProposals(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        status: String?,
+        limit: Int,
+    ): AppResult<KbProposalListResult> =
+        clientFor(endpoint.baseUrl).listKbProposals(endpoint, spaceSlug, status, limit)
+
+    override suspend fun decideKbProposal(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        proposalId: String,
+        decision: String,
+        note: String?,
+    ): AppResult<KbProposalDecisionResult> =
+        clientFor(endpoint.baseUrl).decideKbProposal(endpoint, spaceSlug, proposalId, decision, note)
+
+    override suspend fun listTables(endpoint: ServerEndpoint, spaceSlug: String): AppResult<List<WorkspaceTableSummary>> =
+        clientFor(endpoint.baseUrl).listTables(endpoint, spaceSlug)
+
+    override suspend fun getTableDetail(endpoint: ServerEndpoint, tableId: String): AppResult<WorkspaceTableDetail> =
+        clientFor(endpoint.baseUrl).getTableDetail(endpoint, tableId)
+
+    override suspend fun queryTableRecords(
+        endpoint: ServerEndpoint,
+        tableId: String,
+        search: String?,
+        limit: Int,
+        offset: Int,
+    ): AppResult<WorkspaceTableRecordQueryResult> =
+        clientFor(endpoint.baseUrl).queryTableRecords(endpoint, tableId, search, limit, offset)
+
+    override suspend fun listCalendars(endpoint: ServerEndpoint, spaceSlug: String?): AppResult<List<WorkspaceCalendarInfo>> =
+        clientFor(endpoint.baseUrl).listCalendars(endpoint, spaceSlug)
+
+    override suspend fun listCalendarEvents(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        startIso: String,
+        endIso: String,
+        timezone: String,
+        limit: Int,
+    ): AppResult<List<WorkspaceCalendarEvent>> =
+        clientFor(endpoint.baseUrl).listCalendarEvents(endpoint, spaceSlug, startIso, endIso, timezone, limit)
+
+    override suspend fun queryCalendarFreeBusy(
+        endpoint: ServerEndpoint,
+        calendarIds: List<String>,
+        startIso: String,
+        endIso: String,
+        timezone: String,
+    ): AppResult<CalendarFreeBusyResult> =
+        clientFor(endpoint.baseUrl).queryCalendarFreeBusy(endpoint, calendarIds, startIso, endIso, timezone)
+
+    override suspend fun listOntologySchemas(endpoint: ServerEndpoint, spaceSlug: String): AppResult<List<OntologySchemaSummary>> =
+        clientFor(endpoint.baseUrl).listOntologySchemas(endpoint, spaceSlug)
+
+    override suspend fun queryOntologyObjects(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        limit: Int,
+        offset: Int,
+    ): AppResult<OntologyObjectQueryResult> =
+        clientFor(endpoint.baseUrl).queryOntologyObjects(endpoint, spaceSlug, namespace, objectType, limit, offset)
+
+    override suspend fun getOntologyObject(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        objectId: String,
+    ): AppResult<OntologyObjectInstance> =
+        clientFor(endpoint.baseUrl).getOntologyObject(endpoint, spaceSlug, namespace, objectType, objectId)
+
+    override suspend fun executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        parameters: Map<String, String>,
+        dryRun: Boolean,
+        idempotencyKey: String?,
+    ): AppResult<OntologyActionOutcome> =
+        clientFor(endpoint.baseUrl).executeOntologyAction(
+            endpoint = endpoint,
+            spaceSlug = spaceSlug,
+            namespace = namespace,
+            actionType = actionType,
+            parameters = parameters,
+            dryRun = dryRun,
+            idempotencyKey = idempotencyKey,
+        )
 }

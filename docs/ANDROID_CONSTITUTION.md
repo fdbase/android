@@ -117,11 +117,11 @@ spotless = "8.0.0"
 
 ---
 
-## 3. 多模块分层架构（AI-Native 零撞车 17-Module DAG）
+## 3. 多模块分层架构（AI-Native 零撞车 21-Module DAG）
 
-为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，本仓库根目录严格实行 **17-module Gradle DAG**（「1 个薄 App 壳 + 9 个 `:core:*` 基座 + 7 个 `:feature:*` 垂直功能模块」）的分层拓扑。
+为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，本仓库根目录严格实行 **21-module Gradle DAG**（「1 个薄 App 壳 + 9 个 `:core:*` 基座 + 11 个 `:feature:*` 垂直功能模块」）的分层拓扑。
 
-### 3.1 精确模块目录树（当前 17 模块）
+### 3.1 精确模块目录树（当前 21 模块）
 
 ```text
 fdbase-android/
@@ -153,7 +153,11 @@ fdbase-android/
     ├── approvals/               # 审批待办队列、ApprovalActionCard、可选生物识别确认拍板
     ├── spaces/                  # 空间总览、文件树预览、全局检索、L1 Tone IR 空间看板
     ├── settings/                # 服务器切换、外观皮肤、隐私锁、3B 双通道诊断开关与 L2 工程诊断
-    └── voicecapture/            # 1B Stage 3B 语音录制 UI、workspace-meetings 代理与 VFS 二进制上传
+    ├── voicecapture/            # 1B Stage 3B 语音录制 UI、workspace-meetings 代理与 VFS 二进制上传
+    ├── kb/                      # 空间知识库健康概览、分类检索、文档预览与治理提案审批
+    ├── tables/                  # 多维表列表、视图与记录筛选、字段详情面板
+    ├── calendar/                # 工作区日程议程分组、忙闲时间轴与插件未启用降级
+    └── ontology/                # 本体对象 Schema、血缘详情与受控高风险动作执行（含 Dry-Run / 审批跳转）
 ```
 
 ### 3.2 严格单向依赖 DAG 铁律

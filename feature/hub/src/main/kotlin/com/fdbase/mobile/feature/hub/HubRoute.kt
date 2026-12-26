@@ -317,6 +317,63 @@ fun HubScreen(
                 }
             }
 
+            // Decoupled quick entries to expanded workspaces via fdb:// deep links (zero cross-feature imports)
+            item(key = "expanded_workspaces_section", contentType = "expanded_workspaces") {
+                val primarySpaceSlug = state.spaces.firstOrNull()?.slug?.takeIf { it.isNotBlank() }
+                ToneCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { testTag = "hub_expanded_workspaces_section" },
+                ) {
+                    ToneText(
+                        text = "工作区视图",
+                        color = colors.ink,
+                        style = ToneTheme.typography.lg,
+                    )
+                    Spacer(modifier = Modifier.height(spacing.space3))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                        verticalArrangement = Arrangement.spacedBy(spacing.space2),
+                    ) {
+                        if (primarySpaceSlug != null) {
+                            ToneChip(
+                                label = "知识库",
+                                selected = false,
+                                onClick = { onOpenDeepLink("fdb://kb/$primarySpaceSlug") },
+                                modifier = Modifier.semantics { testTag = "hub_quick_kb" },
+                            )
+                            ToneChip(
+                                label = "多维表",
+                                selected = false,
+                                onClick = { onOpenDeepLink("fdb://tables/$primarySpaceSlug") },
+                                modifier = Modifier.semantics { testTag = "hub_quick_tables" },
+                            )
+                        }
+                        ToneChip(
+                            label = "日程",
+                            selected = false,
+                            onClick = {
+                                val uri = if (primarySpaceSlug != null) {
+                                    "fdb://calendar/$primarySpaceSlug"
+                                } else {
+                                    "fdb://calendar"
+                                }
+                                onOpenDeepLink(uri)
+                            },
+                            modifier = Modifier.semantics { testTag = "hub_quick_calendar" },
+                        )
+                        if (primarySpaceSlug != null) {
+                            ToneChip(
+                                label = "本体",
+                                selected = false,
+                                onClick = { onOpenDeepLink("fdb://ontology/$primarySpaceSlug") },
+                                modifier = Modifier.semantics { testTag = "hub_quick_ontology" },
+                            )
+                        }
+                    }
+                }
+            }
+
             // Dynamically discovered installed external plugins ("应用与扩展")
             if (state.installedPlugins.isNotEmpty()) {
                 item(key = "installed_plugins_section", contentType = "plugins_section") {

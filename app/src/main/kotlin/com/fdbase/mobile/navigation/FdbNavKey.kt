@@ -38,6 +38,24 @@ sealed interface FdbNavKey : NavKey {
         val pluginSlug: String,
         val slotId: String? = null,
     ) : FdbNavKey
+
+    @Serializable
+    data class KnowledgeBase(val spaceSlug: String) : FdbNavKey
+
+    @Serializable
+    data class Tables(
+        val spaceSlug: String,
+        val tableId: String? = null,
+    ) : FdbNavKey
+
+    @Serializable
+    data class Calendar(val spaceSlug: String? = null) : FdbNavKey
+
+    @Serializable
+    data class Ontology(
+        val spaceSlug: String,
+        val namespace: String? = null,
+    ) : FdbNavKey
 }
 
 fun FdbRoute.toShellNavKey(): FdbNavKey? = when (this) {
@@ -50,6 +68,10 @@ fun FdbRoute.toShellNavKey(): FdbNavKey? = when (this) {
     FdbRoute.Settings -> FdbNavKey.Settings
     FdbRoute.VoiceCapture -> FdbNavKey.VoiceCapture
     is FdbRoute.ExtensionView -> FdbNavKey.ExtensionView(pluginSlug = pluginSlug, slotId = slotId)
+    is FdbRoute.KnowledgeBase -> FdbNavKey.KnowledgeBase(spaceSlug = spaceSlug)
+    is FdbRoute.Tables -> FdbNavKey.Tables(spaceSlug = spaceSlug, tableId = tableId)
+    is FdbRoute.Calendar -> FdbNavKey.Calendar(spaceSlug = spaceSlug)
+    is FdbRoute.Ontology -> FdbNavKey.Ontology(spaceSlug = spaceSlug, namespace = namespace)
     FdbRoute.Onboarding,
     is FdbRoute.PairConfirm,
     is FdbRoute.AuthCallback -> null

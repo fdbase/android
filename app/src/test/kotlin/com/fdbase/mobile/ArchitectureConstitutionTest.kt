@@ -226,6 +226,10 @@ class ArchitectureConstitutionTest {
             ":feature:spaces",
             ":feature:settings",
             ":feature:voicecapture",
+            ":feature:kb",
+            ":feature:tables",
+            ":feature:calendar",
+            ":feature:ontology",
         )
         for (module in requiredModules) {
             if (!settingsText.contains("\"$module\"") && !settingsText.contains("'$module'")) {
@@ -280,6 +284,10 @@ class ArchitectureConstitutionTest {
             "feature/spaces/src/main/kotlin/com/fdbase/mobile/feature/spaces/SpacesViewModel.kt",
             "feature/settings/src/main/kotlin/com/fdbase/mobile/feature/settings/SettingsViewModel.kt",
             "feature/voicecapture/src/main/kotlin/com/fdbase/mobile/feature/voicecapture/VoiceCaptureViewModel.kt",
+            "feature/kb/src/main/kotlin/com/fdbase/mobile/feature/kb/KbViewModel.kt",
+            "feature/tables/src/main/kotlin/com/fdbase/mobile/feature/tables/TablesViewModel.kt",
+            "feature/calendar/src/main/kotlin/com/fdbase/mobile/feature/calendar/CalendarViewModel.kt",
+            "feature/ontology/src/main/kotlin/com/fdbase/mobile/feature/ontology/OntologyViewModel.kt",
         )
         for (vmPath in featureViewModels) {
             val file = File(androidRoot, vmPath)

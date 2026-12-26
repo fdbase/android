@@ -230,6 +230,8 @@ class ArchitectureConstitutionTest {
             ":feature:tables",
             ":feature:calendar",
             ":feature:ontology",
+            ":baselineprofile",
+            ":benchmark",
         )
         for (module in requiredModules) {
             if (!settingsText.contains("\"$module\"") && !settingsText.contains("'$module'")) {
@@ -237,7 +239,48 @@ class ArchitectureConstitutionTest {
             }
         }
 
-        assertTrue(violations.isEmpty(), "Core DAG / 17-module violations:\n${violations.joinToString("\n")}")
+        assertTrue(violations.isEmpty(), "Core DAG / 23-module violations:\n${violations.joinToString("\n")}")
+    }
+
+    @Test
+    fun `FOSS distribution flavor MUST have zero GMS or Firebase dependencies and baseline profile exists`() {
+        val violations = mutableListOf<String>()
+        val forbiddenGmsTokens = listOf(
+            "com.google.android.gms",
+            "com.google.firebase",
+        )
+
+        val appGradle = File(androidRoot, "app/build.gradle.kts").readText()
+        if (!appGradle.contains("create(\"foss\")") || !appGradle.contains("create(\"play\")")) {
+            violations.add("app/build.gradle.kts must declare both 'play' and 'foss' productFlavors")
+        }
+        for (line in appGradle.lines()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("//")) continue
+            if ((trimmed.contains("fossImplementation") || trimmed.startsWith("implementation(")) &&
+                forbiddenGmsTokens.any { trimmed.contains(it) }
+            ) {
+                violations.add("app/build.gradle.kts leaks GMS/Firebase into shared or foss config: $trimmed")
+            }
+        }
+
+        val fossSources = collectKotlinFiles(File(androidRoot, "app/src/foss"))
+        assertTrue(fossSources.isNotEmpty(), "Expected Kotlin sources in app/src/foss")
+        for (file in fossSources) {
+            for ((index, line) in file.readLines().withIndex()) {
+                val trimmed = line.trim()
+                if (forbiddenGmsTokens.any { trimmed.contains(it) }) {
+                    violations.add("${rel(file)}:${index + 1} references forbidden GMS/Firebase in foss flavor -> $trimmed")
+                }
+            }
+        }
+
+        val baselineProf = File(androidRoot, "app/src/main/baseline-prof.txt")
+        if (!baselineProf.isFile || baselineProf.readText().isBlank()) {
+            violations.add("app/src/main/baseline-prof.txt must exist and contain hot-path ART rules")
+        }
+
+        assertTrue(violations.isEmpty(), "FOSS zero-GMS / BaselineProfile violations:\n${violations.joinToString("\n")}")
     }
 
     @Test

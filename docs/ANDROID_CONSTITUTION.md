@@ -5,7 +5,7 @@
 > **关联真源（按需加载）**：
 > - 全仓总控与红线 → [AGENTS.md](../AGENTS.md)
 > - 共享架构与 FDBase L2 服务端契约 → [MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md)
-> - 重大架构决策记录（ADR-001..003）→ [DECISIONS.md](DECISIONS.md)
+> - 重大架构决策记录（ADR-001..004）→ [DECISIONS.md](DECISIONS.md)
 > - Tone UI v1.3（`TN-BRAND-111`）移动端设计规范与 14+9 Tone IR → [TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md)
 > - iOS 兄弟纯原生仓库 → [`github.com/fdbase/ios`](https://github.com/fdbase/ios)
 > - 单源 Design Token 与黄金契约 → [tone-tokens.json](../contracts/tone-tokens.json)、[ToneTokens.kt](../contracts/generated/ToneTokens.kt)、[tone-ir-golden.json](../contracts/tone-ir-golden.json)、[upstream-lock.json](../contracts/upstream-lock.json)
@@ -117,17 +117,19 @@ spotless = "8.0.0"
 
 ---
 
-## 3. 多模块分层架构（AI-Native 零撞车 21-Module DAG）
+## 3. 多模块分层架构（AI-Native 零撞车 23-Module DAG）
 
-为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，本仓库根目录严格实行 **21-module Gradle DAG**（「1 个薄 App 壳 + 9 个 `:core:*` 基座 + 11 个 `:feature:*` 垂直功能模块」）的分层拓扑。
+为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，本仓库根目录严格实行 **23-module Gradle DAG**（「1 个薄 App 壳 + 9 个 `:core:*` 基座 + 11 个 `:feature:*` 垂直功能模块 + `:baselineprofile` + `:benchmark`」）的分层拓扑。
 
-### 3.1 精确模块目录树（当前 21 模块）
+### 3.1 精确模块目录树（当前 23 模块）
 
 ```text
 fdbase-android/
-├── app/                         # 极薄应用壳：FDBaseApplication（Hilt + WorkManager Configuration）、
+├── app/                         # 极薄应用壳：FDBaseApplication（Hilt + WorkManager + PushTransport）、
 │                                # MainActivity、Nav3 NavDisplay、SessionScopedViewModelStoreHost、
-│                                # >=600dp ToneNavigationRail 自适应、OutboxSyncWorker、宪法架构测试
+│                                # play/foss 双轨 Product Flavors、baseline-prof.txt、>=600dp ToneNavigationRail
+├── baselineprofile/             # ART Baseline Profile 生成器模块（com.android.test）
+├── benchmark/                   # Macrobenchmark 性能门禁模块（com.android.test，TTID < 400ms & < 1% 掉帧）
 ├── core/                        # 9 个核心基座模块
 │   ├── model/                   # [纯 Kotlin JVM，零 Android 依赖] 不可变领域模型、FdbRoute 契约、
 │   │                            # RFC 9457 ProblemError/ErrorCode、Capabilities、Tone IR AST
@@ -146,7 +148,7 @@ fdbase-android/
 │   │                            # + OutboxSync 幂等写队列契约
 │   ├── diagnostics/             # 3B 默认关闭双通道诊断与崩溃捕获（FDBCrashHandler + 确定性脱敏）
 │   └── voicecapture/            # 1B Stage 3B 端侧语音采集引擎、PhoneCallStateObserver 与本地持久化
-└── feature/                     # 7 个垂直 Feature 模块（零互引）
+└── feature/                     # 11 个垂直 Feature 模块（零互引）
     ├── onboarding/              # 多服务器接入、/api/v1/capabilities 探活、fdb://pair 扫码/确认、OIDC PKCE
     ├── hub/                     # AI 指挥中心会话列表、工作台入口、动态 ui-manifest 导航
     ├── chat/                    # 流式 SSE 对话、ToneMarkdownText、离线乐观草稿入队、L0/L2 工具轨迹
@@ -474,7 +476,7 @@ FDBase 原生支持用户同时连接多个私有化/团队/个人服务端实�
      python3 -m unittest scripts/test_generate_tone_tokens.py -v
      python3 scripts/check-android-repo.py
      python3 scripts/check-android-constitution.py
-     ./gradlew check :app:assembleDebug :app:assembleRelease --stacktrace
+     ./gradlew check :app:assembleFossDebug :app:assemblePlayDebug :app:assembleFossRelease :app:assemblePlayRelease :app:assembleFossDebugAndroidTest :baselineprofile:assemble :benchmark:assemble :core:tone:verifyRoborazziDebug :core:toneir:verifyRoborazziDebug :app:verifyRoborazziFossDebug :app:verifyRoborazziPlayDebug --stacktrace
      ```
 2. **三轨分发与签名规范**：
    - **Google Play 轨道**：CI 构建 R8 Full Mode + Baseline Profile 签名 **AAB（Android App Bundle）**，按 Tag 自动推送至 Internal Testing → Production；

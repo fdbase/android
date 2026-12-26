@@ -1,6 +1,6 @@
 # FDBase Android 架构决策记录（ADR）
 
-> 本文档记录 `github.com/fdbase/android` 在 17-module 纯原生演进过程中的关键架构拍板，作为 [MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md) 与 [ANDROID_CONSTITUTION.md](ANDROID_CONSTITUTION.md) 的决策真源补充。
+> 本文档记录 `github.com/fdbase/android` 在 23-module 纯原生演进过程中的关键架构拍板，作为 [MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md) 与 [ANDROID_CONSTITUTION.md](ANDROID_CONSTITUTION.md) 的决策真源补充。
 
 ## ADR-001：端侧语音采集 1B Stage 3B 代理 + VFS 二进制上传与壳层挂载
 
@@ -31,3 +31,13 @@
   2. **双通道路由与确定性脱敏**：遵循上游 `contracts/diagnostics-redaction-golden.json` 脱敏契约（自动剥离 Bearer Token、Cookie、私钥、工作站路径与敏感 Query 参数），并支持按企业配置在「当前私有 FDBase 实例通道」与「官方脱敏诊断通道」间显式路由。
   3. **次日冷静恢复确认**：`FDBCrashHandler` 捕获未处理异常与历史进程退出（`ApplicationExitInfo`）后仅本地落盘待确认队列；下次启动仅在已开启崩溃上报时以克制的 `ToneBottomSheet` 展示，允许用户展开 `ToneL2Disclosure` 预览完整脱敏 JSON 后自主选择「发送报告」或「忽略」。
 - **后果**：满足企业级零静默外传合规要求，同时提供透明可审计的端侧排障闭环。
+
+## ADR-004：Wave 3C 23-Module DAG、Roborazzi 截图回归与 `play`/`foss` 双轨零内容泄漏推送
+
+- **状态**：已采纳并落地（`:baselineprofile` + `:benchmark` + `:core:tone` / `:core:toneir` / `:app` Roborazzi + `play`/`foss` Product Flavors + `.github/workflows/release.yml`）
+- **背景**：M3 生产发布前需要完成三重收口：（1）将 Tone UI v1.3 原语、全部 14 种 L1 Tone IR 积木 + 9 种图表以及核心 Feature 屏幕纳入 CI 无模拟器截图回归；（2）补齐 ART Baseline Profile 与 Macrobenchmark 性能门禁模块；（3）为企业私有化/开源用户提供 100% 零 GMS 依赖的 `foss` 变体，同时确保任何第三方推送通道绝不承载业务正文。
+- **决策**：
+  1. **Roborazzi 跨平台视觉回归**：在 `:core:tone`、`:core:toneir`、`:app` 接入 `io.github.takahirom.roborazzi` + `@GraphicsMode(NATIVE)` + `CompareOptions(changeThreshold = 0.03f)`，固化 Light / Dark / `fontScale = 1.5f` 共 24 张黄金 PNG，并纳入 `ubuntu-latest` CI 门禁。
+  2. **23-Module DAG 扩展与性能预算**：新增 `com.android.test` 模块 `:baselineprofile`（`BaselineProfileGenerator`）与 `:benchmark`（`ColdStartAndFrameBenchmark`，锁定 TTID `< 400ms`、掉帧 `< 1%`），并在 `:app` 接入 `androidx.profileinstaller` 与静态 `app/src/main/baseline-prof.txt`。
+  3. **`play` / `foss` 双轨零内容泄漏推送与安全发版**：配置 `flavorDimensions += "distribution"`（`play` 对接 FCM、`foss` 对接 UnifiedPush 且零 GMS/Firebase 依赖）；`PushPayloadSanitizer` 仅白名单放行 `eventId`、`kind`、`serverId`、`targetRoute`，彻底剥离正文/标题/凭据；`release.yml` 通过环境变量安全解码签名密钥并强制双变体 Release APK `<= 18 MiB` 与 `SHA256SUMS.txt` 校验。
+- **后果**：形成涵盖视觉、性能、包体、架构宪法与零内容泄漏推送的端到端生产发版闭环，同时保持开源 `foss` 与商业 `play` 轨道完全可独立构建与审计。

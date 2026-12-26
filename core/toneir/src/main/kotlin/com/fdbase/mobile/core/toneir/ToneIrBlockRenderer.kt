@@ -16,9 +16,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -80,6 +83,9 @@ import kotlinx.serialization.json.intOrNull
 import java.util.Locale
 
 private const val DATA_GRID_PAGE_SIZE: Int = 20
+private val DATA_GRID_CARD_VIEWPORT_MAX_HEIGHT = 440.dp
+private val DATA_GRID_TABLE_VIEWPORT_MAX_HEIGHT = 360.dp
+private val DATA_GRID_TABLE_COL_WIDTH = 120.dp
 private val SPLIT_MASTER_DETAIL_BREAKPOINT = 768.dp
 
 internal fun matchKanbanItemToLane(
@@ -620,9 +626,17 @@ private fun RenderDataGridBlock(
         }
 
         if (!tableMode) {
-            // Mobile-first compact record cards (paginated for large datasets)
-            Column(verticalArrangement = Arrangement.spacedBy(spacing.space2)) {
-                visibleRows.forEach { row ->
+            // Mobile-first compact record cards with bounded-height LazyColumn virtualization
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = DATA_GRID_CARD_VIEWPORT_MAX_HEIGHT),
+                verticalArrangement = Arrangement.spacedBy(spacing.space2),
+            ) {
+                itemsIndexed(
+                    items = visibleRows,
+                    key = { rIdx, _ -> "${block.id.orEmpty()}_card_${pageStart + rIdx}" },
+                ) { _, row ->
                     ToneCard {
                         val headline = row.firstOrNull()?.asDisplayText().orEmpty()
                         if (headline.isNotBlank()) {
@@ -657,7 +671,10 @@ private fun RenderDataGridBlock(
                 }
             }
         } else {
-            // Horizontally scrollable table mode (paginated for large datasets)
+            // Horizontally scrollable table mode with bounded-height LazyColumn virtualization
+            val colCount = block.columns.size.coerceAtLeast(1)
+            val tableWidth = DATA_GRID_TABLE_COL_WIDTH * colCount +
+                spacing.space4 * (colCount - 1).coerceAtLeast(0)
             ToneSurface(
                 modifier = Modifier.fillMaxWidth(),
                 color = colors.bgSurface,
@@ -671,7 +688,9 @@ private fun RenderDataGridBlock(
                         .padding(spacing.space3),
                 ) {
                     Row(
-                        modifier = Modifier.padding(bottom = spacing.space2),
+                        modifier = Modifier
+                            .width(tableWidth)
+                            .padding(bottom = spacing.space2),
                         horizontalArrangement = Arrangement.spacedBy(spacing.space4),
                     ) {
                         block.columns.forEach { col ->
@@ -679,31 +698,40 @@ private fun RenderDataGridBlock(
                                 text = col.label,
                                 color = colors.inkSecondary,
                                 style = ToneTheme.typography.xs,
-                                modifier = Modifier.width(120.dp),
+                                modifier = Modifier.width(DATA_GRID_TABLE_COL_WIDTH),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                    ToneDivider()
-                    visibleRows.forEachIndexed { rIdx, row ->
-                        Row(
-                            modifier = Modifier.padding(vertical = spacing.rowPaddingY),
-                            horizontalArrangement = Arrangement.spacedBy(spacing.space4),
-                        ) {
-                            block.columns.indices.forEach { cIdx ->
-                                ToneText(
-                                    text = row.getOrNull(cIdx)?.asDisplayText().orEmpty(),
-                                    color = colors.ink,
-                                    style = ToneTheme.typography.sm.tabularNums(),
-                                    modifier = Modifier.width(120.dp),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                    ToneDivider(modifier = Modifier.width(tableWidth))
+                    LazyColumn(
+                        modifier = Modifier
+                            .width(tableWidth)
+                            .heightIn(max = DATA_GRID_TABLE_VIEWPORT_MAX_HEIGHT),
+                    ) {
+                        itemsIndexed(
+                            items = visibleRows,
+                            key = { rIdx, _ -> "${block.id.orEmpty()}_row_${pageStart + rIdx}" },
+                        ) { rIdx, row ->
+                            Row(
+                                modifier = Modifier.padding(vertical = spacing.rowPaddingY),
+                                horizontalArrangement = Arrangement.spacedBy(spacing.space4),
+                            ) {
+                                block.columns.indices.forEach { cIdx ->
+                                    ToneText(
+                                        text = row.getOrNull(cIdx)?.asDisplayText().orEmpty(),
+                                        color = colors.ink,
+                                        style = ToneTheme.typography.sm.tabularNums(),
+                                        modifier = Modifier.width(DATA_GRID_TABLE_COL_WIDTH),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
-                        }
-                        if (rIdx < visibleRows.lastIndex) {
-                            ToneDivider(subtle = true)
+                            if (rIdx < visibleRows.lastIndex) {
+                                ToneDivider(subtle = true)
+                            }
                         }
                     }
                 }

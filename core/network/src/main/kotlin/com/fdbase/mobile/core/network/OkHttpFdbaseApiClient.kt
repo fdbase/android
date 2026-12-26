@@ -891,6 +891,50 @@ class OkHttpFdbaseApiClient(
         )
     }
 
+    override suspend fun batchQueryOntology(
+        endpoint: ServerEndpoint,
+        request: OntologyBatchQueryRequest,
+    ): AppResult<OntologyBatchQueryResponse> {
+        if (request.queries.isEmpty()) {
+            return validationFailure("Empty batch query", "queries must not be empty")
+        }
+        if (request.queries.size > MAX_ONTOLOGY_BATCH_QUERY_ITEMS) {
+            return validationFailure(
+                "Batch query limit exceeded",
+                "queries count ${request.queries.size} exceeds max $MAX_ONTOLOGY_BATCH_QUERY_ITEMS",
+            )
+        }
+        val defaultSpace = request.spaceSlug?.trim()?.takeIf { it.isNotEmpty() }
+        if (defaultSpace != null) {
+            try {
+                sanitizePathSegment(defaultSpace, "space_slug")
+            } catch (ex: IllegalArgumentException) {
+                return validationFailure("Invalid space_slug", ex.message)
+            }
+        }
+        for ((idx, item) in request.queries.withIndex()) {
+            val itemSpace = item.spaceSlug?.trim()?.takeIf { it.isNotEmpty() } ?: defaultSpace
+            if (itemSpace == null) {
+                return validationFailure("Missing space_slug", "queries[$idx] requires space_slug")
+            }
+            try {
+                sanitizePathSegment(itemSpace, "queries[$idx].space_slug")
+                sanitizePathSegment(item.namespace, "queries[$idx].namespace")
+                sanitizePathSegment(item.objectType, "queries[$idx].object_type")
+            } catch (ex: IllegalArgumentException) {
+                return validationFailure("Invalid batch query item", ex.message)
+            }
+        }
+
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "ontology", "batch-query"),
+            method = "POST",
+            bodyJson = json.encodeToString(OntologyBatchQueryRequest.serializer(), request),
+            parser = { body, _ -> decodeJson(OntologyBatchQueryResponse.serializer(), body) },
+        )
+    }
+
     // --- Execution Core ---
 
     private sealed interface RawConditionalOutcome<out T> {
@@ -1976,6 +2020,7 @@ class OkHttpFdbaseApiClient(
         const val SESSION_COOKIE_NAME = "fdbase_session"
         const val HUB_CHAT_PLUGIN_SLUG = WorkspaceCapabilityDiscovery.HUB_CHAT_PLUGIN_SLUG
         const val MAX_SPACE_FILE_BYTES = 2 * 1024 * 1024 // 2 MiB streaming cap
+        const val MAX_ONTOLOGY_BATCH_QUERY_ITEMS = 32
         private const val MAX_ERROR_BODY_BYTES = 64 * 1024
         private const val BINARY_SNIFF_BYTES = 8 * 1024
         private const val MAX_PATH_SEGMENT_LEN = 128

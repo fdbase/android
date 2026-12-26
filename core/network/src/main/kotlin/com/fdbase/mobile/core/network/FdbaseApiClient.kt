@@ -277,4 +277,19 @@ interface FdbaseApiClient : CapabilitiesApi {
             recoveryAction = ErrorRecoveryAction.DISMISS,
         ),
     )
+
+    /**
+     * Executes multiple semantic Ontology object queries concurrently in 1 HTTP RTT
+     * (`POST /api/v1/ontology/batch-query`) with fail-closed server-side OSP/PSP enforcement.
+     */
+    suspend fun batchQueryOntology(
+        endpoint: ServerEndpoint,
+        request: OntologyBatchQueryRequest,
+    ): AppResult<OntologyBatchQueryResponse> = AppResult.Failure(
+        HumanError(
+            title = "当前环境暂不支持本体批量查询",
+            message = "请升级客户端或联系管理员确认服务配置。",
+            recoveryAction = ErrorRecoveryAction.DISMISS,
+        ),
+    )
 }

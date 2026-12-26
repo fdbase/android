@@ -26,6 +26,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.GeneralSecurityException
+import java.security.KeyStore
 import java.security.MessageDigest
 
 /**
@@ -39,14 +40,82 @@ fun interface AeadProvider {
 }
 
 /**
- * Hardware-backed Android Keystore + Google Tink [AeadProvider] (`AES256_GCM`).
+ * Optional self-healing capability implemented by [AndroidKeystoreAeadProvider] so corrupted or
+ * permanently invalidated Android Keystore keys can be rotated cleanly under a lock.
  */
-class AndroidKeystoreAeadProvider(
-    private val context: Context,
-    private val keysetName: String = DEFAULT_KEYSET_NAME,
-    private val prefFileName: String = DEFAULT_PREF_FILE_NAME,
-    private val masterKeyUri: String = DEFAULT_MASTER_KEY_URI,
-) : AeadProvider {
+interface SelfHealingAeadProvider : AeadProvider {
+    fun recoverFromKeystoreCorruption(cause: Throwable? = null): Aead
+}
+
+/**
+ * Hardware-backed Android Keystore + Google Tink [AeadProvider] (`AES256_GCM`) with automatic
+ * Keystore / keyset self-healing when the master key is permanently invalidated or corrupted
+ * (e.g. lockscreen reset, biometric enrollment wipe, or OEM upgrade).
+ */
+class AndroidKeystoreAeadProvider internal constructor(
+    private val keysetBuilder: () -> Aead,
+    private val deleteKeystoreAlias: () -> Unit,
+    private val clearKeysetPrefs: () -> Unit,
+    private val wipeVaultFiles: () -> Unit,
+) : SelfHealingAeadProvider {
+
+    constructor(
+        context: Context,
+        keysetName: String = DEFAULT_KEYSET_NAME,
+        prefFileName: String = DEFAULT_PREF_FILE_NAME,
+        masterKeyUri: String = DEFAULT_MASTER_KEY_URI,
+        vaultDirectory: File = TinkCredentialVault.defaultVaultDirectory(context.applicationContext.filesDir),
+    ) : this(
+        keysetBuilder = {
+            AeadConfig.register()
+            val handle = AndroidKeysetManager.Builder()
+                .withSharedPref(context.applicationContext, keysetName, prefFileName)
+                .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
+                .withMasterKeyUri(masterKeyUri)
+                .build()
+                .keysetHandle
+            handle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
+        },
+        deleteKeystoreAlias = {
+            val alias = masterKeyUri.removePrefix(ANDROID_KEYSTORE_URI_PREFIX)
+            if (alias.isNotBlank()) {
+                runCatching {
+                    val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER)
+                    keyStore.load(null)
+                    if (keyStore.containsAlias(alias)) {
+                        keyStore.deleteEntry(alias)
+                    }
+                }.onFailure { err ->
+                    FdbLogger.w(TAG, "Failed to delete corrupted Android Keystore alias", err)
+                }
+            }
+        },
+        clearKeysetPrefs = {
+            runCatching {
+                context.applicationContext
+                    .getSharedPreferences(prefFileName, Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .commit()
+            }.onFailure { err ->
+                FdbLogger.w(TAG, "Failed to clear corrupted Tink keyset preferences", err)
+            }
+        },
+        wipeVaultFiles = {
+            runCatching {
+                if (vaultDirectory.isDirectory) {
+                    vaultDirectory.listFiles()?.forEach { file ->
+                        if (file.isFile && file.name.endsWith(".enc")) {
+                            file.delete()
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                FdbLogger.w(TAG, "Failed to wipe undecryptable encrypted vault files", err)
+            }
+        },
+    )
+
     private val lock = Any()
 
     @Volatile
@@ -56,20 +125,42 @@ class AndroidKeystoreAeadProvider(
         cachedAead?.let { return it }
         return synchronized(lock) {
             cachedAead?.let { return@synchronized it }
-            AeadConfig.register()
-            val handle = AndroidKeysetManager.Builder()
-                .withSharedPref(context.applicationContext, keysetName, prefFileName)
-                .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
-                .withMasterKeyUri(masterKeyUri)
-                .build()
-                .keysetHandle
-            val aead = handle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
-            cachedAead = aead
-            aead
+            try {
+                val created = keysetBuilder()
+                cachedAead = created
+                created
+            } catch (ex: GeneralSecurityException) {
+                recoverLocked(ex)
+            } catch (ex: IOException) {
+                recoverLocked(ex)
+            }
         }
     }
 
+    override fun recoverFromKeystoreCorruption(cause: Throwable?): Aead =
+        synchronized(lock) {
+            recoverLocked(cause)
+        }
+
+    private fun recoverLocked(cause: Throwable?): Aead {
+        FdbLogger.w(
+            TAG,
+            "Android Keystore or Tink keyset corrupted/invalidated; purging broken key material and rebuilding",
+            cause,
+        )
+        cachedAead = null
+        deleteKeystoreAlias()
+        clearKeysetPrefs()
+        wipeVaultFiles()
+        val rebuilt = keysetBuilder()
+        cachedAead = rebuilt
+        return rebuilt
+    }
+
     companion object {
+        private const val TAG = "AndroidKeystoreAead"
+        private const val ANDROID_KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val ANDROID_KEYSTORE_URI_PREFIX = "android-keystore://"
         const val DEFAULT_KEYSET_NAME = "fdbase_vault_keyset"
         const val DEFAULT_PREF_FILE_NAME = "fdbase_vault_keyset_prefs"
         const val DEFAULT_MASTER_KEY_URI = "android-keystore://fdbase_master_key"
@@ -110,10 +201,21 @@ internal class ServerCredentialsEncryptedSerializer(
             return
         }
         val plaintext = json.encodeToString(ServerCredentials.serializer(), t).encodeToByteArray()
-        val ciphertext = aeadProvider.getAead().encrypt(
-            plaintext,
-            associatedDataFor(serverId),
-        )
+        val ciphertext = try {
+            aeadProvider.getAead().encrypt(
+                plaintext,
+                associatedDataFor(serverId),
+            )
+        } catch (e: GeneralSecurityException) {
+            if (aeadProvider is SelfHealingAeadProvider) {
+                aeadProvider.recoverFromKeystoreCorruption(e).encrypt(
+                    plaintext,
+                    associatedDataFor(serverId),
+                )
+            } else {
+                throw e
+            }
+        }
         output.write(ciphertext)
     }
 
@@ -123,12 +225,57 @@ internal class ServerCredentialsEncryptedSerializer(
     }
 }
 
+internal class OidcPkceSessionEncryptedSerializer(
+    private val aeadProvider: AeadProvider,
+    private val json: Json,
+) : Serializer<OidcPkceSession?> {
+    override val defaultValue: OidcPkceSession? = null
+
+    override suspend fun readFrom(input: InputStream): OidcPkceSession? {
+        val ciphertext = input.readBytes()
+        if (ciphertext.isEmpty()) return null
+        return try {
+            val plaintext = aeadProvider.getAead().decrypt(ciphertext, AAD)
+            if (plaintext.isEmpty()) {
+                null
+            } else {
+                json.decodeFromString(OidcPkceSession.serializer(), plaintext.decodeToString())
+            }
+        } catch (e: GeneralSecurityException) {
+            throw CorruptionException("Failed to decrypt pending OIDC PKCE session", e)
+        } catch (e: SerializationException) {
+            throw CorruptionException("Corrupted pending OIDC PKCE session payload", e)
+        } catch (e: IllegalArgumentException) {
+            throw CorruptionException("Invalid pending OIDC PKCE session payload", e)
+        }
+    }
+
+    override suspend fun writeTo(t: OidcPkceSession?, output: OutputStream) {
+        if (t == null) return
+        val plaintext = json.encodeToString(OidcPkceSession.serializer(), t).encodeToByteArray()
+        val ciphertext = try {
+            aeadProvider.getAead().encrypt(plaintext, AAD)
+        } catch (e: GeneralSecurityException) {
+            if (aeadProvider is SelfHealingAeadProvider) {
+                aeadProvider.recoverFromKeystoreCorruption(e).encrypt(plaintext, AAD)
+            } else {
+                throw e
+            }
+        }
+        output.write(ciphertext)
+    }
+
+    companion object {
+        val AAD: ByteArray = "fdbase:vault:v1:oidc_pkce_session".encodeToByteArray()
+    }
+}
+
 /**
  * Per-server encrypted credential vault backed by Jetpack DataStore and Google Tink AEAD.
  *
  * Each `serverId` is stored in an isolated file and authenticated with associated data
  * `"fdbase:vault:v1:$serverId"`. Corrupted ciphertext or invalidated Keystore keysets
- * are safely wiped so the app never enters a crash loop.
+ * are safely self-healed so the app never enters a crash loop or bricks future saves.
  */
 class TinkCredentialVault(
     private val vaultDirectory: File,
@@ -149,6 +296,7 @@ class TinkCredentialVault(
 
     private val mutex = Mutex()
     private val stores = mutableMapOf<String, DataStore<ServerCredentials?>>()
+    private var oidcSessionStore: DataStore<OidcPkceSession?>? = null
 
     override suspend fun saveCredentials(serverId: String, credentials: ServerCredentials) {
         val normalizedId = requireServerId(serverId)
@@ -214,6 +362,53 @@ class TinkCredentialVault(
         }
     }
 
+    /**
+     * Persists an in-flight [OidcPkceSession] encrypted in Tink DataStore so process death
+     * while the user authenticates in Chrome Custom Tabs does not lose `code_verifier` or `origin`.
+     */
+    suspend fun savePendingOidcSession(session: OidcPkceSession) {
+        mutex.withLock {
+            getOrCreateOidcSessionStoreLocked().updateData { session }
+        }
+    }
+
+    suspend fun readPendingOidcSession(): OidcPkceSession? =
+        mutex.withLock {
+            val store = getOrCreateOidcSessionStoreLocked()
+            try {
+                store.data.first()
+            } catch (e: GeneralSecurityException) {
+                FdbLogger.w(TAG, "Security error reading pending OIDC session; wiping entry", e)
+                runCatching { store.updateData { null } }
+                null
+            } catch (e: CorruptionException) {
+                FdbLogger.w(TAG, "Corrupted pending OIDC session detected; wiping entry", e)
+                runCatching { store.updateData { null } }
+                null
+            } catch (e: IOException) {
+                FdbLogger.w(TAG, "I/O error reading pending OIDC session; returning null", e)
+                null
+            }
+        }
+
+    suspend fun clearPendingOidcSession() {
+        mutex.withLock {
+            val existing = oidcSessionStore
+            if (existing != null) {
+                runCatching { existing.updateData { null } }
+            } else {
+                withContext(Dispatchers.IO) {
+                    val file = oidcSessionFile()
+                    if (file.exists()) {
+                        file.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun oidcSessionFile(): File = File(vaultDirectory, OIDC_SESSION_FILENAME)
+
     internal fun vaultFileFor(serverId: String): File {
         val normalizedId = requireServerId(serverId)
         val digest = MessageDigest.getInstance("SHA-256")
@@ -258,6 +453,28 @@ class TinkCredentialVault(
         }
     }
 
+    private fun getOrCreateOidcSessionStoreLocked(): DataStore<OidcPkceSession?> {
+        oidcSessionStore?.let { return it }
+        if (!vaultDirectory.exists()) {
+            vaultDirectory.mkdirs()
+        }
+        val targetFile = oidcSessionFile()
+        val created = DataStoreFactory.create(
+            serializer = OidcPkceSessionEncryptedSerializer(
+                aeadProvider = aeadProvider,
+                json = json,
+            ),
+            corruptionHandler = ReplaceFileCorruptionHandler { ex ->
+                FdbLogger.w(TAG, "Pending OIDC session ciphertext corrupted; wiping entry", ex)
+                null
+            },
+            scope = scope,
+            produceFile = { targetFile },
+        )
+        oidcSessionStore = created
+        return created
+    }
+
     private fun getOrCreateStoreLocked(serverId: String): DataStore<ServerCredentials?> {
         stores[serverId]?.let { return it }
         if (!vaultDirectory.exists()) {
@@ -289,6 +506,7 @@ class TinkCredentialVault(
 
     companion object {
         private const val TAG = "TinkCredentialVault"
+        private const val OIDC_SESSION_FILENAME = "vault_oidc_pkce_session.enc"
 
         /**
          * Stored inside `datastore/` so Android 12+ `data_extraction_rules.xml`

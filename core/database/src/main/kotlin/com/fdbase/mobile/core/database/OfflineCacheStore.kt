@@ -45,15 +45,35 @@ interface OfflineCacheStore {
 
     // --- Conversations & Messages ---
     suspend fun cacheConversations(serverId: String, conversations: List<ConversationSummary>)
+    suspend fun replaceConversations(serverId: String, conversations: List<ConversationSummary>) =
+        cacheConversations(serverId, conversations)
+    suspend fun cacheConversations(
+        serverId: String,
+        conversations: List<ConversationSummary>,
+        replaceAll: Boolean,
+    ) {
+        if (replaceAll) replaceConversations(serverId, conversations) else cacheConversations(serverId, conversations)
+    }
     suspend fun readConversations(serverId: String): List<ConversationSummary>
     fun observeConversations(serverId: String): Flow<List<ConversationSummary>>
 
     suspend fun cacheMessages(serverId: String, conversationId: String, messages: List<ChatMessage>)
+    suspend fun upsertMessages(serverId: String, conversationId: String, messages: List<ChatMessage>) =
+        cacheMessages(serverId, conversationId, messages)
     suspend fun readMessages(serverId: String, conversationId: String): List<ChatMessage>
     fun observeMessages(serverId: String, conversationId: String): Flow<List<ChatMessage>>
 
     // --- Approvals ---
     suspend fun cacheApprovals(serverId: String, approvals: List<ApprovalItem>)
+    suspend fun replaceApprovals(serverId: String, approvals: List<ApprovalItem>) =
+        cacheApprovals(serverId, approvals)
+    suspend fun cacheApprovals(
+        serverId: String,
+        approvals: List<ApprovalItem>,
+        replaceAll: Boolean,
+    ) {
+        if (replaceAll) replaceApprovals(serverId, approvals) else cacheApprovals(serverId, approvals)
+    }
     suspend fun readApprovals(serverId: String): List<ApprovalItem>
     fun observeApprovals(serverId: String): Flow<List<ApprovalItem>>
 
@@ -164,6 +184,17 @@ class RoomOfflineCacheStore(
         val entities = with(CacheEntityMappers) {
             conversations.map { it.toEntity(cleanId, now) }
         }
+        if (entities.isNotEmpty()) {
+            conversationCacheDao.upsertAll(entities)
+        }
+    }
+
+    override suspend fun replaceConversations(serverId: String, conversations: List<ConversationSummary>) {
+        val cleanId = requireServerId(serverId)
+        val now = clockEpochMs()
+        val entities = with(CacheEntityMappers) {
+            conversations.map { it.toEntity(cleanId, now) }
+        }
         runInTransaction {
             conversationCacheDao.deleteByServer(cleanId)
             if (entities.isNotEmpty()) {
@@ -200,6 +231,21 @@ class RoomOfflineCacheStore(
         }
     }
 
+    override suspend fun upsertMessages(
+        serverId: String,
+        conversationId: String,
+        messages: List<ChatMessage>,
+    ) {
+        val cleanId = requireServerId(serverId)
+        val now = clockEpochMs()
+        val entities = with(CacheEntityMappers) {
+            messages.map { it.toEntity(cleanId, now) }
+        }
+        if (entities.isNotEmpty()) {
+            messageCacheDao.upsertAll(entities)
+        }
+    }
+
     override suspend fun readMessages(serverId: String, conversationId: String): List<ChatMessage> =
         with(CacheEntityMappers) {
             messageCacheDao.listByConversation(requireServerId(serverId), conversationId)
@@ -212,6 +258,17 @@ class RoomOfflineCacheStore(
         }
 
     override suspend fun cacheApprovals(serverId: String, approvals: List<ApprovalItem>) {
+        val cleanId = requireServerId(serverId)
+        val now = clockEpochMs()
+        val entities = with(CacheEntityMappers) {
+            approvals.map { it.toEntity(cleanId, now) }
+        }
+        if (entities.isNotEmpty()) {
+            approvalCacheDao.upsertAll(entities)
+        }
+    }
+
+    override suspend fun replaceApprovals(serverId: String, approvals: List<ApprovalItem>) {
         val cleanId = requireServerId(serverId)
         val now = clockEpochMs()
         val entities = with(CacheEntityMappers) {

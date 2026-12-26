@@ -8,6 +8,10 @@ import java.util.UUID
 /**
  * Atomic file-backed diagnostics preferences & pending crash store (strictly obeys
  * TONE-ANDROID-007 by avoiding `SharedPreferences` outside `:core:security`).
+ *
+ * First-install defaults are strictly privacy-first (3B dual-channel default-OFF):
+ * `crashReportingEnabled = false`, `telemetryEnabled = false`, `consentConfirmed = false`,
+ * `route = DiagnosticsRoute.WORKSPACE_SERVER`.
  */
 class DiagnosticsPreferences(
     private val baseDir: File,
@@ -44,10 +48,12 @@ class DiagnosticsPreferences(
 
         val initial = DiagnosticsPreferencesSnapshot(
             installId = uuidGenerator(),
-            crashReportingEnabled = true,
-            telemetryEnabled = true,
+            crashReportingEnabled = false,
+            telemetryEnabled = false,
             ingestBaseUrl = DiagnosticsPreferencesSnapshot.DEFAULT_INGEST_BASE_URL,
             lastTelemetrySentAtEpochMs = null,
+            consentConfirmed = false,
+            route = DiagnosticsRoute.WORKSPACE_SERVER,
         )
         persistLocked(initial)
         cached = initial
@@ -55,14 +61,20 @@ class DiagnosticsPreferences(
     }
 
     fun setCrashReportingEnabled(enabled: Boolean): DiagnosticsPreferencesSnapshot = synchronized(lock) {
-        val updated = load().copy(crashReportingEnabled = enabled)
+        val updated = load().copy(
+            crashReportingEnabled = enabled,
+            consentConfirmed = true,
+        )
         persistLocked(updated)
         cached = updated
         updated
     }
 
     fun setTelemetryEnabled(enabled: Boolean): DiagnosticsPreferencesSnapshot = synchronized(lock) {
-        val updated = load().copy(telemetryEnabled = enabled)
+        val updated = load().copy(
+            telemetryEnabled = enabled,
+            consentConfirmed = true,
+        )
         persistLocked(updated)
         cached = updated
         updated
@@ -72,7 +84,15 @@ class DiagnosticsPreferences(
         val updated = load().copy(
             crashReportingEnabled = enabled,
             telemetryEnabled = enabled,
+            consentConfirmed = true,
         )
+        persistLocked(updated)
+        cached = updated
+        updated
+    }
+
+    fun setRoute(route: DiagnosticsRoute): DiagnosticsPreferencesSnapshot = synchronized(lock) {
+        val updated = load().copy(route = route)
         persistLocked(updated)
         cached = updated
         updated
@@ -98,7 +118,7 @@ class DiagnosticsPreferences(
 
     fun shouldSendTelemetryNow(): Boolean = synchronized(lock) {
         val prefs = load()
-        if (!prefs.telemetryEnabled) return false
+        if (!prefs.consentConfirmed || !prefs.telemetryEnabled) return false
         val lastSent = prefs.lastTelemetrySentAtEpochMs ?: return true
         (clockEpochMs() - lastSent) >= TELEMETRY_THROTTLE_INTERVAL_MS
     }

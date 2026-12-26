@@ -202,7 +202,13 @@ class CoreModelSerializationTest {
             FdbRoute.Spaces,
             FdbRoute.SpaceDetail(slug = "sales"),
             FdbRoute.Settings,
+            FdbRoute.VoiceCapture,
             FdbRoute.PairConfirm(origin = "https://fdbase.example.com", code = "PAIR123"),
+            FdbRoute.AuthCallback(
+                rawUri = "fdb://auth-callback?origin=https%3A%2F%2Ffdbase.example.com&code=abc+123",
+                code = "abc+123",
+                origin = "https://fdbase.example.com",
+            ),
         )
 
         for (route in routes) {
@@ -216,10 +222,10 @@ class CoreModelSerializationTest {
         assertTrue(pairRoute.toString().contains("[REDACTED]"))
 
         val parsedPair = FdbDeepLinkParser.parse(
-            "fdb://pair?origin=https%3A%2F%2Ffdbase.example.com&code=PAIR123",
+            "fdb://pair?origin=https%3A%2F%2Ffdbase.example.com&code=PAIR+123%2B456",
         )
         assertEquals(
-            FdbRoute.PairConfirm(origin = "https://fdbase.example.com", code = "PAIR123"),
+            FdbRoute.PairConfirm(origin = "https://fdbase.example.com", code = "PAIR+123+456"),
             parsedPair,
         )
         assertEquals(
@@ -230,6 +236,35 @@ class CoreModelSerializationTest {
             FdbRoute.SpaceDetail("sales"),
             FdbDeepLinkParser.parse("fdb://spaces/sales"),
         )
+        assertEquals(
+            FdbRoute.VoiceCapture,
+            FdbDeepLinkParser.parse("fdb://voice"),
+        )
+
+        // Upstream fdb://auth-callback and legacy fdb://auth/callback preserve literal '+' via RFC 3986
+        val authCb = FdbDeepLinkParser.parse(
+            "fdb://auth-callback?origin=https%3A%2F%2Ffdbase.example.com&code=tok+plus%2Bsign",
+        ) as? FdbRoute.AuthCallback
+        assertNotNull(authCb)
+        assertEquals("https://fdbase.example.com", authCb?.origin)
+        assertEquals("tok+plus+sign", authCb?.code)
+        assertFalse(authCb.toString().contains("tok+plus+sign"))
+
+        val legacyAuthCb = FdbDeepLinkParser.parse(
+            "fdb://auth/callback?code=legacy+code&state=st_1",
+        ) as? FdbRoute.AuthCallback
+        assertNotNull(legacyAuthCb)
+        assertEquals("legacy+code", legacyAuthCb?.code)
+        assertEquals("st_1", legacyAuthCb?.state)
+
+        // Path traversal (raw, percent-encoded, double-encoded) MUST be rejected fail-closed
+        assertNull(FdbDeepLinkParser.parse("fdb://spaces/.."))
+        assertNull(FdbDeepLinkParser.parse("fdb://spaces/."))
+        assertNull(FdbDeepLinkParser.parse("fdb://spaces/../admin"))
+        assertNull(FdbDeepLinkParser.parse("fdb://chat/%2e%2e"))
+        assertNull(FdbDeepLinkParser.parse("fdb://approvals/%252e%252e"))
+        assertNull(FdbDeepLinkParser.parse("fdb://ext/ext-pm/.."))
+        assertNull(FdbDeepLinkParser.parse("fdb://auth/callback/.."))
 
         // Crafted malformed percent-encoding MUST return null instead of crashing exported MainActivity
         assertNull(FdbDeepLinkParser.parse("fdb://pair?origin=%ZZ&code=123"))

@@ -13,6 +13,7 @@ import com.fdbase.mobile.core.common.HumanErrorPresenter
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,8 +23,17 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * Pure-native OkHttp L2 Wire v1 diagnostics, feedback, and 24h-throttled telemetry client
- * with hard offline circuit-breaker (`ADR-0009`).
+ * Pure-native OkHttp dual-channel (3B) diagnostics, feedback, and 24h-throttled telemetry client
+ * with default-OFF consent gating and hard offline circuit-breaker (`ADR-0009`).
+ *
+ * Channel rules:
+ * - [DiagnosticsRoute.WORKSPACE_SERVER] (default): Submits crashes and feedback strictly to the
+ *   authenticated workspace server (`/api/v1/ops/crashes`, `/api/v1/ops/feedback`) via its
+ *   SPKI-pinned [OkHttpClient] & auth headers. Never leaks to public cloud.
+ * - [DiagnosticsRoute.PUBLIC_CLOUD]: Used ONLY when explicitly selected by the user; submits to
+ *   `ingestBaseUrl` (`/v1/crashes`, `/v1/feedback`, `/v1/telemetry`).
+ * - Before `consentConfirmed && enabled`, background [sendTelemetryIfDue] and [flushPendingCrashes]
+ *   are strict no-ops emitting zero network packets.
  */
 class DiagnosticsClient(
     private val preferences: DiagnosticsPreferences,
@@ -33,6 +43,7 @@ class DiagnosticsClient(
     private val appVersion: String = "0.1.0",
     private val osVersion: String = "Android",
     private val nowIsoProvider: () -> String = { Instant.now().toString() },
+    private val workspaceServerProvider: () -> DiagnosticsWorkspaceServerConfig? = { null },
 ) : DiagnosticsService {
 
     private val json = Json {
@@ -53,6 +64,9 @@ class DiagnosticsClient(
     override suspend fun setOnboardingConsent(enabled: Boolean): DiagnosticsPreferencesSnapshot =
         withContext(dispatchers.io) { preferences.setOnboardingConsent(enabled) }
 
+    override suspend fun setRoute(route: DiagnosticsRoute): DiagnosticsPreferencesSnapshot =
+        withContext(dispatchers.io) { preferences.setRoute(route) }
+
     override suspend fun resetInstallId(): DiagnosticsPreferencesSnapshot =
         withContext(dispatchers.io) { preferences.resetInstallId() }
 
@@ -63,6 +77,23 @@ class DiagnosticsClient(
         withContext(dispatchers.io) { preferences.removePendingCrash(id) }
     }
 
+    override suspend fun flushPendingCrashes(): Int =
+        withContext(dispatchers.io) {
+            if (!isOnlineProvider()) return@withContext 0
+            val prefs = preferences.load()
+            if (!prefs.consentConfirmed || !prefs.crashReportingEnabled) {
+                return@withContext 0
+            }
+            var flushed = 0
+            for (report in preferences.listPendingCrashes()) {
+                val res = sendPendingCrash(report.id, userNote = null)
+                if (res is AppResult.Success) {
+                    flushed++
+                }
+            }
+            flushed
+        }
+
     override suspend fun sendPendingCrash(id: String, userNote: String?): AppResult<Unit> =
         withContext(dispatchers.io) {
             if (!isOnlineProvider()) {
@@ -72,30 +103,63 @@ class DiagnosticsClient(
             val prefs = preferences.load()
             val cleanedNote = userNote?.trim()?.takeIf { it.isNotEmpty() }?.let(DiagnosticsRedactor::redact)
 
-            val wirePayload = DiagnosticsWireCrashPayload(
-                installId = prefs.installId,
-                reportId = report.id,
-                platform = report.platform,
-                appVersion = report.appVersion,
-                osVersion = report.osVersion,
-                kind = report.kind,
-                occurredAt = report.occurredAtIso8601,
-                summary = DiagnosticsRedactor.redact(report.summary),
-                payloadJson = DiagnosticsRedactor.redact(report.redactedPayloadJson),
-                userNote = cleanedNote,
-            )
+            val result = when (prefs.route) {
+                DiagnosticsRoute.WORKSPACE_SERVER -> {
+                    val server = workspaceServerProvider()
+                        ?: return@withContext AppResult.Failure(workspaceServerUnavailableError())
+                    val workspacePayload = WorkspaceCrashReportInput(
+                        crashId = report.id,
+                        client = "android",
+                        appVersion = report.appVersion,
+                        os = "android",
+                        osVersion = DiagnosticsRedactor.redact(report.osVersion),
+                        fatal = true,
+                        source = DiagnosticsRedactor.redact(report.kind),
+                        error = WorkspaceCrashErrorDetail(
+                            type = DiagnosticsRedactor.redact(report.kind),
+                            message = DiagnosticsRedactor.redact(report.summary),
+                        ),
+                        userNote = cleanedNote,
+                        triggeredBy = "user",
+                    )
+                    val authHeaders = runCatching { server.authHeadersProvider() }.getOrDefault(emptyMap())
+                    val request = buildWorkspaceRequest(
+                        baseUrl = server.baseUrl,
+                        path = WORKSPACE_CRASHES_PATH,
+                        payloadJson = json.encodeToString(workspacePayload),
+                        authHeaders = authHeaders,
+                    )
+                    executeRequest(server.httpClient, request)
+                }
 
-            val request = buildWireRequest(
-                baseUrl = prefs.ingestBaseUrl,
-                path = "/v1/crashes",
-                payloadJson = json.encodeToString(wirePayload),
-            )
-            when (val res = executeRequest(request)) {
+                DiagnosticsRoute.PUBLIC_CLOUD -> {
+                    val wirePayload = DiagnosticsWireCrashPayload(
+                        installId = prefs.installId,
+                        reportId = report.id,
+                        platform = report.platform,
+                        appVersion = report.appVersion,
+                        osVersion = DiagnosticsRedactor.redact(report.osVersion),
+                        kind = DiagnosticsRedactor.redact(report.kind),
+                        occurredAt = report.occurredAtIso8601,
+                        summary = DiagnosticsRedactor.redact(report.summary),
+                        payloadJson = DiagnosticsRedactor.redact(report.redactedPayloadJson),
+                        userNote = cleanedNote,
+                    )
+                    val request = buildWireRequest(
+                        baseUrl = prefs.ingestBaseUrl,
+                        path = CLOUD_CRASHES_PATH,
+                        payloadJson = json.encodeToString(wirePayload),
+                    )
+                    executeRequest(httpClient, request)
+                }
+            }
+
+            when (result) {
                 is AppResult.Success -> {
                     preferences.removePendingCrash(id)
                     AppResult.Success(Unit)
                 }
-                is AppResult.Failure -> res
+                is AppResult.Failure -> result
             }
         }
 
@@ -117,44 +181,89 @@ class DiagnosticsClient(
             }
 
             val prefs = preferences.load()
-            val wirePayload = DiagnosticsWireFeedbackPayload(
-                installId = prefs.installId,
-                platform = "android",
-                appVersion = appVersion,
-                osVersion = DiagnosticsRedactor.redact(osVersion),
-                category = submission.category.wireValue,
-                description = DiagnosticsRedactor.redact(trimmedDesc),
-                contact = submission.contact?.trim()?.takeIf { it.isNotEmpty() }?.let(DiagnosticsRedactor::redact),
-                diagnosticsSummary = if (submission.includeDiagnostics) {
-                    submission.diagnosticsSummary?.trim()?.takeIf { it.isNotEmpty() }?.let(DiagnosticsRedactor::redact)
-                } else {
-                    null
-                },
-            )
+            val redactedDesc = DiagnosticsRedactor.redact(trimmedDesc)
+            val redactedContact = submission.contact?.trim()?.takeIf { it.isNotEmpty() }?.let(DiagnosticsRedactor::redact)
+            val redactedDiag = if (submission.includeDiagnostics) {
+                submission.diagnosticsSummary?.trim()?.takeIf { it.isNotEmpty() }?.let(DiagnosticsRedactor::redact)
+            } else {
+                null
+            }
 
-            val request = buildWireRequest(
-                baseUrl = prefs.ingestBaseUrl,
-                path = "/v1/feedback",
-                payloadJson = json.encodeToString(wirePayload),
-            )
-            when (val res = executeRequest(request)) {
-                is AppResult.Success -> {
-                    val receipt = runCatching {
-                        json.decodeFromString<FeedbackTicketReceipt>(res.value)
-                    }.getOrNull()?.takeIf { it.ticketCode.isNotBlank() }
-                        ?: FeedbackTicketReceipt(ticketCode = "FDB-${UUID.randomUUID().toString().take(8).uppercase()}")
-                    AppResult.Success(receipt)
+            val result = when (prefs.route) {
+                DiagnosticsRoute.WORKSPACE_SERVER -> {
+                    val server = workspaceServerProvider()
+                        ?: return@withContext AppResult.Failure(workspaceServerUnavailableError())
+                    val descriptionWithDiag = if (redactedDiag != null) {
+                        "$redactedDesc\n\n[Diagnostics]\n$redactedDiag"
+                    } else {
+                        redactedDesc
+                    }
+                    val workspacePayload = WorkspaceFeedbackInput(
+                        feedbackId = UUID.randomUUID().toString().lowercase(),
+                        client = "android",
+                        category = mapWorkspaceFeedbackCategory(submission.category),
+                        title = submission.category.displayName,
+                        description = descriptionWithDiag,
+                        contact = redactedContact,
+                        appVersion = appVersion,
+                        os = "android",
+                        includeDiagnostics = submission.includeDiagnostics,
+                    )
+                    val authHeaders = runCatching { server.authHeadersProvider() }.getOrDefault(emptyMap())
+                    val request = buildWorkspaceRequest(
+                        baseUrl = server.baseUrl,
+                        path = WORKSPACE_FEEDBACK_PATH,
+                        payloadJson = json.encodeToString(workspacePayload),
+                        authHeaders = authHeaders,
+                    )
+                    executeRequest(server.httpClient, request)
                 }
-                is AppResult.Failure -> res
+
+                DiagnosticsRoute.PUBLIC_CLOUD -> {
+                    val wirePayload = DiagnosticsWireFeedbackPayload(
+                        installId = prefs.installId,
+                        platform = "android",
+                        appVersion = appVersion,
+                        osVersion = DiagnosticsRedactor.redact(osVersion),
+                        category = submission.category.wireValue,
+                        description = redactedDesc,
+                        contact = redactedContact,
+                        diagnosticsSummary = redactedDiag,
+                    )
+                    val request = buildWireRequest(
+                        baseUrl = prefs.ingestBaseUrl,
+                        path = CLOUD_FEEDBACK_PATH,
+                        payloadJson = json.encodeToString(wirePayload),
+                    )
+                    executeRequest(httpClient, request)
+                }
+            }
+
+            when (result) {
+                is AppResult.Success -> {
+                    // Never fabricate a fake FDB-XXXX ticket code if server omits ticket_code
+                    val parsed = runCatching {
+                        json.decodeFromString<FeedbackTicketReceipt>(result.value)
+                    }.getOrNull()
+                    val cleanTicket = parsed?.ticketCode?.trim()?.takeIf { it.isNotEmpty() }
+                    AppResult.Success(
+                        FeedbackTicketReceipt(
+                            ticketCode = cleanTicket,
+                            receivedAt = parsed?.receivedAt,
+                        ),
+                    )
+                }
+                is AppResult.Failure -> result
             }
         }
 
     override suspend fun sendTelemetryIfDue(appVersion: String, osVersion: String): Boolean =
         withContext(dispatchers.io) {
             if (!isOnlineProvider()) return@withContext false
-            if (!preferences.shouldSendTelemetryNow()) return@withContext false
             val prefs = preferences.load()
-            if (!prefs.telemetryEnabled) return@withContext false
+            if (!prefs.consentConfirmed || !prefs.telemetryEnabled) return@withContext false
+            if (prefs.route != DiagnosticsRoute.PUBLIC_CLOUD) return@withContext false
+            if (!preferences.shouldSendTelemetryNow()) return@withContext false
 
             val wirePayload = DiagnosticsWireTelemetryPayload(
                 installId = prefs.installId,
@@ -165,10 +274,10 @@ class DiagnosticsClient(
             )
             val request = buildWireRequest(
                 baseUrl = prefs.ingestBaseUrl,
-                path = "/v1/telemetry",
+                path = CLOUD_TELEMETRY_PATH,
                 payloadJson = json.encodeToString(wirePayload),
             )
-            when (executeRequest(request)) {
+            when (executeRequest(httpClient, request)) {
                 is AppResult.Success -> {
                     preferences.markTelemetrySent()
                     true
@@ -176,6 +285,9 @@ class DiagnosticsClient(
                 is AppResult.Failure -> false
             }
         }
+
+    suspend fun sendTelemetry(appVersion: String = this.appVersion, osVersion: String = this.osVersion): Boolean =
+        sendTelemetryIfDue(appVersion = appVersion, osVersion = osVersion)
 
     fun buildWireRequest(
         baseUrl: String,
@@ -191,8 +303,40 @@ class DiagnosticsClient(
             .build()
     }
 
-    private fun executeRequest(request: Request): AppResult<String> = runCatching {
-        httpClient.newCall(request).execute().use { response ->
+    private fun buildWorkspaceRequest(
+        baseUrl: String,
+        path: String,
+        payloadJson: String,
+        authHeaders: Map<String, String>,
+    ): Request {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        val builder = Request.Builder()
+            .url("$cleanBase$path")
+            .header("Accept", "application/json, application/problem+json")
+            .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+        cleanBase.toHttpUrlOrNull()?.let { parsed ->
+            val defaultPort = (parsed.scheme == "https" && parsed.port == 443) ||
+                (parsed.scheme == "http" && parsed.port == 80)
+            val origin = if (defaultPort) "${parsed.scheme}://${parsed.host}" else "${parsed.scheme}://${parsed.host}:${parsed.port}"
+            builder.header("Origin", origin)
+        }
+        for ((k, v) in authHeaders) {
+            if (k.isNotBlank() && v.isNotBlank()) {
+                builder.header(k, v)
+            }
+        }
+        return builder.build()
+    }
+
+    private fun mapWorkspaceFeedbackCategory(category: FeedbackCategory): String = when (category) {
+        FeedbackCategory.BUG -> "bug"
+        FeedbackCategory.FEATURE -> "feature"
+        FeedbackCategory.PERFORMANCE -> "ux"
+        FeedbackCategory.OTHER -> "help"
+    }
+
+    private fun executeRequest(client: OkHttpClient, request: Request): AppResult<String> = runCatching {
+        client.newCall(request).execute().use { response ->
             val bodyStr = response.body.string()
             if (response.isSuccessful) {
                 AppResult.Success(bodyStr)
@@ -211,7 +355,20 @@ class DiagnosticsClient(
         diagnostic = "offline_circuit_breaker",
     )
 
+    private fun workspaceServerUnavailableError(): HumanError = HumanError(
+        title = "未连接到工作区服务器",
+        message = "当前诊断上报已限定为企业工作区通道，请先登录工作区服务器或在设置中切换上报通道。",
+        recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+        diagnostic = "workspace_server_not_configured",
+    )
+
     companion object {
+        const val WORKSPACE_CRASHES_PATH = "/api/v1/ops/crashes"
+        const val WORKSPACE_FEEDBACK_PATH = "/api/v1/ops/feedback"
+        const val CLOUD_CRASHES_PATH = "/v1/crashes"
+        const val CLOUD_FEEDBACK_PATH = "/v1/feedback"
+        const val CLOUD_TELEMETRY_PATH = "/v1/telemetry"
+
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()

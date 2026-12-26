@@ -52,7 +52,7 @@ class FDBCrashHandler(
     override fun uncaughtException(thread: Thread, throwable: Throwable) {
         runCatching {
             val prefs = preferences.load()
-            if (prefs.crashReportingEnabled) {
+            if (prefs.consentConfirmed && prefs.crashReportingEnabled) {
                 captureThrowable(thread.name, throwable)
             }
         }
@@ -90,7 +90,7 @@ class FDBCrashHandler(
     fun collectHistoricalProcessExits(context: Context): List<PendingCrashReport> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
         val prefs = preferences.load()
-        if (!prefs.crashReportingEnabled) return emptyList()
+        if (!prefs.consentConfirmed || !prefs.crashReportingEnabled) return emptyList()
 
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             ?: return emptyList()

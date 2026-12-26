@@ -7,8 +7,10 @@ import com.fdbase.mobile.core.model.WorkspaceCapabilityDiscovery
 import com.fdbase.mobile.core.security.CredentialVault
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -34,6 +36,7 @@ import okhttp3.Request
 import java.io.BufferedReader
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.pow
@@ -101,6 +104,7 @@ class FdbSseClient(
     private val backgroundGracePeriodMs: Long = DEFAULT_BACKGROUND_GRACE_MS,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val json: Json = FdbNetworkJson.instance,
+    private val readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS,
 ) {
     constructor(
         baseHttpClient: OkHttpClient,
@@ -110,6 +114,7 @@ class FdbSseClient(
         backoff: SseReconnectBackoff = FullJitterExponentialBackoff(),
         backgroundGracePeriodMs: Long = DEFAULT_BACKGROUND_GRACE_MS,
         json: Json = FdbNetworkJson.instance,
+        readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS,
     ) : this(
         baseHttpClient = baseHttpClient,
         credentialVault = credentialVault,
@@ -118,9 +123,10 @@ class FdbSseClient(
         backgroundGracePeriodMs = backgroundGracePeriodMs,
         ioDispatcher = dispatchers.io,
         json = json,
+        readTimeoutMs = readTimeoutMs,
     )
     private val sseHttpClient: OkHttpClient = baseHttpClient.newBuilder()
-        .readTimeout(0L, TimeUnit.MILLISECONDS)
+        .readTimeout(readTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -187,9 +193,18 @@ class FdbSseClient(
             }
 
             val activeCallRef = AtomicReference<Call?>(null)
+            val attemptCancelled = AtomicBoolean(false)
             var suspendedForBackground = false
 
             val outcome = coroutineScope {
+                val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        attemptCancelled.set(true)
+                        activeCallRef.getAndSet(null)?.cancel()
+                    }
+                }
                 val bgWatcher = launch {
                     while (isActive) {
                         foregroundState.isForeground.filter { !it }.first()
@@ -212,6 +227,7 @@ class FdbSseClient(
                             lastSeq = lastSeq,
                             terminateOnNotFound = terminateOnNotFound,
                             activeCallRef = activeCallRef,
+                            attemptCancelled = attemptCancelled,
                             onHeaderLastEventId = { headerId ->
                                 val parsed = headerId.toLongOrNull()
                                 val currentParsed = lastEventId?.toLongOrNull()
@@ -243,6 +259,7 @@ class FdbSseClient(
                     }
                 } finally {
                     bgWatcher.cancel()
+                    cancelWatcher.cancel()
                     activeCallRef.getAndSet(null)?.cancel()
                 }
             }
@@ -300,6 +317,7 @@ class FdbSseClient(
         lastSeq: Long?,
         terminateOnNotFound: Boolean,
         activeCallRef: AtomicReference<Call?>,
+        attemptCancelled: AtomicBoolean,
         onHeaderLastEventId: (String) -> Unit,
         onFrame: suspend (SseFrame) -> Unit,
     ): StreamAttemptOutcome {
@@ -343,6 +361,11 @@ class FdbSseClient(
 
         val call = sseHttpClient.newCall(reqBuilder.build())
         activeCallRef.set(call)
+        if (attemptCancelled.get() || !currentCoroutineContext().isActive) {
+            activeCallRef.compareAndSet(call, null)
+            call.cancel()
+            throw CancellationException("SSE stream cancelled before connect")
+        }
 
         return try {
             call.execute().use { response ->
@@ -368,10 +391,16 @@ class FdbSseClient(
                 }
             }
         } catch (ce: CancellationException) {
+            call.cancel()
             throw ce
         } catch (io: IOException) {
+            if (attemptCancelled.get() || !currentCoroutineContext().isActive) {
+                throw CancellationException("SSE stream cancelled", io)
+            }
             FdbLogger.d(TAG, "SSE stream disconnected; will evaluate reconnect")
             StreamAttemptOutcome.Disconnected(io.message)
+        } finally {
+            activeCallRef.compareAndSet(call, null)
         }
     }
 
@@ -434,23 +463,8 @@ class FdbSseClient(
             }
         }
 
-        // Flush trailing frame if stream closed right after data without trailing blank line
-        if (dataLines.isNotEmpty()) {
-            val data = dataLines.joinToString("\n")
-            val seq = eventId?.toLongOrNull() ?: extractSeqFromData(data)
-            val frame = SseFrame(
-                id = eventId,
-                event = eventName,
-                data = data,
-                retryMs = retryMs,
-                seq = seq,
-            )
-            val shouldContinue = onEmitAndContinue(frame)
-            if (!shouldContinue) {
-                return StreamAttemptOutcome.TerminalEvent
-            }
-        }
-
+        // Per WHATWG SSE spec, incomplete frames at EOF without a terminating blank line
+        // MUST be discarded so truncated payloads are never emitted and after_seq is not corrupted.
         return StreamAttemptOutcome.Disconnected("EOF")
     }
 
@@ -466,6 +480,7 @@ class FdbSseClient(
         private const val TAG = "FdbSseClient"
         const val DEFAULT_EVENT_TYPE = "message"
         const val DEFAULT_BACKGROUND_GRACE_MS = 15_000L
+        const val DEFAULT_READ_TIMEOUT_MS = 60_000L
         const val MAX_PLUGIN_WAIT_MS = 5_000
         const val EVENT_AUTH_REVOKED = "auth_revoked"
         const val EVENT_SESSION_REVOKED = "session_revoked"

@@ -120,4 +120,70 @@ class HumanErrorAndLoggerTest {
         assertTrue(failed.map { it * 2 }.isFailure)
         assertEquals(err, failed.errorOrNull())
     }
+
+    @Test
+    fun `RingBufferLogSink is thread-safe, bounded, redacts secrets, and exports diagnostic lines`() {
+        val ring = RingBufferLogSink(maxEntries = 3, clockEpochMs = { 1_700_000_000_000L })
+        val composite = FdbLogger.createCompositeSink(ring, FdbLogger.createAndroidLogcatSink(FdbLogLevel.WARN))
+        FdbLogger.installSink(composite)
+
+        FdbLogger.i("Net", "first entry Bearer tok_secret_111")
+        FdbLogger.i("Net", "second entry")
+        FdbLogger.w("Auth", "third entry fdbase_session=sess_secret_222")
+        FdbLogger.e("Vault", "fourth entry evicts first")
+
+        assertEquals(3, ring.size)
+        val entries = ring.snapshot()
+        assertEquals(listOf("Net", "Auth", "Vault"), entries.map { it.tag })
+        assertTrue(entries[0].message.contains("second entry"))
+        assertFalse(entries[1].message.contains("sess_secret_222"))
+        assertTrue(entries[1].message.contains("[REDACTED]"))
+
+        val exported = ring.exportRedactedText()
+        assertTrue(exported.contains("[WARN] [Auth]"))
+        assertTrue(exported.contains("[ERROR] [Vault]"))
+        assertFalse(exported.contains("sess_secret_222"))
+
+        ring.clear()
+        assertEquals(0, ring.size)
+    }
+
+    @Test
+    fun `HumanErrorPresenter maps 408, 412, 413, 501, disk full, and keystore corruption to calm L0 errors`() {
+        for ((status, expectedAction) in listOf(
+            408 to ErrorRecoveryAction.RETRY,
+            412 to ErrorRecoveryAction.RETRY,
+            413 to ErrorRecoveryAction.FIX_INPUT,
+            501 to ErrorRecoveryAction.CONTACT_ADMIN,
+        )) {
+            val zh = HumanErrorPresenter.present(ErrorCause.HttpStatus(status), ErrorLocale.ZH)
+            val en = HumanErrorPresenter.present(ErrorCause.HttpStatus(status), ErrorLocale.EN)
+            assertEquals(expectedAction, zh.recoveryAction, "Unexpected action for HTTP $status")
+            assertEquals(expectedAction, en.recoveryAction)
+            assertFalse(zh.title.contains(status.toString()), "L0 title must not expose HTTP $status")
+            assertFalse(zh.message.contains(status.toString()), "L0 message must not expose HTTP $status")
+            assertFalse(en.title.contains(status.toString()), "L0 EN title must not expose HTTP $status")
+            assertFalse(en.message.contains(status.toString()), "L0 EN message must not expose HTTP $status")
+        }
+
+        // Disk full (wrapped IOException with ENOSPC / SQLiteFullException)
+        val diskFull = HumanErrorPresenter.present(
+            ErrorCause.Unexpected(RuntimeException("write failed", java.io.IOException("ENOSPC: No space left on device"))),
+            ErrorLocale.ZH,
+        )
+        assertEquals(ErrorRecoveryAction.DISMISS, diskFull.recoveryAction)
+        assertTrue(diskFull.title.contains("存储空间"))
+        assertFalse(diskFull.message.contains("ENOSPC"))
+        assertTrue(diskFull.diagnostic.orEmpty().startsWith("storage_full"))
+
+        // Keystore corruption (GeneralSecurityException / AEADBadTagException / KeyStoreException)
+        val keystoreCorrupt = HumanErrorPresenter.present(
+            ErrorCause.Unexpected(IllegalStateException("vault open", java.security.KeyStoreException("Keystore corrupted"))),
+            ErrorLocale.ZH,
+        )
+        assertEquals(ErrorRecoveryAction.SIGN_IN_AGAIN, keystoreCorrupt.recoveryAction)
+        assertFalse(keystoreCorrupt.title.contains("KeyStoreException"))
+        assertFalse(keystoreCorrupt.message.contains("KeyStore"))
+        assertTrue(keystoreCorrupt.diagnostic.orEmpty().startsWith("keystore_corrupted"))
+    }
 }

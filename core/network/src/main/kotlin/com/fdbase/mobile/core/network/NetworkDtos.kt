@@ -159,6 +159,7 @@ data class SpaceFileContent(
     val etag: String? = null,
     @SerialName("updated_at")
     val updatedAt: String? = null,
+    val truncated: Boolean = false,
 )
 
 @Serializable

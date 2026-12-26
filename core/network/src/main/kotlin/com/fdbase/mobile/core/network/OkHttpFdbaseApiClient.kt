@@ -3,7 +3,9 @@ package com.fdbase.mobile.core.network
 import com.fdbase.mobile.core.common.AppDispatchers
 import com.fdbase.mobile.core.common.AppResult
 import com.fdbase.mobile.core.common.ErrorLocale
+import com.fdbase.mobile.core.common.ErrorRecoveryAction
 import com.fdbase.mobile.core.common.FdbLogger
+import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalItem
 import com.fdbase.mobile.core.model.ApprovalRiskLevel
@@ -252,14 +254,20 @@ class OkHttpFdbaseApiClient(
     override suspend fun revokeAuthSession(
         endpoint: ServerEndpoint,
         sessionId: String,
-    ): AppResult<Boolean> =
-        executeAuthenticated(
+    ): AppResult<Boolean> {
+        val cleanSessionId = try {
+            sanitizePathSegment(sessionId, "session_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid session_id", ex.message)
+        }
+        return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "auth", "sessions", sessionId),
+            pathSegments = listOf("api", "v1", "auth", "sessions", cleanSessionId),
             method = "DELETE",
             preferSessionCookie = true,
             parser = { body, _ -> parseBooleanFlag(body, key = "deleted", default = true) },
         )
+    }
 
     override suspend fun logout(endpoint: ServerEndpoint): AppResult<Boolean> =
         executeAuthenticated(
@@ -339,42 +347,41 @@ class OkHttpFdbaseApiClient(
         endpoint: ServerEndpoint,
         spaceSlug: String,
         path: String?,
-    ): AppResult<List<FileTreeNode>> =
-        executeAuthenticated(
+    ): AppResult<List<FileTreeNode>> {
+        val cleanSlug = try {
+            sanitizePathSegment(spaceSlug, "space_slug")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid space_slug", ex.message)
+        }
+        return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "spaces", spaceSlug, "tree"),
+            pathSegments = listOf("api", "v1", "spaces", cleanSlug, "tree"),
             queryParams = buildMap {
                 if (!path.isNullOrBlank()) put("path", path)
             },
             method = "GET",
             parser = { body, _ -> decodeTreeNodes(body) },
         )
+    }
 
     override suspend fun fetchSpaceFile(
         endpoint: ServerEndpoint,
         spaceSlug: String,
         path: String,
-    ): AppResult<SpaceFileContent> =
-        executeAuthenticated(
+    ): AppResult<SpaceFileContent> {
+        val cleanSlug = try {
+            sanitizePathSegment(spaceSlug, "space_slug")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid space_slug", ex.message)
+        }
+        return executeAuthenticatedBoundedFile(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "spaces", spaceSlug, "file"),
+            pathSegments = listOf("api", "v1", "spaces", cleanSlug, "file"),
             queryParams = mapOf("path" to path),
-            method = "GET",
-            parser = { body, response ->
-                val ct = response.header("Content-Type").orEmpty()
-                if (ct.contains("json", ignoreCase = true) || body.trimStart().startsWith("{")) {
-                    decodeSpaceFileContent(body, requestedPath = path, response = response)
-                } else {
-                    SpaceFileContent(
-                        path = path,
-                        content = body,
-                        mimeType = ct.substringBefore(";").ifBlank { "text/plain" },
-                        sizeBytes = body.toByteArray().size.toLong(),
-                        etag = response.header("ETag"),
-                    )
-                }
-            },
+            requestedPath = path,
+            maxBytes = MAX_SPACE_FILE_BYTES,
         )
+    }
 
     override suspend fun search(
         endpoint: ServerEndpoint,
@@ -663,24 +670,36 @@ class OkHttpFdbaseApiClient(
     override suspend fun fetchApproval(
         endpoint: ServerEndpoint,
         approvalId: String,
-    ): AppResult<ApprovalItem> =
-        executeAuthenticated(
+    ): AppResult<ApprovalItem> {
+        val cleanId = try {
+            sanitizePathSegment(approvalId, "approval_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid approval_id", ex.message)
+        }
+        return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "approvals", approvalId),
+            pathSegments = listOf("api", "v1", "approvals", cleanId),
             method = "GET",
             parser = { body, _ -> decodeApprovalItem(body) },
         )
+    }
 
     override suspend fun fetchApprovalTimeline(
         endpoint: ServerEndpoint,
         approvalId: String,
-    ): AppResult<List<ApprovalTimelineEntry>> =
-        executeAuthenticated(
+    ): AppResult<List<ApprovalTimelineEntry>> {
+        val cleanId = try {
+            sanitizePathSegment(approvalId, "approval_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid approval_id", ex.message)
+        }
+        return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "approvals", approvalId, "timeline"),
+            pathSegments = listOf("api", "v1", "approvals", cleanId, "timeline"),
             method = "GET",
-            parser = { body, _ -> decodeApprovalTimeline(body, fallbackApprovalId = approvalId) },
+            parser = { body, _ -> decodeApprovalTimeline(body, fallbackApprovalId = cleanId) },
         )
+    }
 
     override suspend fun decideApproval(
         endpoint: ServerEndpoint,
@@ -689,11 +708,16 @@ class OkHttpFdbaseApiClient(
         idempotencyKey: String,
     ): AppResult<DecideApprovalResponse> {
         require(idempotencyKey.isNotBlank()) { "Idempotency-Key must not be blank for approval decisions" }
+        val cleanId = try {
+            sanitizePathSegment(approvalId, "approval_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid approval_id", ex.message)
+        }
         // Send Idempotency-Key strictly as an HTTP header (fdbased Huma schema rejects unknown body fields)
         val wireDecision = decision.copy(idempotencyKey = null)
         return executeAuthenticated(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "approvals", approvalId, "decide"),
+            pathSegments = listOf("api", "v1", "approvals", cleanId, "decide"),
             method = "POST",
             bodyJson = json.encodeToString(ApprovalDecision.serializer(), wireDecision),
             extraHeaders = mapOf("Idempotency-Key" to idempotencyKey.trim()),
@@ -1001,6 +1025,199 @@ class OkHttpFdbaseApiClient(
             AppResult.Failure(NetworkErrorMapper.toHumanError(t, errorLocale))
         }
     }
+
+    private suspend fun executeAuthenticatedBoundedFile(
+        endpoint: ServerEndpoint,
+        pathSegments: List<String>,
+        queryParams: Map<String, String>,
+        requestedPath: String,
+        maxBytes: Int,
+    ): AppResult<SpaceFileContent> = withContext(ioDispatcher) {
+        try {
+            val url = buildUrl(endpoint.baseUrl, pathSegments, queryParams)
+            val gate = authGateFor(endpoint.serverId)
+            var attempt = 0
+            while (true) {
+                val generation = gate.generation.get()
+                val request = buildRequest(
+                    url = url,
+                    method = "GET",
+                    bodyJson = null,
+                    endpoint = endpoint,
+                    includeOriginHeader = true,
+                    extraHeaders = emptyMap(),
+                )
+                httpClient.newCall(request).execute().use { response ->
+                    val status = response.code
+                    if (status == 401 && attempt == 0) {
+                        val recovered = gate.handleUnauthorized(generation) {
+                            unauthorizedHandler.onUnauthorized(endpoint.serverId)
+                        }
+                        if (recovered) {
+                            attempt++
+                            continue
+                        }
+                    }
+
+                    val contentType = response.header("Content-Type").orEmpty()
+                    val mimeType = contentType.substringBefore(";").trim().lowercase()
+                    if (!response.isSuccessful) {
+                        val errorBytes = readBoundedBytes(response, MAX_ERROR_BODY_BYTES).bytes
+                        val failure = NetworkErrorMapper.parseHttpFailure(
+                            status = status,
+                            contentType = contentType,
+                            body = errorBytes.toString(Charsets.UTF_8),
+                            json = json,
+                        )
+                        return@withContext AppResult.Failure(NetworkErrorMapper.toHumanError(failure, errorLocale))
+                    }
+
+                    if (isBinaryMimeType(mimeType)) {
+                        return@withContext AppResult.Failure(binaryFileHumanError(mimeType))
+                    }
+
+                    val readResult = readBoundedBytes(response, maxBytes)
+                    if (containsNulByte(readResult.bytes)) {
+                        return@withContext AppResult.Failure(binaryFileHumanError(mimeType.ifBlank { "application/octet-stream" }))
+                    }
+
+                    val text = decodeUtf8Safely(readResult.bytes, wasTruncated = readResult.truncated)
+                    val looksLikeJson = mimeType.contains("json") || text.trimStart().startsWith("{")
+                    if (looksLikeJson) {
+                        if (readResult.truncated) {
+                            return@withContext AppResult.Failure(
+                                NetworkErrorMapper.toHumanError(
+                                    UnexpectedHttpStatusException(413, "space_file_json_exceeds_limit"),
+                                    errorLocale,
+                                ),
+                            )
+                        }
+                        val decoded = decodeSpaceFileContent(text, requestedPath = requestedPath, response = response)
+                        val decodedMime = decoded.mimeType.orEmpty().substringBefore(";").trim().lowercase()
+                        if (isBinaryMimeType(decodedMime) || decoded.content.indexOf('\u0000') >= 0) {
+                            return@withContext AppResult.Failure(binaryFileHumanError(decodedMime.ifBlank { "binary" }))
+                        }
+                        return@withContext AppResult.Success(decoded)
+                    }
+
+                    val declaredSize = response.header("Content-Length")?.toLongOrNull()
+                    return@withContext AppResult.Success(
+                        SpaceFileContent(
+                            path = requestedPath,
+                            content = text,
+                            mimeType = mimeType.ifBlank { "text/plain" },
+                            sizeBytes = declaredSize ?: readResult.bytes.size.toLong(),
+                            etag = response.header("ETag"),
+                            truncated = readResult.truncated,
+                        ),
+                    )
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            AppResult.Failure(NetworkErrorMapper.toHumanError(IllegalStateException("Unreachable"), errorLocale))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppResult.Failure(NetworkErrorMapper.toHumanError(t, errorLocale))
+        }
+    }
+
+    private data class BoundedReadResult(
+        val bytes: ByteArray,
+        val truncated: Boolean,
+    )
+
+    private fun readBoundedBytes(response: Response, maxBytes: Int): BoundedReadResult {
+        val source = response.body.source()
+        val buffer = java.io.ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+        val chunk = ByteArray(8 * 1024)
+        var remaining = maxBytes
+        var truncated = false
+        while (remaining > 0) {
+            val toRead = minOf(chunk.size, remaining)
+            val count = source.read(chunk, 0, toRead)
+            if (count <= 0) break
+            buffer.write(chunk, 0, count)
+            remaining -= count
+        }
+        if (remaining == 0) {
+            // Probe one extra byte to check if payload actually exceeded maxBytes
+            if (source.read(chunk, 0, 1) > 0) {
+                truncated = true
+            }
+        }
+        return BoundedReadResult(bytes = buffer.toByteArray(), truncated = truncated)
+    }
+
+    private fun decodeUtf8Safely(bytes: ByteArray, wasTruncated: Boolean): String {
+        if (!wasTruncated || bytes.isEmpty()) {
+            return bytes.toString(Charsets.UTF_8)
+        }
+        // Trim any trailing incomplete multi-byte UTF-8 sequence caused by byte-boundary truncation
+        var end = bytes.size
+        var continuationCount = 0
+        while (end > 0 && continuationCount < 4) {
+            val b = bytes[end - 1].toInt() and 0xFF
+            if ((b and 0x80) == 0) {
+                break // ASCII byte -> clean boundary
+            }
+            if ((b and 0xC0) == 0x80) {
+                continuationCount++
+                end--
+            } else {
+                // Leading byte of multi-byte char: check if full sequence fit
+                val expectedLen = when {
+                    (b and 0xE0) == 0xC0 -> 2
+                    (b and 0xF0) == 0xE0 -> 3
+                    (b and 0xF8) == 0xF0 -> 4
+                    else -> 1
+                }
+                if (continuationCount + 1 < expectedLen) {
+                    end-- // Drop incomplete leading byte + continuations
+                } else {
+                    end = bytes.size // Sequence was complete
+                }
+                break
+            }
+        }
+        return String(bytes, 0, end.coerceAtLeast(0), Charsets.UTF_8)
+    }
+
+    private fun containsNulByte(bytes: ByteArray): Boolean {
+        val sampleLimit = minOf(bytes.size, BINARY_SNIFF_BYTES)
+        for (i in 0 until sampleLimit) {
+            if (bytes[i] == 0.toByte()) return true
+        }
+        return false
+    }
+
+    private fun isBinaryMimeType(mimeType: String): Boolean {
+        if (mimeType.isEmpty()) return false
+        if (mimeType.startsWith("image/") ||
+            mimeType.startsWith("audio/") ||
+            mimeType.startsWith("video/") ||
+            mimeType.startsWith("font/")
+        ) {
+            return true
+        }
+        return mimeType in BINARY_MIME_TYPES || mimeType.startsWith("application/vnd.")
+    }
+
+    private fun binaryFileHumanError(mimeType: String): HumanError =
+        when (errorLocale) {
+            ErrorLocale.ZH -> HumanError(
+                title = "暂不支持直接预览此文件",
+                message = "该文件为二进制格式，请在桌面端或使用外部应用查看。",
+                recoveryAction = ErrorRecoveryAction.DISMISS,
+                diagnostic = "binary_file_unsupported: $mimeType",
+            )
+            ErrorLocale.EN -> HumanError(
+                title = "File preview unavailable",
+                message = "This file is binary and cannot be previewed as text on mobile.",
+                recoveryAction = ErrorRecoveryAction.DISMISS,
+                diagnostic = "binary_file_unsupported: $mimeType",
+            )
+        }
 
     private suspend fun <T> executeAuthenticated(
         endpoint: ServerEndpoint,
@@ -1758,7 +1975,22 @@ class OkHttpFdbaseApiClient(
         private const val TAG = "OkHttpFdbaseApiClient"
         const val SESSION_COOKIE_NAME = "fdbase_session"
         const val HUB_CHAT_PLUGIN_SLUG = WorkspaceCapabilityDiscovery.HUB_CHAT_PLUGIN_SLUG
+        const val MAX_SPACE_FILE_BYTES = 2 * 1024 * 1024 // 2 MiB streaming cap
+        private const val MAX_ERROR_BODY_BYTES = 64 * 1024
+        private const val BINARY_SNIFF_BYTES = 8 * 1024
         private const val MAX_PATH_SEGMENT_LEN = 128
+        private val BINARY_MIME_TYPES = setOf(
+            "application/octet-stream",
+            "application/pdf",
+            "application/zip",
+            "application/gzip",
+            "application/x-gzip",
+            "application/x-tar",
+            "application/x-7z-compressed",
+            "application/x-rar-compressed",
+            "application/wasm",
+            "application/java-archive",
+        )
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val EXTENSION_SLUG_REGEX = Regex("^[a-z][a-z0-9-]{0,63}$")
         private val ALLOWED_EXTENSION_METHODS = setOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")

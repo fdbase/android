@@ -2,9 +2,14 @@ package com.fdbase.mobile.core.diagnostics
 
 /**
  * Cross-platform deterministic redactor passing all 8 golden vectors in
- * `contracts/diagnostics-redaction-golden.json` (ADR-0009).
+ * `contracts/diagnostics-redaction-golden.json` (ADR-0009), plus hardened rules for
+ * session cookies, desktop/PKCE JSON fields, OAuth callback query codes, and oversized
+ * stack-trace truncation against regex DoS.
  */
 object DiagnosticsRedactor {
+    const val MAX_INPUT_CHARS = 65_536
+    const val TRUNCATED_SUFFIX = "\n...[TRUNCATED]"
+
     private data class Rule(
         val regex: Regex,
         val replacement: String,
@@ -49,6 +54,22 @@ object DiagnosticsRedactor {
             ),
             replacement = "[REDACTED_JWT]",
         ),
+        // 4c. Cookie / Set-Cookie fdbase_session values
+        Rule(
+            regex = Regex(
+                """((?:(?:Set-)?Cookie\s*:\s*[^;\r\n]*?)?\bfdbase_session\s*=\s*)[^;\s,"'&\r\n]+""",
+                setOf(RegexOption.IGNORE_CASE),
+            ),
+            replacement = "$1[REDACTED]",
+        ),
+        // 4d. URL query OAuth / PKCE / session parameters (?code=, &code=, code_verifier=, etc.)
+        Rule(
+            regex = Regex(
+                """([?&](?:code|code_verifier|refresh_token|access_token|desktop_token|session_token)=)[^&#\s"'`<>]+""",
+                setOf(RegexOption.IGNORE_CASE),
+            ),
+            replacement = "$1[REDACTED]",
+        ),
         // 5. API keys (sk-, fdb_, ghp_, github_pat_, gho_, AKIA)
         Rule(
             regex = Regex(
@@ -61,10 +82,10 @@ object DiagnosticsRedactor {
             regex = Regex("""enc:v1:[A-Za-z0-9+/=._:-]+"""),
             replacement = "enc:v1:[REDACTED]",
         ),
-        // 7. JSON secret fields
+        // 7. JSON secret fields (including desktop_token, code_verifier, refresh_token)
         Rule(
             regex = Regex(
-                """("(?:password|passwd|secret|token|access_token|refresh_token|api_key|apikey|authorization|cookie|private_key|client_secret)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")""",
+                """("(?:password|passwd|secret|token|access_token|refresh_token|desktop_token|code_verifier|id_token|session_token|session_cookie|api_key|apikey|authorization|cookie|private_key|client_secret)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")""",
                 setOf(RegexOption.IGNORE_CASE),
             ),
             replacement = "$1[REDACTED]$3",
@@ -83,7 +104,11 @@ object DiagnosticsRedactor {
 
     fun redact(input: String): String {
         if (input.isEmpty()) return input
-        var output = input
+        var output = if (input.length > MAX_INPUT_CHARS) {
+            input.substring(0, MAX_INPUT_CHARS) + TRUNCATED_SUFFIX
+        } else {
+            input
+        }
         for (rule in rules) {
             output = rule.regex.replace(output, rule.replacement)
         }

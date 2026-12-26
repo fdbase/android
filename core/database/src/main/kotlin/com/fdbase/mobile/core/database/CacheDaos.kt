@@ -62,10 +62,10 @@ interface MessageCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(entities: List<MessageCacheEntity>)
 
-    @Query("SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId ORDER BY created_at ASC, id ASC")
+    @Query("SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId ORDER BY seq ASC, created_at ASC, id ASC")
     suspend fun listByConversation(serverId: String, conversationId: String): List<MessageCacheEntity>
 
-    @Query("SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId ORDER BY created_at ASC, id ASC")
+    @Query("SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId ORDER BY seq ASC, created_at ASC, id ASC")
     fun observeByConversation(serverId: String, conversationId: String): Flow<List<MessageCacheEntity>>
 
     @Query("DELETE FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId")

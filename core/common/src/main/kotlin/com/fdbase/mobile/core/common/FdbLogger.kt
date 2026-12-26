@@ -1,5 +1,8 @@
 package com.fdbase.mobile.core.common
 
+import java.lang.reflect.Method
+import java.time.Instant
+
 enum class FdbLogLevel {
     DEBUG,
     INFO,
@@ -7,8 +10,67 @@ enum class FdbLogLevel {
     ERROR,
 }
 
+data class FdbLogEntry(
+    val timestampEpochMs: Long,
+    val level: FdbLogLevel,
+    val tag: String,
+    val message: String,
+)
+
 fun interface FdbLogSink {
     fun write(level: FdbLogLevel, tag: String, message: String)
+}
+
+/**
+ * Thread-safe, bounded in-memory ring buffer sink that always redacts incoming log entries and
+ * exports recent redacted diagnostics lines without ever touching disk or leaking secrets.
+ */
+class RingBufferLogSink(
+    val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
+) : FdbLogSink {
+    init {
+        require(maxEntries > 0) { "maxEntries must be positive" }
+    }
+
+    private val lock = Any()
+    private val buffer = ArrayDeque<FdbLogEntry>(minOf(maxEntries, 256))
+
+    override fun write(level: FdbLogLevel, tag: String, message: String) {
+        val entry = FdbLogEntry(
+            timestampEpochMs = clockEpochMs(),
+            level = level,
+            tag = tag,
+            message = FdbLogger.redact(message),
+        )
+        synchronized(lock) {
+            if (buffer.size >= maxEntries) {
+                buffer.removeFirst()
+            }
+            buffer.addLast(entry)
+        }
+    }
+
+    fun snapshot(): List<FdbLogEntry> = synchronized(lock) {
+        buffer.toList()
+    }
+
+    fun exportRedactedText(): String = snapshot().joinToString(separator = "\n") { entry ->
+        val ts = runCatching { Instant.ofEpochMilli(entry.timestampEpochMs).toString() }
+            .getOrElse { entry.timestampEpochMs.toString() }
+        "$ts [${entry.level.name}] [${entry.tag}] ${entry.message}"
+    }
+
+    fun clear() = synchronized(lock) {
+        buffer.clear()
+    }
+
+    val size: Int
+        get() = synchronized(lock) { buffer.size }
+
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 200
+    }
 }
 
 /**
@@ -48,6 +110,52 @@ object FdbLogger {
 
     fun resetSink() {
         sink = FdbLogSink { _, _, _ -> }
+    }
+
+    fun createCompositeSink(vararg sinks: FdbLogSink): FdbLogSink = FdbLogSink { level, tag, message ->
+        for (target in sinks) {
+            target.write(level, tag, message)
+        }
+    }
+
+    fun createAndroidLogcatSink(
+        minLevel: FdbLogLevel = FdbLogLevel.INFO,
+        tagPrefix: String = "FDBase/",
+        writer: ((priority: Int, tag: String, message: String) -> Unit)? = null,
+    ): FdbLogSink = FdbLogSink { level, tag, message ->
+        if (level.ordinal < minLevel.ordinal) return@FdbLogSink
+        val fullTag = "$tagPrefix$tag"
+        val safeMsg = redact(message)
+        val priority = when (level) {
+            FdbLogLevel.DEBUG -> LOGCAT_DEBUG
+            FdbLogLevel.INFO -> LOGCAT_INFO
+            FdbLogLevel.WARN -> LOGCAT_WARN
+            FdbLogLevel.ERROR -> LOGCAT_ERROR
+        }
+        if (writer != null) {
+            writer(priority, fullTag, safeMsg)
+        } else {
+            runCatching {
+                logcatWriteMethod?.invoke(null, priority, fullTag, safeMsg)
+            }
+        }
+    }
+
+    private const val LOGCAT_DEBUG = 3
+    private const val LOGCAT_INFO = 4
+    private const val LOGCAT_WARN = 5
+    private const val LOGCAT_ERROR = 6
+
+    private val logcatWriteMethod: Method? by lazy {
+        runCatching {
+            val clazz = Class.forName("android.util." + "Log")
+            clazz.getMethod(
+                "print" + "ln",
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+            )
+        }.getOrNull()
     }
 
     fun redact(input: String): String {

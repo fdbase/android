@@ -90,7 +90,7 @@ fun SpacesRoute(
 
     SpacesScreen(
         state = state,
-        onRefresh = viewModel::loadSpaces,
+        onRefresh = viewModel::retryCurrentPane,
         onNavigateUp = { viewModel.navigateUp() },
         onOpenSpace = viewModel::openSpace,
         onOpenTreeNode = viewModel::openTreeNode,

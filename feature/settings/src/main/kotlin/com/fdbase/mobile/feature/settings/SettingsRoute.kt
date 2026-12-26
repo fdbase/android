@@ -11,12 +11,16 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -27,19 +31,23 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.fdbase.mobile.core.diagnostics.DiagnosticsRoute
 import com.fdbase.mobile.core.diagnostics.FeedbackCategory
 import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.ThemeMode
 import com.fdbase.mobile.core.tone.ToneBadge
+import com.fdbase.mobile.core.tone.ToneBottomSheet
 import com.fdbase.mobile.core.tone.ToneButton
 import com.fdbase.mobile.core.tone.ToneButtonVariant
 import com.fdbase.mobile.core.tone.ToneCard
+import com.fdbase.mobile.core.tone.ToneCheckbox
 import com.fdbase.mobile.core.tone.ToneChip
 import com.fdbase.mobile.core.tone.ToneDivider
 import com.fdbase.mobile.core.tone.ToneInlineBanner
 import com.fdbase.mobile.core.tone.ToneL2Disclosure
 import com.fdbase.mobile.core.tone.ToneSemanticTone
 import com.fdbase.mobile.core.tone.ToneSpinner
+import com.fdbase.mobile.core.tone.ToneSwitch
 import com.fdbase.mobile.core.tone.ToneText
 import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
@@ -55,6 +63,7 @@ fun SettingsRoute(
     onAddServerRequested: () -> Unit,
     onCopyDiagnostic: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onSessionExpired: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -68,6 +77,7 @@ fun SettingsRoute(
             viewModel.effects.collect { effect ->
                 when (effect) {
                     SettingsEffect.LoggedOut -> onLoggedOut()
+                    SettingsEffect.SessionExpired -> onSessionExpired()
                     is SettingsEffect.ServerSwitched -> onServerSwitched(effect.server)
                     SettingsEffect.AddServerRequested -> onAddServerRequested()
                     is SettingsEffect.CopyDiagnostic -> onCopyDiagnostic(effect.summary)
@@ -79,6 +89,7 @@ fun SettingsRoute(
     SettingsScreen(
         state = state,
         onSelectThemeMode = viewModel::selectThemeMode,
+        onBiometricConfirmationChanged = viewModel::onBiometricConfirmationChanged,
         onSwitchServer = viewModel::switchServer,
         onAddServer = viewModel::requestAddServer,
         onRevokeSession = viewModel::revokeSession,
@@ -87,13 +98,14 @@ fun SettingsRoute(
         onRefresh = viewModel::load,
         onCrashReportingChanged = viewModel::onCrashReportingChanged,
         onTelemetryChanged = viewModel::onTelemetryChanged,
+        onDiagnosticsRouteSelected = viewModel::onDiagnosticsRouteSelected,
         onResetInstallId = viewModel::resetAnonymousInstallId,
         onFeedbackCategorySelected = viewModel::onFeedbackCategorySelected,
         onFeedbackDescriptionChanged = viewModel::onFeedbackDescriptionChanged,
         onFeedbackContactChanged = viewModel::onFeedbackContactChanged,
         onFeedbackIncludeDiagnosticsChanged = viewModel::onFeedbackIncludeDiagnosticsChanged,
         onSubmitFeedback = viewModel::submitFeedback,
-        onClearError = viewModel::clearError,
+        onErrorAction = viewModel::handleErrorAction,
         modifier = modifier,
     )
 }
@@ -108,24 +120,29 @@ fun SettingsScreen(
     onLogout: () -> Unit,
     onCopyDiagnostic: () -> Unit,
     onRefresh: () -> Unit,
+    onBiometricConfirmationChanged: (Boolean) -> Unit = {},
     onCrashReportingChanged: (Boolean) -> Unit = {},
     onTelemetryChanged: (Boolean) -> Unit = {},
+    onDiagnosticsRouteSelected: (DiagnosticsRoute) -> Unit = {},
     onResetInstallId: () -> Unit = {},
     onFeedbackCategorySelected: (FeedbackCategory) -> Unit = {},
     onFeedbackDescriptionChanged: (String) -> Unit = {},
     onFeedbackContactChanged: (String) -> Unit = {},
     onFeedbackIncludeDiagnosticsChanged: (Boolean) -> Unit = {},
     onSubmitFeedback: () -> Unit = {},
-    onClearError: () -> Unit,
+    onErrorAction: () -> Unit = {},
+    onClearError: () -> Unit = onErrorAction,
     modifier: Modifier = Modifier,
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
+    var showLogoutConfirmSheet by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(colors.bg),
+            .background(colors.bg)
+            .imePadding(),
     ) {
         ToneTopBar(title = "设置")
 
@@ -265,6 +282,26 @@ fun SettingsScreen(
                 }
             }
 
+            // Security & Approval biometric confirmation
+            item(key = "security_section") {
+                ToneCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
+                        ToneText(
+                            text = "安全与审批保护",
+                            color = colors.ink,
+                            style = ToneTheme.typography.lg,
+                        )
+                        SettingsSwitchRow(
+                            title = "审批操作始终验证生物识别",
+                            subtitle = "开启后，所有审批操作均需通过指纹、面容或锁屏密码核验；高风险审批始终强制校验。",
+                            checked = state.requireBiometricConfirmation,
+                            testTagName = "settings_biometric_toggle",
+                            onCheckedChange = onBiometricConfirmationChanged,
+                        )
+                    }
+                }
+            }
+
             // Active sessions list (L0)
             item(key = "sessions_section") {
                 ToneCard(modifier = Modifier.fillMaxWidth()) {
@@ -340,7 +377,6 @@ fun SettingsScreen(
                 }
             }
 
-
             // Help & Feedback (L0 <= 4 fields)
             item(key = "help_feedback_section") {
                 ToneCard(modifier = Modifier.fillMaxWidth()) {
@@ -386,30 +422,14 @@ fun SettingsScreen(
                             singleLine = true,
                             modifier = Modifier.semantics { testTag = "settings_feedback_contact" },
                         )
-                        Row(
+                        ToneCheckbox(
+                            checked = state.feedbackIncludeDiagnostics,
+                            onCheckedChange = onFeedbackIncludeDiagnosticsChanged,
+                            label = "附带脱敏后的版本与诊断信息",
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(minHeight = spacing.minTouchTarget)
-                                .clickable(
-                                    role = Role.Checkbox,
-                                    onClick = {
-                                        onFeedbackIncludeDiagnosticsChanged(!state.feedbackIncludeDiagnostics)
-                                    },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(spacing.space2),
-                        ) {
-                            ToneText(
-                                text = if (state.feedbackIncludeDiagnostics) "☑" else "☐",
-                                color = if (state.feedbackIncludeDiagnostics) colors.primary else colors.inkMuted,
-                                style = ToneTheme.typography.lg,
-                            )
-                            ToneText(
-                                text = "附带脱敏后的版本与诊断信息",
-                                color = colors.inkSecondary,
-                                style = ToneTheme.typography.sm,
-                            )
-                        }
+                                .semantics { testTag = "settings_feedback_include_diag_checkbox" },
+                        )
                         ToneButton(
                             label = "提交反馈",
                             onClick = onSubmitFeedback,
@@ -424,7 +444,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Diagnostics & Telemetry dual toggles + Reset anonymous ID
+            // 3B Dual-Channel Diagnostics & Telemetry (default off, workspace server first)
             item(key = "telemetry_controls_section") {
                 ToneCard(modifier = Modifier.fillMaxWidth()) {
                     Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
@@ -433,21 +453,64 @@ fun SettingsScreen(
                             color = colors.ink,
                             style = ToneTheme.typography.lg,
                         )
-                        TelemetryToggleRow(
+                        ToneText(
+                            text = "默认关闭。开启后可选择仅上报至当前企业工作区服务器，或发送至官方公网诊断端。",
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.xs,
+                        )
+                        SettingsSwitchRow(
                             title = "匿名崩溃报告",
                             subtitle = "异常退出时本地保存脱敏报告，供您确认后发送。",
-                            enabled = state.crashReportingEnabled,
+                            checked = state.crashReportingEnabled,
                             testTagName = "settings_crash_reporting_toggle",
-                            onToggle = { onCrashReportingChanged(!state.crashReportingEnabled) },
+                            onCheckedChange = onCrashReportingChanged,
                         )
                         ToneDivider(subtle = true)
-                        TelemetryToggleRow(
+                        SettingsSwitchRow(
                             title = "基础匿名遥测",
                             subtitle = "每 24 小时最多发送一次匿名版本信息，离线时自动跳过。",
-                            enabled = state.telemetryEnabled,
+                            checked = state.telemetryEnabled,
                             testTagName = "settings_telemetry_toggle",
-                            onToggle = { onTelemetryChanged(!state.telemetryEnabled) },
+                            onCheckedChange = onTelemetryChanged,
                         )
+                        ToneDivider(subtle = true)
+                        Column(verticalArrangement = Arrangement.spacedBy(spacing.space2)) {
+                            ToneText(
+                                text = "诊断上报通道",
+                                color = colors.ink,
+                                style = ToneTheme.typography.sm,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                            ) {
+                                ToneChip(
+                                    label = "当前工作区服务器",
+                                    selected = state.diagnosticsRoute == DiagnosticsRoute.WORKSPACE_SERVER,
+                                    onClick = { onDiagnosticsRouteSelected(DiagnosticsRoute.WORKSPACE_SERVER) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .semantics { testTag = "settings_diag_route_workspace" },
+                                )
+                                ToneChip(
+                                    label = "FDBase 官方公网诊断端",
+                                    selected = state.diagnosticsRoute == DiagnosticsRoute.PUBLIC_CLOUD,
+                                    onClick = { onDiagnosticsRouteSelected(DiagnosticsRoute.PUBLIC_CLOUD) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .semantics { testTag = "settings_diag_route_public" },
+                                )
+                            }
+                            ToneText(
+                                text = if (state.diagnosticsRoute == DiagnosticsRoute.WORKSPACE_SERVER) {
+                                    "当前路由：工作区自有诊断接口（复用工作区证书校验与会话鉴权）"
+                                } else {
+                                    "当前路由：FDBase 官方公网诊断端（仅发送脱敏匿名诊断）"
+                                },
+                                color = colors.inkMuted,
+                                style = ToneTheme.typography.xs,
+                            )
+                        }
                         ToneDivider(subtle = true)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -516,11 +579,11 @@ fun SettingsScreen(
                 }
             }
 
-            // Clean logout button
+            // Logout button triggering secondary confirmation sheet
             item(key = "logout_section") {
                 ToneButton(
                     label = "退出登录",
-                    onClick = onLogout,
+                    onClick = { showLogoutConfirmSheet = true },
                     variant = ToneButtonVariant.Danger,
                     enabled = !state.isLoggingOut,
                     loading = state.isLoggingOut,
@@ -532,6 +595,45 @@ fun SettingsScreen(
 
             item(key = "settings_bottom_spacer") {
                 Spacer(modifier = Modifier.height(spacing.space4))
+            }
+        }
+    }
+
+    ToneBottomSheet(
+        visible = showLogoutConfirmSheet,
+        onDismissRequest = { showLogoutConfirmSheet = false },
+        title = "确认退出当前工作区？",
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
+            ToneText(
+                text = "退出后将清除本机保存的会话凭据、离线缓存与未上传的本地录音草稿，下次使用需重新登录。",
+                color = colors.inkSecondary,
+                style = ToneTheme.typography.base,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+            ) {
+                ToneButton(
+                    label = "取消",
+                    onClick = { showLogoutConfirmSheet = false },
+                    variant = ToneButtonVariant.Secondary,
+                    enabled = !state.isLoggingOut,
+                    modifier = Modifier.weight(1f),
+                )
+                ToneButton(
+                    label = "确认退出",
+                    onClick = {
+                        showLogoutConfirmSheet = false
+                        onLogout()
+                    },
+                    variant = ToneButtonVariant.Danger,
+                    enabled = !state.isLoggingOut,
+                    loading = state.isLoggingOut,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { testTag = "settings_logout_confirm_btn" },
+                )
             }
         }
     }
@@ -560,23 +662,20 @@ private fun DiagnosticRow(
     }
 }
 
-
 @Composable
-private fun TelemetryToggleRow(
+private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
-    enabled: Boolean,
+    checked: Boolean,
     testTagName: String,
-    onToggle: () -> Unit,
+    onCheckedChange: (Boolean) -> Unit,
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = spacing.minTouchTarget)
-            .clickable(role = Role.Switch, onClick = onToggle)
-            .semantics { testTag = testTagName },
+            .defaultMinSize(minHeight = spacing.minTouchTarget),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -596,9 +695,10 @@ private fun TelemetryToggleRow(
             )
         }
         Spacer(modifier = Modifier.width(spacing.space2))
-        ToneBadge(
-            label = if (enabled) "已开启" else "已关闭",
-            tone = if (enabled) ToneSemanticTone.Success else ToneSemanticTone.Neutral,
+        ToneSwitch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.semantics { testTag = testTagName },
         )
     }
 }

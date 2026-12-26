@@ -366,13 +366,13 @@ class TinkCredentialVault(
      * Persists an in-flight [OidcPkceSession] encrypted in Tink DataStore so process death
      * while the user authenticates in Chrome Custom Tabs does not lose `code_verifier` or `origin`.
      */
-    suspend fun savePendingOidcSession(session: OidcPkceSession) {
+    override suspend fun savePendingOidcSession(session: OidcPkceSession) {
         mutex.withLock {
             getOrCreateOidcSessionStoreLocked().updateData { session }
         }
     }
 
-    suspend fun readPendingOidcSession(): OidcPkceSession? =
+    override suspend fun readPendingOidcSession(): OidcPkceSession? =
         mutex.withLock {
             val store = getOrCreateOidcSessionStoreLocked()
             try {
@@ -391,7 +391,7 @@ class TinkCredentialVault(
             }
         }
 
-    suspend fun clearPendingOidcSession() {
+    override suspend fun clearPendingOidcSession() {
         mutex.withLock {
             val existing = oidcSessionStore
             if (existing != null) {

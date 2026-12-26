@@ -1,19 +1,25 @@
 package com.fdbase.mobile.feature.settings
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.AppRuntimeConfig
 import com.fdbase.mobile.core.common.ErrorRecoveryAction
 import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.diagnostics.DiagnosticsRoute
 import com.fdbase.mobile.core.diagnostics.DiagnosticsService
 import com.fdbase.mobile.core.diagnostics.FeedbackCategory
 import com.fdbase.mobile.core.diagnostics.FeedbackSubmission
 import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.ThemeMode
+import com.fdbase.mobile.core.network.ActiveServerSessionProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.security.BiometricPreferenceStore
 import com.fdbase.mobile.core.security.CredentialVault
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -23,17 +29,69 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import javax.inject.Inject
 
-class SettingsViewModel(
+@HiltViewModel
+class SettingsViewModel internal constructor(
+    private val savedStateHandle: SavedStateHandle,
     private val endpoint: ServerEndpoint,
     private val apiClient: FdbaseApiClient,
     private val credentialVault: CredentialVault,
     private val offlineCacheStore: OfflineCacheStore,
     private val themePreferenceStore: ThemePreferenceStore,
-    private val diagnosticsService: DiagnosticsService? = null,
-    private val appVersion: String = "0.1.0",
-    private val apiVersion: String = "v1",
+    private val biometricPreferenceStore: BiometricPreferenceStore?,
+    private val diagnosticsService: DiagnosticsService?,
+    private val appVersion: String,
+    private val apiVersion: String,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        activeServerProvider: ActiveServerSessionProvider,
+        apiClient: FdbaseApiClient,
+        credentialVault: CredentialVault,
+        offlineCacheStore: OfflineCacheStore,
+        themePreferenceStore: ThemePreferenceStore,
+        biometricPreferenceStore: BiometricPreferenceStore,
+        diagnosticsService: DiagnosticsService,
+        runtimeConfig: AppRuntimeConfig,
+    ) : this(
+        savedStateHandle,
+        resolveEndpoint(savedStateHandle, activeServerProvider),
+        apiClient,
+        credentialVault,
+        offlineCacheStore,
+        themePreferenceStore,
+        biometricPreferenceStore,
+        diagnosticsService,
+        runtimeConfig.clientVersion,
+        runtimeConfig.apiVersion,
+    )
+
+    constructor(
+        endpoint: ServerEndpoint,
+        apiClient: FdbaseApiClient,
+        credentialVault: CredentialVault,
+        offlineCacheStore: OfflineCacheStore,
+        themePreferenceStore: ThemePreferenceStore,
+        diagnosticsService: DiagnosticsService? = null,
+        appVersion: String = "0.1.0",
+        apiVersion: String = "v1",
+        biometricPreferenceStore: BiometricPreferenceStore? = null,
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    ) : this(
+        savedStateHandle,
+        endpoint,
+        apiClient,
+        credentialVault,
+        offlineCacheStore,
+        themePreferenceStore,
+        biometricPreferenceStore,
+        diagnosticsService,
+        appVersion,
+        apiVersion,
+    )
 
     private val _uiState = MutableStateFlow(
         SettingsUiState(
@@ -52,6 +110,13 @@ class SettingsViewModel(
                 _uiState.update { it.copy(themeMode = mode) }
             }
         }
+        if (biometricPreferenceStore != null) {
+            viewModelScope.launch {
+                biometricPreferenceStore.requireBiometricConfirmation.collect { enabled ->
+                    _uiState.update { it.copy(requireBiometricConfirmation = enabled) }
+                }
+            }
+        }
     }
 
     fun load() {
@@ -59,12 +124,13 @@ class SettingsViewModel(
             _uiState.update { it.copy(isLoadingSessions = true, error = null) }
             val diagPrefs = diagnosticsService?.loadPreferences()
             val servers = offlineCacheStore.listServerProfiles()
-            val active = offlineCacheStore.getActiveServerProfile()
-                ?: servers.firstOrNull { it.id == endpoint.serverId }
+            val active = servers.firstOrNull { it.id == endpoint.serverId }
+                ?: offlineCacheStore.getActiveServerProfile()
                 ?: ServerProfile(
                     id = endpoint.serverId,
                     name = endpoint.baseUrl,
                     baseUrl = endpoint.baseUrl,
+                    addedAtEpochMs = 0L,
                     isActive = true,
                 )
 
@@ -88,6 +154,7 @@ class SettingsViewModel(
                     diagnosticSummary = summary,
                     crashReportingEnabled = diagPrefs?.crashReportingEnabled ?: it.crashReportingEnabled,
                     telemetryEnabled = diagPrefs?.telemetryEnabled ?: it.telemetryEnabled,
+                    diagnosticsRoute = diagPrefs?.route ?: it.diagnosticsRoute,
                     installIdPreview = diagPrefs?.installId?.take(8) ?: it.installIdPreview,
                 )
             }
@@ -119,6 +186,13 @@ class SettingsViewModel(
         viewModelScope.launch {
             themePreferenceStore.setThemeMode(mode)
             _uiState.update { it.copy(themeMode = mode) }
+        }
+    }
+
+    fun onBiometricConfirmationChanged(enabled: Boolean) {
+        _uiState.update { it.copy(requireBiometricConfirmation = enabled) }
+        viewModelScope.launch {
+            biometricPreferenceStore?.setRequireBiometricConfirmation(enabled)
         }
     }
 
@@ -183,6 +257,18 @@ class SettingsViewModel(
         }
     }
 
+    fun handleErrorAction() {
+        val err = _uiState.value.error
+        _uiState.update { it.copy(error = null) }
+        if (err?.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+            viewModelScope.launch {
+                _effects.send(SettingsEffect.SessionExpired)
+            }
+        } else if (err?.recoveryAction == ErrorRecoveryAction.RETRY) {
+            load()
+        }
+    }
+
     fun clearError() {
         _uiState.update { it.copy(error = null) }
     }
@@ -208,6 +294,20 @@ class SettingsViewModel(
                 _uiState.update {
                     it.copy(
                         telemetryEnabled = prefs.telemetryEnabled,
+                        installIdPreview = prefs.installId.take(8),
+                    )
+                }
+            }
+        }
+    }
+
+    fun onDiagnosticsRouteSelected(route: DiagnosticsRoute) {
+        _uiState.update { it.copy(diagnosticsRoute = route) }
+        viewModelScope.launch {
+            diagnosticsService?.setRoute(route)?.let { prefs ->
+                _uiState.update {
+                    it.copy(
+                        diagnosticsRoute = prefs.route,
                         installIdPreview = prefs.installId.take(8),
                     )
                 }
@@ -306,5 +406,25 @@ class SettingsViewModel(
         appendLine("api_version=$apiVersion")
         appendLine("server_id=$serverId")
         append("server_origin=$baseUrl")
+    }
+
+    companion object {
+        private const val KEY_SERVER_ID = "settings_server_id"
+        private const val KEY_BASE_URL = "settings_base_url"
+
+        private fun resolveEndpoint(
+            savedStateHandle: SavedStateHandle,
+            activeServerProvider: ActiveServerSessionProvider,
+        ): ServerEndpoint {
+            val active = activeServerProvider.activeEndpoint
+            if (active != null) {
+                savedStateHandle[KEY_SERVER_ID] = active.serverId
+                savedStateHandle[KEY_BASE_URL] = active.baseUrl
+                return active
+            }
+            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty()
+            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty()
+            return ServerEndpoint(serverId = savedId, baseUrl = savedUrl)
+        }
     }
 }

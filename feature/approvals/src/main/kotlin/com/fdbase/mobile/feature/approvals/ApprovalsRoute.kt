@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -73,6 +74,16 @@ fun ApprovalsRoute(
         viewModel.loadApprovals()
         if (!initialApprovalId.isNullOrBlank()) {
             viewModel.openApprovalDetail(initialApprovalId)
+        } else {
+            viewModel.closeDetail()
+        }
+    }
+
+    DisposableEffect(viewModel, initialApprovalId) {
+        onDispose {
+            if (!initialApprovalId.isNullOrBlank()) {
+                viewModel.closeDetail()
+            }
         }
     }
 
@@ -440,35 +451,15 @@ private fun ApprovalDetailScreen(
                                 horizontalArrangement = Arrangement.spacedBy(spacing.space3),
                             ) {
                                 // Danger outline button for Reject
-                                ToneSurface(
-                                    color = colors.bgSurface,
-                                    contentColor = colors.dangerInk,
-                                    shape = ToneTheme.shapes.md,
-                                    border = BorderStroke(1.dp, colors.dangerBorder),
+                                ToneButton(
+                                    label = "拒绝",
+                                    onClick = onReject,
+                                    variant = ToneButtonVariant.DangerOutline,
+                                    enabled = state.canDecideSelected,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .defaultMinSize(minHeight = spacing.minTouchTarget)
-                                        .semantics { testTag = "approval_reject_btn" }
-                                        .clickable(
-                                            enabled = state.canDecideSelected,
-                                            role = Role.Button,
-                                            onClick = onReject,
-                                        ),
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = spacing.space3),
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        ToneText(
-                                            text = "拒绝",
-                                            color = if (state.canDecideSelected) colors.dangerInk else colors.inkDisabled,
-                                            style = ToneTheme.typography.sm,
-                                        )
-                                    }
-                                }
+                                        .semantics { testTag = "approval_reject_btn" },
+                                )
 
                                 // Single Primary CTA for Approve
                                 ToneButton(

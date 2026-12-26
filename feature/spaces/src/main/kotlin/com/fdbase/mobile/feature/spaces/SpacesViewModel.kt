@@ -1,5 +1,6 @@
 package com.fdbase.mobile.feature.spaces
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
@@ -11,6 +12,7 @@ import com.fdbase.mobile.core.model.FileTreeNodeKind
 import com.fdbase.mobile.core.model.SearchHit
 import com.fdbase.mobile.core.model.SpaceSummary
 import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.network.ActiveServerSessionProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.ToneIrActionExecutor
@@ -21,6 +23,7 @@ import com.fdbase.mobile.core.toneir.ToneIrActionStatus
 import com.fdbase.mobile.core.toneir.ToneIrParseResult
 import com.fdbase.mobile.core.toneir.UiManifestMobileResolver
 import com.fdbase.mobile.core.toneir.UiManifestSlotDecision
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
@@ -35,19 +38,91 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import javax.inject.Inject
 
-class SpacesViewModel(
+@HiltViewModel
+class SpacesViewModel internal constructor(
+    private val savedStateHandle: SavedStateHandle,
     private val endpoint: ServerEndpoint,
     private val apiClient: FdbaseApiClient,
     private val offlineCacheStore: OfflineCacheStore,
-    private val actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient),
+    private val actionExecutor: ToneIrActionExecutor,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        activeServerProvider: ActiveServerSessionProvider,
+        apiClient: FdbaseApiClient,
+        offlineCacheStore: OfflineCacheStore,
+    ) : this(
+        savedStateHandle,
+        resolveEndpoint(savedStateHandle, activeServerProvider),
+        apiClient,
+        offlineCacheStore,
+        ToneIrActionExecutor(apiClient),
+    )
+
+    constructor(
+        endpoint: ServerEndpoint,
+        apiClient: FdbaseApiClient,
+        offlineCacheStore: OfflineCacheStore,
+        actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient),
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    ) : this(
+        savedStateHandle,
+        endpoint,
+        apiClient,
+        offlineCacheStore,
+        actionExecutor,
+    )
 
     private val _uiState = MutableStateFlow(SpacesUiState())
     val uiState: StateFlow<SpacesUiState> = _uiState.asStateFlow()
 
     private val _effects = Channel<SpacesEffect>(Channel.BUFFERED)
     val effects: Flow<SpacesEffect> = _effects.receiveAsFlow()
+
+    private var lastRequestedPreviewSpaceSlug: String? = null
+    private var lastRequestedPreviewPath: String? = null
+
+    fun retryCurrentPane() {
+        val state = _uiState.value
+        when (state.pane) {
+            SpacesPane.LIST -> loadSpaces()
+            SpacesPane.TREE -> {
+                val active = state.activeSpace
+                if (active != null) {
+                    loadTree(
+                        space = active,
+                        path = state.currentPath,
+                        nextStack = state.pathStack,
+                    )
+                } else {
+                    loadSpaces()
+                }
+            }
+            SpacesPane.FILE_PREVIEW -> {
+                val active = state.activeSpace
+                val slug = active?.slug ?: lastRequestedPreviewSpaceSlug
+                val path = state.previewFile?.path ?: lastRequestedPreviewPath
+                if (!slug.isNullOrBlank() && !path.isNullOrBlank()) {
+                    loadFilePreview(slug, path)
+                } else if (active != null) {
+                    loadTree(active, state.currentPath, state.pathStack)
+                } else {
+                    loadSpaces()
+                }
+            }
+            SpacesPane.SEARCH -> {
+                if (state.searchQuery.isNotBlank()) {
+                    submitSearch()
+                } else {
+                    loadSpaces()
+                }
+            }
+        }
+    }
 
     fun loadSpaces() {
         viewModelScope.launch {
@@ -529,6 +604,8 @@ class SpacesViewModel(
     }
 
     private fun loadFilePreview(spaceSlug: String, path: String) {
+        lastRequestedPreviewSpaceSlug = spaceSlug
+        lastRequestedPreviewPath = path
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -634,11 +711,29 @@ class SpacesViewModel(
     }
 
     companion object {
+        private const val KEY_SERVER_ID = "spaces_server_id"
+        private const val KEY_BASE_URL = "spaces_base_url"
+
         private val SPACE_SLOTS = setOf(
             "space.rightPanel",
             "space.previewTab",
             "space.fileAction",
             "resource.drawer",
         )
+
+        private fun resolveEndpoint(
+            savedStateHandle: SavedStateHandle,
+            activeServerProvider: ActiveServerSessionProvider,
+        ): ServerEndpoint {
+            val active = activeServerProvider.activeEndpoint
+            if (active != null) {
+                savedStateHandle[KEY_SERVER_ID] = active.serverId
+                savedStateHandle[KEY_BASE_URL] = active.baseUrl
+                return active
+            }
+            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty()
+            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty()
+            return ServerEndpoint(serverId = savedId, baseUrl = savedUrl)
+        }
     }
 }

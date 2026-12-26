@@ -9,6 +9,7 @@ class AndroidFeatureConventionPlugin : Plugin<Project> {
         with(target) {
             pluginManager.apply("fdbase.android.library")
             pluginManager.apply("fdbase.android.compose")
+            pluginManager.apply("com.google.devtools.ksp")
 
             dependencies {
                 add("implementation", project(":core:model"))
@@ -17,6 +18,9 @@ class AndroidFeatureConventionPlugin : Plugin<Project> {
 
                 add("implementation", libs.findLibrary("androidx-lifecycle-runtime-compose").get())
                 add("implementation", libs.findLibrary("androidx-lifecycle-viewmodel-compose").get())
+                add("implementation", libs.findLibrary("hilt-android").get())
+                add("ksp", libs.findLibrary("hilt-compiler").get())
+                add("implementation", libs.findLibrary("androidx-hilt-lifecycle-viewmodel-compose").get())
                 add("implementation", libs.findLibrary("kotlinx-collections-immutable").get())
                 add("implementation", libs.findLibrary("kotlinx-coroutines-android").get())
             }

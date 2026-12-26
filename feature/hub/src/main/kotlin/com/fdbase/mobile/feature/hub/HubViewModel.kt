@@ -1,5 +1,6 @@
 package com.fdbase.mobile.feature.hub
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
@@ -11,6 +12,7 @@ import com.fdbase.mobile.core.model.InstalledPluginDiscovery
 import com.fdbase.mobile.core.model.UiManifest
 import com.fdbase.mobile.core.model.UiManifestSlot
 import com.fdbase.mobile.core.model.WorkspaceCapabilityDiscovery
+import com.fdbase.mobile.core.network.ActiveServerSessionProvider
 import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.ServerEndpoint
@@ -22,6 +24,8 @@ import com.fdbase.mobile.core.toneir.ToneIrActionStatus
 import com.fdbase.mobile.core.toneir.ToneIrParseResult
 import com.fdbase.mobile.core.toneir.UiManifestMobileResolver
 import com.fdbase.mobile.core.toneir.UiManifestSlotDecision
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
@@ -37,15 +41,54 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-class HubViewModel(
+@HiltViewModel
+class HubViewModel internal constructor(
+    private val savedStateHandle: SavedStateHandle,
     private val endpoint: ServerEndpoint,
     private val apiClient: FdbaseApiClient,
     private val offlineCacheStore: OfflineCacheStore,
-    private val fallbackWorkspaceName: String = "",
-    private val actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient),
+    private val fallbackWorkspaceName: String,
+    private val actionExecutor: ToneIrActionExecutor,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(HubUiState(workspaceName = fallbackWorkspaceName))
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        activeServerProvider: ActiveServerSessionProvider,
+        apiClient: FdbaseApiClient,
+        offlineCacheStore: OfflineCacheStore,
+    ) : this(
+        savedStateHandle,
+        resolveEndpoint(savedStateHandle, activeServerProvider),
+        apiClient,
+        offlineCacheStore,
+        savedStateHandle[KEY_WORKSPACE_NAME]
+            ?: activeServerProvider.activeWorkspaceName.also { savedStateHandle[KEY_WORKSPACE_NAME] = it },
+        ToneIrActionExecutor(apiClient),
+    )
+
+    constructor(
+        endpoint: ServerEndpoint,
+        apiClient: FdbaseApiClient,
+        offlineCacheStore: OfflineCacheStore,
+        fallbackWorkspaceName: String = "",
+        actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient),
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    ) : this(
+        savedStateHandle,
+        endpoint,
+        apiClient,
+        offlineCacheStore,
+        fallbackWorkspaceName,
+        actionExecutor,
+    )
+
+    private val _uiState = MutableStateFlow(
+        HubUiState(
+            workspaceName = fallbackWorkspaceName,
+            selectedPluginSlug = savedStateHandle[KEY_SELECTED_PLUGIN],
+        ),
+    )
     val uiState: StateFlow<HubUiState> = _uiState.asStateFlow()
 
     private val _effects = Channel<HubEffect>(Channel.BUFFERED)
@@ -164,6 +207,7 @@ class HubViewModel(
             it.slug.equals(normalized, ignoreCase = true)
         } ?: return
 
+        savedStateHandle[KEY_SELECTED_PLUGIN] = plugin.slug
         _uiState.update { it.copy(selectedPluginSlug = plugin.slug) }
 
         // Ensure any plugin slots not already in hub dynamicSlots (e.g. resource.drawer) are resolved & loaded
@@ -192,6 +236,7 @@ class HubViewModel(
     }
 
     fun closePlugin() {
+        savedStateHandle.remove<String>(KEY_SELECTED_PLUGIN)
         _uiState.update { it.copy(selectedPluginSlug = null) }
     }
 
@@ -597,6 +642,12 @@ class HubViewModel(
         }
     }
 
+    fun onVoiceCaptureClicked() {
+        viewModelScope.launch {
+            _effects.send(HubEffect.OpenVoiceCapture)
+        }
+    }
+
     private data class ResolvedHubSlots(
         val nativeWidgets: List<HubNativeWidgetItem>,
         val dynamicSlots: List<HubDynamicSlotItem>,
@@ -674,10 +725,30 @@ class HubViewModel(
     }
 
     companion object {
+        private const val KEY_SERVER_ID = "hub_server_id"
+        private const val KEY_BASE_URL = "hub_base_url"
+        private const val KEY_WORKSPACE_NAME = "hub_workspace_name"
+        private const val KEY_SELECTED_PLUGIN = "hub_selected_plugin"
+
         private val HUB_SLOTS = setOf(
             "nav.workspace",
             "hub.contextProvider",
             "view.route",
         )
+
+        private fun resolveEndpoint(
+            savedStateHandle: SavedStateHandle,
+            provider: ActiveServerSessionProvider,
+        ): ServerEndpoint {
+            val active = provider.activeEndpoint
+            if (active != null) {
+                savedStateHandle[KEY_SERVER_ID] = active.serverId
+                savedStateHandle[KEY_BASE_URL] = active.baseUrl
+                return active
+            }
+            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty().ifBlank { "_pending" }
+            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty().ifBlank { "https://localhost" }
+            return ServerEndpoint(serverId = savedId, baseUrl = savedUrl)
+        }
     }
 }

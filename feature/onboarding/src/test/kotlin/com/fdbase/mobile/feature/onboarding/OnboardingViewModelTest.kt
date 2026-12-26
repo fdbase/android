@@ -316,7 +316,7 @@ class OnboardingViewModelTest {
         vm.confirmTrustCertificate()
         advanceUntilIdle()
 
-        assertEquals("lan.local", approvedHost)
+        assertEquals("https://lan.local", approvedHost)
         assertEquals(samplePin, approvedPin)
         assertNull(vm.uiState.value.untrustedCertificate)
         assertTrue(vm.uiState.value.isServerReady)

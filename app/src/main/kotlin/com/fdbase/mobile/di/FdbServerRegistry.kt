@@ -1,18 +1,9 @@
-package com.fdbase.mobile
+package com.fdbase.mobile.di
 
 import android.content.Context
-import android.os.Build
-import android.content.pm.ApplicationInfo
 import com.fdbase.mobile.core.common.AppDispatchers
 import com.fdbase.mobile.core.common.AppResult
-import com.fdbase.mobile.core.common.DefaultAppDispatchers
-import com.fdbase.mobile.core.database.FdbaseDatabase
-import com.fdbase.mobile.core.database.OfflineCacheStore
-import com.fdbase.mobile.core.database.RoomOfflineCacheStore
-import com.fdbase.mobile.core.diagnostics.DiagnosticsClient
-import com.fdbase.mobile.core.diagnostics.DiagnosticsPreferences
-import com.fdbase.mobile.core.diagnostics.DiagnosticsService
-import com.fdbase.mobile.core.diagnostics.FDBCrashHandler
+import com.fdbase.mobile.core.diagnostics.DiagnosticsWorkspaceServerConfig
 import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalItem
 import com.fdbase.mobile.core.model.ApprovalTimelineEntry
@@ -30,6 +21,7 @@ import com.fdbase.mobile.core.model.ShellBootstrap
 import com.fdbase.mobile.core.model.SpaceSummary
 import com.fdbase.mobile.core.model.UiManifest
 import com.fdbase.mobile.core.network.ActiveAuthSession
+import com.fdbase.mobile.core.network.ActiveServerSessionProvider
 import com.fdbase.mobile.core.network.ApprovalCountSummary
 import com.fdbase.mobile.core.network.CachedResponse
 import com.fdbase.mobile.core.network.CancelAgentRunResult
@@ -42,6 +34,7 @@ import com.fdbase.mobile.core.network.DesktopExchangeRequest
 import com.fdbase.mobile.core.network.ExecuteOntologyActionRequest
 import com.fdbase.mobile.core.network.FdbHttpClientFactory
 import com.fdbase.mobile.core.network.FdbSseClient
+import com.fdbase.mobile.core.network.FdbSseClientProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.GetAgentRunResult
 import com.fdbase.mobile.core.network.HeadlessAgentRun
@@ -63,9 +56,9 @@ import com.fdbase.mobile.core.network.SpaceFileContent
 import com.fdbase.mobile.core.network.StartAgentRunResult
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
 import com.fdbase.mobile.core.network.TriggerConversationRunResult
+import com.fdbase.mobile.core.network.UnauthorizedHandler
 import com.fdbase.mobile.core.security.CredentialVault
-import com.fdbase.mobile.core.security.OidcPkceCoordinator
-import com.fdbase.mobile.core.security.TinkCredentialVault
+import com.fdbase.mobile.core.security.SpkiPinApprovalHandler
 import com.fdbase.mobile.core.voicecapture.AndroidAudioFocusController
 import com.fdbase.mobile.core.voicecapture.AndroidAudioRecordInputSource
 import com.fdbase.mobile.core.voicecapture.AndroidAudioRouteMonitor
@@ -73,131 +66,134 @@ import com.fdbase.mobile.core.voicecapture.AndroidHardwareAudioEffectsController
 import com.fdbase.mobile.core.voicecapture.AndroidMicrophoneForegroundController
 import com.fdbase.mobile.core.voicecapture.AndroidPhoneCallStateObserver
 import com.fdbase.mobile.core.voicecapture.VoiceCaptureEngine
-import com.fdbase.mobile.feature.chat.ChatEventStreamSource
-import com.fdbase.mobile.feature.settings.DataStoreThemePreferenceStore
-import com.fdbase.mobile.feature.settings.ThemePreferenceStore
+import com.fdbase.mobile.core.voicecapture.VoiceCaptureEngineProvider
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.File
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
- * Lightweight, zero-KAPT constructor DI container.
+ * Hilt-managed per-origin (`scheme://host:port`) and per-server registry for OkHttp clients,
+ * SPKI pins, SSE clients, capture sync clients, and voice capture engines.
  *
- * All disk, Keystore, Room, and OkHttp resources are initialized lazily off the main thread
- * so `Application.onCreate()` performs zero blocking I/O.
+ * Strictly preserves explicit ports in bucket keys so two workspaces on the same host with
+ * different ports never share TLS pin sets, connection pools, or API clients.
  */
-class FdbAppContainer(
+class FdbServerRegistry(
     private val appContext: Context,
-) {
-    val dispatchers: AppDispatchers = DefaultAppDispatchers()
-    val foregroundState: MutableAppForegroundState = MutableAppForegroundState(initialForeground = true)
-    val oidcCoordinator: OidcPkceCoordinator = OidcPkceCoordinator()
+    private val credentialVault: CredentialVault,
+    private val dispatchers: AppDispatchers,
+    private val foregroundState: MutableAppForegroundState,
+    private val activeServerSessionProvider: ActiveServerSessionProvider,
+) : FdbSseClientProvider, SpkiPinApprovalHandler, VoiceCaptureEngineProvider {
 
-    val clientVersion: String by lazy {
-        runCatching {
-            appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: DEFAULT_APP_VERSION
-    }
-
-    val allowDebugLoopbackHttp: Boolean by lazy {
-        (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    }
-
-    val database: FdbaseDatabase by lazy {
-        FdbaseDatabase.create(appContext)
-    }
-
-    val offlineCacheStore: OfflineCacheStore by lazy {
-        RoomOfflineCacheStore.fromDatabase(database)
-    }
-
-    val credentialVault: CredentialVault by lazy {
-        TinkCredentialVault(appContext)
-    }
-
-    val themePreferenceStore: ThemePreferenceStore by lazy {
-        DataStoreThemePreferenceStore(appContext)
-    }
-
-    val diagnosticsPreferences: DiagnosticsPreferences by lazy {
-        DiagnosticsPreferences(baseDir = appContext.filesDir)
-    }
-
-    val crashHandler: FDBCrashHandler by lazy {
-        FDBCrashHandler(
-            preferences = diagnosticsPreferences,
-            appVersion = clientVersion,
-            previousHandler = Thread.getDefaultUncaughtExceptionHandler(),
-        )
-    }
-
-    val diagnosticsService: DiagnosticsService by lazy {
-        DiagnosticsClient(
-            preferences = diagnosticsPreferences,
-            httpClient = baseHttpClient,
-            isOnlineProvider = { DiagnosticsClient.isDeviceOnline(appContext) },
-            dispatchers = dispatchers,
-            appVersion = clientVersion,
-            osVersion = "Android ${Build.VERSION.RELEASE ?: "unknown"} (API ${Build.VERSION.SDK_INT})",
-        )
-    }
-
-    fun collectHistoricalProcessExits() {
-        crashHandler.collectHistoricalProcessExits(appContext)
-    }
-
-    private val baseHttpClient: OkHttpClient by lazy {
+    val baseHttpClient: OkHttpClient by lazy {
         FdbHttpClientFactory.createBaseClient()
     }
 
-    private val approvedPinsByHost = ConcurrentHashMap<String, Set<String>>()
-    private val httpClientsByHost = ConcurrentHashMap<String, OkHttpClient>()
-    private val apiClientsByHost = ConcurrentHashMap<String, OkHttpFdbaseApiClient>()
-    private val sseClientsByHost = ConcurrentHashMap<String, FdbSseClient>()
-    private val captureSyncClientsByHost = ConcurrentHashMap<String, OkHttpCaptureSessionSyncClient>()
+    private val approvedPinsByOrigin = ConcurrentHashMap<String, Set<String>>()
+    private val httpClientsByOrigin = ConcurrentHashMap<String, OkHttpClient>()
+    private val apiClientsByOrigin = ConcurrentHashMap<String, OkHttpFdbaseApiClient>()
+    private val sseClientsByOrigin = ConcurrentHashMap<String, FdbSseClient>()
+    private val captureSyncClientsByOrigin = ConcurrentHashMap<String, OkHttpCaptureSessionSyncClient>()
     private val voiceCaptureEnginesByServer = ConcurrentHashMap<String, VoiceCaptureEngine>()
 
-    fun registerSpkiPin(host: String, pin: String, replace: Boolean = false) {
-        val cleanHost = host.trim().lowercase()
+    private val inFlightUnauthorizedServers = ConcurrentHashMap.newKeySet<String>()
+    private val _unauthorizedEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val unauthorizedEvents: SharedFlow<String> = _unauthorizedEvents.asSharedFlow()
+
+    private val singleFlightUnauthorizedHandler = UnauthorizedHandler { serverId ->
+        if (serverId.isNotBlank() && inFlightUnauthorizedServers.add(serverId)) {
+            _unauthorizedEvents.tryEmit(serverId)
+        }
+        false
+    }
+
+    val apiClient: FdbaseApiClient by lazy {
+        OriginRoutingFdbaseApiClient { baseUrl ->
+            apiClientForBaseUrl(baseUrl)
+        }
+    }
+
+    override fun onSpkiPinApproved(originOrHost: String, spkiSha256: String, replace: Boolean) {
+        registerSpkiPin(originOrHost = originOrHost, pin = spkiSha256, replace = replace)
+    }
+
+    fun registerSpkiPin(originOrHost: String, pin: String, replace: Boolean = false) {
+        val originKey = normalizeOriginKey(originOrHost) ?: return
         val cleanPin = pin.trim()
-        if (cleanHost.isEmpty() || cleanPin.isEmpty()) return
+        if (cleanPin.isEmpty()) return
         if (replace) {
-            approvedPinsByHost[cleanHost] = setOf(cleanPin)
+            approvedPinsByOrigin[originKey] = setOf(cleanPin)
         } else {
-            approvedPinsByHost.compute(cleanHost) { _, existing ->
-                (existing.orEmpty() + cleanPin)
+            approvedPinsByOrigin.compute(originKey) { _, existing ->
+                existing.orEmpty() + cleanPin
             }
         }
     }
 
     fun clearSpkiPinsForBaseUrl(baseUrl: String) {
-        val host = extractHost(baseUrl) ?: return
-        approvedPinsByHost.remove(host)
+        val originKey = normalizeOriginKey(baseUrl) ?: return
+        approvedPinsByOrigin.remove(originKey)
     }
 
     suspend fun hydrateSpkiPinsForServer(serverId: String, baseUrl: String) {
-        val host = extractHost(baseUrl) ?: return
+        val originKey = normalizeOriginKey(baseUrl) ?: return
         val pins = credentialVault.readSpkiPins(serverId)
         if (pins.isNotEmpty()) {
-            approvedPinsByHost[host] = pins
+            approvedPinsByOrigin[originKey] = pins
         }
     }
 
-    val apiClient: FdbaseApiClient by lazy {
-        HostRoutingFdbaseApiClient { baseUrl ->
-            apiClientForBaseUrl(baseUrl)
+    fun resetUnauthorizedGate(serverId: String) {
+        inFlightUnauthorizedServers.remove(serverId)
+    }
+
+    fun httpClientForBaseUrl(baseUrl: String): OkHttpClient {
+        val originKey = normalizeOriginKey(baseUrl) ?: return baseHttpClient
+        val host = extractHost(baseUrl) ?: return baseHttpClient
+        return httpClientsByOrigin.computeIfAbsent(originKey) { key ->
+            val dedicatedPool = ConnectionPool(5, 5, TimeUnit.MINUTES)
+            FdbHttpClientFactory.forServerHost(
+                baseClient = baseHttpClient.newBuilder().connectionPool(dedicatedPool).build(),
+                host = host,
+                approvedPinsProvider = { approvedPinsByOrigin[key].orEmpty() },
+            )
         }
     }
 
-    fun chatEventStreamSource(baseUrl: String): ChatEventStreamSource {
-        val sseClient = sseClientForBaseUrl(baseUrl)
-        return ChatEventStreamSource.from(sseClient)
+    fun apiClientForBaseUrl(baseUrl: String): OkHttpFdbaseApiClient {
+        val originKey = normalizeOriginKey(baseUrl) ?: DEFAULT_ORIGIN_KEY
+        return apiClientsByOrigin.computeIfAbsent(originKey) {
+            OkHttpFdbaseApiClient(
+                httpClient = httpClientForBaseUrl(baseUrl),
+                credentialVault = credentialVault,
+                dispatchers = dispatchers,
+                unauthorizedHandler = singleFlightUnauthorizedHandler,
+            )
+        }
+    }
+
+    override fun sseClientFor(baseUrl: String): FdbSseClient {
+        val originKey = normalizeOriginKey(baseUrl) ?: DEFAULT_ORIGIN_KEY
+        return sseClientsByOrigin.computeIfAbsent(originKey) {
+            FdbSseClient(
+                baseHttpClient = httpClientForBaseUrl(baseUrl),
+                credentialVault = credentialVault,
+                dispatchers = dispatchers,
+                foregroundState = foregroundState,
+            )
+        }
     }
 
     fun captureSessionSyncClient(baseUrl: String): CaptureSessionSyncClient {
-        val host = extractHost(baseUrl) ?: DEFAULT_HOST_KEY
-        return captureSyncClientsByHost.computeIfAbsent(host) {
+        val originKey = normalizeOriginKey(baseUrl) ?: DEFAULT_ORIGIN_KEY
+        return captureSyncClientsByOrigin.computeIfAbsent(originKey) {
             OkHttpCaptureSessionSyncClient(
                 httpClient = httpClientForBaseUrl(baseUrl),
                 credentialVault = credentialVault,
@@ -209,10 +205,11 @@ class FdbAppContainer(
     fun voiceCaptureStorageDir(serverId: String): File =
         VoiceCaptureEngine.serverStorageDir(File(appContext.filesDir, "voice-capture"), serverId)
 
-    fun voiceCaptureEngine(serverId: String, baseUrl: String): VoiceCaptureEngine =
-        voiceCaptureEnginesByServer.computeIfAbsent(serverId) {
+    override fun engineFor(serverId: String, baseUrl: String): VoiceCaptureEngine {
+        val safeId = serverId.ifBlank { DEFAULT_ORIGIN_KEY }
+        return voiceCaptureEnginesByServer.computeIfAbsent(safeId) {
             VoiceCaptureEngine(
-                storageRootDir = voiceCaptureStorageDir(serverId),
+                storageRootDir = voiceCaptureStorageDir(safeId),
                 foregroundController = AndroidMicrophoneForegroundController(appContext),
                 audioFocusController = AndroidAudioFocusController(appContext),
                 audioRouteMonitor = AndroidAudioRouteMonitor(appContext),
@@ -222,9 +219,7 @@ class FdbAppContainer(
                 phoneCallObserver = AndroidPhoneCallStateObserver(appContext),
             )
         }
-
-    fun createVoiceCaptureEngine(baseUrl: String, serverId: String = DEFAULT_HOST_KEY): VoiceCaptureEngine =
-        voiceCaptureEngine(serverId = serverId, baseUrl = baseUrl)
+    }
 
     fun abortActiveVoiceCapture(serverId: String, reason: String = "server_switched") {
         voiceCaptureEnginesByServer[serverId]?.abortCapture(reason)
@@ -240,57 +235,96 @@ class FdbAppContainer(
         }
     }
 
-    private fun httpClientForBaseUrl(baseUrl: String): OkHttpClient {
-        val host = extractHost(baseUrl) ?: return baseHttpClient
-        return httpClientsByHost.computeIfAbsent(host) { h ->
-            FdbHttpClientFactory.forServerHost(
-                baseClient = baseHttpClient,
-                host = h,
-                approvedPinsProvider = { approvedPinsByHost[h].orEmpty() },
-            )
+    /**
+     * P0-2 cross-account isolation: evicts OkHttp connection pools, clears per-origin HTTP/API/SSE/sync
+     * clients and SPKI pins, and aborts/purges voice capture storage for the expired or logged-out server.
+     */
+    fun evictServerSession(
+        serverId: String,
+        baseUrl: String,
+        reason: String = "session_expired",
+    ) {
+        abortAndPurgeVoiceCapture(serverId, reason = reason)
+        inFlightUnauthorizedServers.remove(serverId)
+        val originKey = normalizeOriginKey(baseUrl)
+        if (originKey != null) {
+            approvedPinsByOrigin.remove(originKey)
+            apiClientsByOrigin.remove(originKey)
+            sseClientsByOrigin.remove(originKey)
+            captureSyncClientsByOrigin.remove(originKey)
+            httpClientsByOrigin.remove(originKey)?.connectionPool?.evictAll()
         }
+        baseHttpClient.connectionPool.evictAll()
     }
 
-    private fun apiClientForBaseUrl(baseUrl: String): OkHttpFdbaseApiClient {
-        val host = extractHost(baseUrl) ?: DEFAULT_HOST_KEY
-        return apiClientsByHost.computeIfAbsent(host) {
-            OkHttpFdbaseApiClient(
-                httpClient = httpClientForBaseUrl(baseUrl),
-                credentialVault = credentialVault,
-                dispatchers = dispatchers,
-            )
-        }
+    /**
+     * Supplies active workspace server routing configuration to [DiagnosticsClient] (3B dual-channel).
+     */
+    fun workspaceDiagnosticsConfig(): DiagnosticsWorkspaceServerConfig? {
+        val active = activeServerSessionProvider.activeServer.value ?: return null
+        val client = httpClientForBaseUrl(active.baseUrl)
+        val serverId = active.id
+        return DiagnosticsWorkspaceServerConfig(
+            baseUrl = active.baseUrl,
+            httpClient = client,
+            authHeadersProvider = {
+                val creds = credentialVault.readCredentials(serverId)
+                buildMap {
+                    val bearer = creds?.bearerToken?.trim().orEmpty()
+                    val cookie = creds?.sessionCookie?.trim().orEmpty()
+                    if (bearer.isNotEmpty()) {
+                        put("Authorization", "Bearer $bearer")
+                    } else if (cookie.isNotEmpty()) {
+                        val cookieHeader = if (cookie.contains("=")) cookie else "fdbase_session=$cookie"
+                        put("Cookie", cookieHeader)
+                    }
+                }
+            },
+        )
     }
-
-    private fun sseClientForBaseUrl(baseUrl: String): FdbSseClient {
-        val host = extractHost(baseUrl) ?: DEFAULT_HOST_KEY
-        return sseClientsByHost.computeIfAbsent(host) {
-            FdbSseClient(
-                baseHttpClient = httpClientForBaseUrl(baseUrl),
-                credentialVault = credentialVault,
-                dispatchers = dispatchers,
-                foregroundState = foregroundState,
-            )
-        }
-    }
-
-    private fun extractHost(baseUrl: String): String? =
-        runCatching { URI(baseUrl.trim()).host?.lowercase() }.getOrNull()?.takeIf { it.isNotBlank() }
 
     companion object {
-        private const val DEFAULT_APP_VERSION = "0.1.0"
-        private const val DEFAULT_HOST_KEY = "_default"
+        private const val DEFAULT_ORIGIN_KEY = "_default"
+
+        /**
+         * Canonical origin bucket key preserving explicit port (`scheme://host:port`).
+         * Falls back to lowercase host when given a bare hostname.
+         */
+        fun normalizeOriginKey(rawUrlOrHost: String): String? {
+            val trimmed = rawUrlOrHost.trim()
+            if (trimmed.isEmpty()) return null
+            if (!trimmed.contains("://")) {
+                return trimmed.lowercase().trimEnd('/')
+            }
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            val effectivePort = when {
+                uri.port > 0 -> uri.port
+                scheme == "https" -> 443
+                scheme == "http" -> 80
+                else -> -1
+            }
+            return if (effectivePort > 0) "$scheme://$host:$effectivePort" else "$scheme://$host"
+        }
+
+        internal fun extractHost(baseUrl: String): String? {
+            val trimmed = baseUrl.trim()
+            if (trimmed.isEmpty()) return null
+            if (!trimmed.contains("://")) return trimmed.substringBefore(':').lowercase()
+            return runCatching { URI(trimmed).host?.lowercase() }.getOrNull()
+        }
     }
 }
 
-private class HostRoutingFdbaseApiClient(
-    private val clientFor: (String) -> FdbaseApiClient,
+private class OriginRoutingFdbaseApiClient(
+    private val clientFor: (String) -> OkHttpFdbaseApiClient,
 ) : FdbaseApiClient {
-    override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> =
-        clientFor(baseUrl).fetchCapabilities(baseUrl)
-
     override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> =
         clientFor(baseUrl).fetchHealth(baseUrl)
+
+    override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> =
+        clientFor(baseUrl).fetchCapabilities(baseUrl)
 
     override suspend fun fetchCapabilitiesWithEtag(
         baseUrl: String,

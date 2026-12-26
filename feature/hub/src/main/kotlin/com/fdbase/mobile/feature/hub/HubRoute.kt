@@ -72,6 +72,7 @@ fun HubRoute(
     modifier: Modifier = Modifier,
     onOrgModeChanged: (String?) -> Unit = {},
     onOpenApprovalDetail: (String) -> Unit = { onOpenApprovals() },
+    onOpenVoiceCapture: () -> Unit = {},
     initialPluginSlug: String? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -100,6 +101,7 @@ fun HubRoute(
                     is HubEffect.BrandUpdated -> onBrandUpdated(effect.brand)
                     is HubEffect.OrgModeChanged -> onOrgModeChanged(effect.mode)
                     is HubEffect.PendingApprovalsCountChanged -> onPendingApprovalsCountChanged(effect.count)
+                    HubEffect.OpenVoiceCapture -> onOpenVoiceCapture()
                     HubEffect.SessionExpired -> onSessionExpired()
                 }
             }
@@ -110,6 +112,7 @@ fun HubRoute(
         state = state,
         onRefresh = viewModel::load,
         onCreateConversation = { viewModel.createNewConversation() },
+        onOpenVoiceCapture = viewModel::onVoiceCaptureClicked,
         onConversationClick = viewModel::onConversationClicked,
         onApprovalsClick = viewModel::onApprovalsClicked,
         onOpenApprovalBanner = viewModel::onOpenApprovalFromBanner,
@@ -137,6 +140,7 @@ fun HubScreen(
     onOpenExternalUrl: (String) -> Unit,
     onOpenDeepLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onOpenVoiceCapture: () -> Unit = {},
     onOpenApprovalBanner: (String?) -> Unit = { onApprovalsClick() },
     onOpenPlugin: (String) -> Unit = {},
     onClosePlugin: () -> Unit = {},
@@ -218,28 +222,49 @@ fun HubScreen(
                 }
             }
 
-            // Single Primary CTA for AI Command Center (hidden when hub-chat plugin is not installed)
+            // Single Primary CTA for AI Command Center + Voice Capture quick entry
             if (state.isChatAvailable) {
                 item(key = "new_chat_cta", contentType = "primary_cta") {
-                    ToneButton(
-                        label = "新建对话",
-                        onClick = onCreateConversation,
-                        variant = ToneButtonVariant.Primary,
-                        enabled = !state.isOffline && !state.isCreatingConversation,
-                        loading = state.isCreatingConversation,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .semantics { testTag = "hub_new_chat_btn" },
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+                    ) {
+                        ToneButton(
+                            label = "新建对话",
+                            onClick = onCreateConversation,
+                            variant = ToneButtonVariant.Primary,
+                            enabled = !state.isOffline && !state.isCreatingConversation,
+                            loading = state.isCreatingConversation,
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { testTag = "hub_new_chat_btn" },
+                        )
+                        ToneButton(
+                            label = "语音采集",
+                            onClick = onOpenVoiceCapture,
+                            variant = ToneButtonVariant.Secondary,
+                            modifier = Modifier.semantics { testTag = "hub_voice_capture_btn" },
+                        )
+                    }
                 }
             } else {
                 item(key = "chat_unavailable_banner", contentType = "banner") {
-                    ToneInlineBanner(
-                        title = "协作对话未在此工作区启用",
-                        message = "当前工作区未安装协作对话组件，您仍可正常使用已安装的扩展、空间与工作台。",
-                        tone = ToneSemanticTone.Neutral,
-                        modifier = Modifier.semantics { testTag = "hub_chat_unavailable_banner" },
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
+                        ToneInlineBanner(
+                            title = "协作对话未在此工作区启用",
+                            message = "当前工作区未安装协作对话组件，您仍可正常使用已安装的扩展、空间与工作台。",
+                            tone = ToneSemanticTone.Neutral,
+                            modifier = Modifier.semantics { testTag = "hub_chat_unavailable_banner" },
+                        )
+                        ToneButton(
+                            label = "语音采集",
+                            onClick = onOpenVoiceCapture,
+                            variant = ToneButtonVariant.Secondary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { testTag = "hub_voice_capture_btn" },
+                        )
+                    }
                 }
             }
 

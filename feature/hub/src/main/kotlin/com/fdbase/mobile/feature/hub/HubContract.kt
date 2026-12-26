@@ -91,5 +91,6 @@ sealed interface HubEffect {
     data class BrandUpdated(val brand: BrandConfig) : HubEffect
     data class OrgModeChanged(val mode: String?) : HubEffect
     data class PendingApprovalsCountChanged(val count: Int) : HubEffect
+    data object OpenVoiceCapture : HubEffect
     data object SessionExpired : HubEffect
 }

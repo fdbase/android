@@ -1,5 +1,6 @@
 package com.fdbase.mobile.feature.chat
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
@@ -15,8 +16,11 @@ import com.fdbase.mobile.core.model.ChatToolStep
 import com.fdbase.mobile.core.model.ChatToolStepStatus
 import com.fdbase.mobile.core.model.SseFrame
 import com.fdbase.mobile.core.model.ToneIrDocument
+import com.fdbase.mobile.core.network.ActiveServerSessionProvider
+import com.fdbase.mobile.core.network.CreateConversationRequest
 import com.fdbase.mobile.core.network.FdbNetworkJson
 import com.fdbase.mobile.core.network.FdbSseClient
+import com.fdbase.mobile.core.network.FdbSseClientProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.SendMessageRequest
 import com.fdbase.mobile.core.network.ServerEndpoint
@@ -26,6 +30,7 @@ import com.fdbase.mobile.core.network.TriggerConversationRunRequest
 import com.fdbase.mobile.core.toneir.DefaultToneIrValidator
 import com.fdbase.mobile.core.toneir.ToneIrActionStatus
 import com.fdbase.mobile.core.toneir.ToneIrParseResult
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.CancellationException
@@ -45,21 +50,69 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import java.util.UUID
+import javax.inject.Inject
 
-class ChatViewModel(
+@HiltViewModel
+class ChatViewModel internal constructor(
+    private val savedStateHandle: SavedStateHandle,
     private val endpoint: ServerEndpoint,
-    private val conversationId: String,
+    initialConversationId: String,
     private val apiClient: FdbaseApiClient,
     private val eventStreamSource: ChatEventStreamSource,
     private val offlineCacheStore: OfflineCacheStore,
-    private val initialTitle: String = "对话",
-    private val json: Json = FdbNetworkJson.instance,
-    private val actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient, json),
+    private val initialTitle: String,
+    private val json: Json,
+    private val actionExecutor: ToneIrActionExecutor,
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        activeServerProvider: ActiveServerSessionProvider,
+        apiClient: FdbaseApiClient,
+        sseClientProvider: FdbSseClientProvider,
+        offlineCacheStore: OfflineCacheStore,
+    ) : this(
+        savedStateHandle,
+        resolveEndpoint(savedStateHandle, activeServerProvider),
+        savedStateHandle.get<String>(KEY_CONVERSATION_ID).orEmpty(),
+        apiClient,
+        ChatEventStreamSource.from(
+            sseClientProvider.sseClientFor(resolveEndpoint(savedStateHandle, activeServerProvider).baseUrl),
+        ),
+        offlineCacheStore,
+        "对话",
+        FdbNetworkJson.instance,
+        ToneIrActionExecutor(apiClient, FdbNetworkJson.instance),
+    )
+
+    constructor(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        apiClient: FdbaseApiClient,
+        eventStreamSource: ChatEventStreamSource,
+        offlineCacheStore: OfflineCacheStore,
+        initialTitle: String = "对话",
+        json: Json = FdbNetworkJson.instance,
+        actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient, json),
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+    ) : this(
+        savedStateHandle,
+        endpoint,
+        conversationId,
+        apiClient,
+        eventStreamSource,
+        offlineCacheStore,
+        initialTitle,
+        json,
+        actionExecutor,
+    )
+
+    private var conversationId: String = initialConversationId
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
-            conversationId = conversationId,
+            conversationId = initialConversationId,
             title = initialTitle,
         ),
     )
@@ -70,9 +123,45 @@ class ChatViewModel(
 
     private var sseJob: Job? = null
     private var lastSeq: Long? = null
+    private var lastMarkedReadSeq: Long = 0L
+
+    fun bindConversation(targetConversationId: String) {
+        val clean = targetConversationId.trim()
+        if (clean.isEmpty()) {
+            loadMessages()
+            return
+        }
+        val changed = clean != conversationId
+        if (changed) {
+            disconnectStream()
+            conversationId = clean
+            savedStateHandle[KEY_CONVERSATION_ID] = clean
+            lastSeq = null
+            lastMarkedReadSeq = 0L
+            _uiState.update {
+                ChatUiState(
+                    conversationId = clean,
+                    title = initialTitle,
+                )
+            }
+        }
+        loadMessages()
+    }
 
     fun loadMessages() {
         viewModelScope.launch {
+            if (conversationId.isBlank()) {
+                val resolved = resolveOrCreateConversation()
+                if (resolved == null) return@launch
+                conversationId = resolved.id
+                savedStateHandle[KEY_CONVERSATION_ID] = resolved.id
+                _uiState.update {
+                    it.copy(
+                        conversationId = resolved.id,
+                        title = resolved.title.ifBlank { it.title },
+                    )
+                }
+            }
             val cachedTitle = if (_uiState.value.title == "对话") {
                 offlineCacheStore.readConversations(endpoint.serverId)
                     .firstOrNull { it.id == conversationId }
@@ -83,6 +172,7 @@ class ChatViewModel(
             }
             _uiState.update {
                 it.copy(
+                    conversationId = conversationId,
                     title = cachedTitle ?: it.title,
                     isLoading = true,
                     error = null,
@@ -102,6 +192,7 @@ class ChatViewModel(
                             error = null,
                         )
                     }
+                    markLatestReadIfNeeded(lastSeq)
                 }
 
                 is AppResult.Failure -> {
@@ -463,6 +554,7 @@ class ChatViewModel(
                             conversationId,
                             _uiState.value.messages.map { it.message },
                         )
+                        markLatestReadIfNeeded(lastSeq)
                     }
                 }
             }
@@ -619,6 +711,7 @@ class ChatViewModel(
                     conversationId,
                     _uiState.value.messages.map { it.message },
                 )
+                markLatestReadIfNeeded(lastSeq)
             }
 
             "room.stopped" -> {
@@ -897,7 +990,73 @@ class ChatViewModel(
         return null
     }
 
+    private suspend fun resolveOrCreateConversation(): com.fdbase.mobile.core.model.ConversationSummary? {
+        _uiState.update { it.copy(isLoading = true, error = null) }
+        when (val listRes = apiClient.listConversations(endpoint, limit = 1)) {
+            is AppResult.Success -> {
+                val existing = listRes.value.firstOrNull()
+                if (existing != null) return existing
+            }
+            is AppResult.Failure -> {
+                val err = listRes.error
+                if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                    _uiState.update { it.copy(isLoading = false, sessionRevoked = true, error = err) }
+                    _effects.send(ChatEffect.SessionRevoked)
+                    return null
+                }
+                if (isPluginUnavailableError(err)) {
+                    _uiState.update { it.copy(isLoading = false, isChatUnavailable = true, error = null) }
+                    return null
+                }
+                _uiState.update { it.copy(isLoading = false, error = err) }
+                return null
+            }
+        }
+        return when (val createRes = apiClient.createConversation(endpoint, CreateConversationRequest(title = "新对话"))) {
+            is AppResult.Success -> createRes.value
+            is AppResult.Failure -> {
+                val err = createRes.error
+                if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                    _uiState.update { it.copy(isLoading = false, sessionRevoked = true, error = err) }
+                    _effects.send(ChatEffect.SessionRevoked)
+                } else if (isPluginUnavailableError(err)) {
+                    _uiState.update { it.copy(isLoading = false, isChatUnavailable = true, error = null) }
+                } else {
+                    _uiState.update { it.copy(isLoading = false, error = err) }
+                }
+                null
+            }
+        }
+    }
+
+    private suspend fun markLatestReadIfNeeded(seq: Long?) {
+        val target = seq ?: return
+        if (conversationId.isBlank() || target <= 0L || target <= lastMarkedReadSeq) return
+        when (apiClient.markConversationRead(endpoint, conversationId, target)) {
+            is AppResult.Success -> lastMarkedReadSeq = target
+            is AppResult.Failure -> Unit
+        }
+    }
+
     companion object {
         private const val TAG = "ChatViewModel"
+        private const val KEY_SERVER_ID = "chat_server_id"
+        private const val KEY_BASE_URL = "chat_base_url"
+        private const val KEY_CONVERSATION_ID = "chat_conversation_id"
+
+        private fun resolveEndpoint(
+            savedStateHandle: SavedStateHandle,
+            activeServerProvider: ActiveServerSessionProvider,
+        ): ServerEndpoint {
+            val active = activeServerProvider.activeEndpoint
+            if (active != null) {
+                savedStateHandle[KEY_SERVER_ID] = active.serverId
+                savedStateHandle[KEY_BASE_URL] = active.baseUrl
+                return active
+            }
+            val savedId = savedStateHandle.get<String>(KEY_SERVER_ID).orEmpty()
+            val savedUrl = savedStateHandle.get<String>(KEY_BASE_URL).orEmpty()
+            return ServerEndpoint(serverId = savedId, baseUrl = savedUrl)
+        }
     }
 }

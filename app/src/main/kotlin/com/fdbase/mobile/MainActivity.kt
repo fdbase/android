@@ -13,30 +13,53 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.model.ThemeMode
 import com.fdbase.mobile.core.security.BiometricAuthResult
+import com.fdbase.mobile.core.security.BiometricCapability
 import com.fdbase.mobile.core.security.BiometricPromptHelper
+import com.fdbase.mobile.core.security.OidcPkceCoordinator
+import com.fdbase.mobile.feature.settings.ThemePreferenceStore
+import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.MutableStateFlow
+import javax.inject.Inject
 
+@AndroidEntryPoint
 class MainActivity : FragmentActivity() {
+
+    @Inject
+    lateinit var shellDependencies: FdbShellDependencies
+
+    @Inject
+    lateinit var themePreferenceStore: ThemePreferenceStore
+
+    @Inject
+    lateinit var oidcCoordinator: OidcPkceCoordinator
+
     private val pendingDeepLink = MutableStateFlow<String?>(null)
+    private var keepSplashScreen by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        val splashScreen = installSplashScreen()
+        splashScreen.setKeepOnScreenCondition { keepSplashScreen }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        captureDeepLink(intent)
+        // Only consume launch intent on fresh creation so configuration changes do not replay deep links.
+        if (savedInstanceState == null) {
+            captureDeepLink(intent)
+        }
 
-        val container = (application as FDBaseApplication).container
+        val initialThemeMode = themePreferenceStore.readCachedThemeModeSync()
 
         setContent {
-            val themeMode by container.themePreferenceStore.themeMode
-                .collectAsStateWithLifecycle(initialValue = ThemeMode.SYSTEM)
+            val themeMode by themePreferenceStore.themeMode
+                .collectAsStateWithLifecycle(initialValue = initialThemeMode)
             val darkTheme = when (themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
@@ -57,11 +80,12 @@ class MainActivity : FragmentActivity() {
             }
 
             FdbShellApp(
-                container = container,
+                deps = shellDependencies,
                 themeMode = themeMode,
                 pendingDeepLinkFlow = pendingDeepLink,
                 onConsumeDeepLink = { pendingDeepLink.value = null },
-                onLaunchCustomTab = { authUrl -> launchCustomTab(container, authUrl) },
+                onInitialRestoreComplete = { keepSplashScreen = false },
+                onLaunchCustomTab = { authUrl -> launchCustomTab(authUrl) },
                 onOpenExternalUrl = { url -> openExternalBrowser(url) },
                 onCopyText = { text -> copyToClipboard(text) },
                 onRequestBiometric = { title, subtitle, onResult ->
@@ -74,8 +98,8 @@ class MainActivity : FragmentActivity() {
                             BiometricAuthResult.Succeeded,
                             is BiometricAuthResult.NoCredentialsEnrolled -> onResult(true)
                             is BiometricAuthResult.Unavailable -> onResult(
-                                result.capability == com.fdbase.mobile.core.security.BiometricCapability.NOT_ENROLLED ||
-                                    result.capability == com.fdbase.mobile.core.security.BiometricCapability.NO_HARDWARE,
+                                result.capability == BiometricCapability.NOT_ENROLLED ||
+                                    result.capability == BiometricCapability.NO_HARDWARE,
                             )
                             BiometricAuthResult.Cancelled,
                             is BiometricAuthResult.HardwareUnavailable,
@@ -100,9 +124,9 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun launchCustomTab(container: FdbAppContainer, authorizationUrl: String) {
+    private fun launchCustomTab(authorizationUrl: String) {
         runCatching {
-            val customTabsIntent = container.oidcCoordinator.buildCustomTabsIntent()
+            val customTabsIntent = oidcCoordinator.buildCustomTabsIntent()
             customTabsIntent.launchUrl(this, Uri.parse(authorizationUrl))
         }.onFailure { err ->
             FdbLogger.w(TAG, "Unable to open Chrome Custom Tabs; falling back to external browser", err)

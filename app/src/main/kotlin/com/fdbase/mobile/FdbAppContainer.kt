@@ -51,6 +51,8 @@ import com.fdbase.mobile.core.network.MutableAppForegroundState
 import com.fdbase.mobile.core.network.OkHttpCaptureSessionSyncClient
 import com.fdbase.mobile.core.network.OkHttpFdbaseApiClient
 import com.fdbase.mobile.core.network.OntologyActionExecuteResponse
+import com.fdbase.mobile.core.network.OntologyBatchQueryRequest
+import com.fdbase.mobile.core.network.OntologyBatchQueryResponse
 import com.fdbase.mobile.core.network.PairCodeRedeemRequest
 import com.fdbase.mobile.core.network.PairCodeRedeemResponse
 import com.fdbase.mobile.core.network.SendMessageRequest
@@ -69,6 +71,7 @@ import com.fdbase.mobile.core.voicecapture.AndroidAudioRecordInputSource
 import com.fdbase.mobile.core.voicecapture.AndroidAudioRouteMonitor
 import com.fdbase.mobile.core.voicecapture.AndroidHardwareAudioEffectsController
 import com.fdbase.mobile.core.voicecapture.AndroidMicrophoneForegroundController
+import com.fdbase.mobile.core.voicecapture.AndroidPhoneCallStateObserver
 import com.fdbase.mobile.core.voicecapture.VoiceCaptureEngine
 import com.fdbase.mobile.feature.chat.ChatEventStreamSource
 import com.fdbase.mobile.feature.settings.DataStoreThemePreferenceStore
@@ -216,6 +219,7 @@ class FdbAppContainer(
                 hardwareEffectsController = AndroidHardwareAudioEffectsController(),
                 audioInputSource = AndroidAudioRecordInputSource(),
                 syncClient = captureSessionSyncClient(baseUrl),
+                phoneCallObserver = AndroidPhoneCallStateObserver(appContext),
             )
         }
 
@@ -522,4 +526,10 @@ private class HostRoutingFdbaseApiClient(
             request = request,
             idempotencyKey = idempotencyKey,
         )
+
+    override suspend fun batchQueryOntology(
+        endpoint: ServerEndpoint,
+        request: OntologyBatchQueryRequest,
+    ): AppResult<OntologyBatchQueryResponse> =
+        clientFor(endpoint.baseUrl).batchQueryOntology(endpoint = endpoint, request = request)
 }

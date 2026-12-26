@@ -71,6 +71,14 @@ class DynamicPluginContractTest {
             MobileFallbackMode.TONE_IR_COMPACT,
             json.decodeFromString<MobileFallbackPolicy>("""{"mode":"tone_ir_compact","title_zh":"精简视图"}""").mode,
         )
+        assertEquals(
+            MobileFallbackMode.TONE_IR_COMPACT,
+            json.decodeFromString<MobileFallbackPolicy>(""""tone_ir"""").mode,
+        )
+        assertEquals(
+            MobileFallbackMode.TONE_IR_COMPACT,
+            json.decodeFromString<MobileFallbackPolicy>("""{"mode":"tone_ir","title_zh":"原生视图"}""").mode,
+        )
         val encodedCompact = json.encodeToString(
             MobileFallbackPolicy.serializer(),
             MobileFallbackPolicy(mode = MobileFallbackMode.TONE_IR_COMPACT, titleZh = "精简视图"),

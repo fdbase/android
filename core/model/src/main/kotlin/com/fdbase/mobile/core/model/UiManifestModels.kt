@@ -69,7 +69,7 @@ object MobileFallbackPolicySerializer : KSerializer<MobileFallbackPolicy> {
     private fun parseMode(raw: String?): MobileFallbackMode = when (raw?.trim()?.lowercase()) {
         "summary_card" -> MobileFallbackMode.SUMMARY_CARD
         "link" -> MobileFallbackMode.LINK
-        "tone_ir_compact" -> MobileFallbackMode.TONE_IR_COMPACT
+        "tone_ir_compact", "tone_ir" -> MobileFallbackMode.TONE_IR_COMPACT
         "hide", "hidden", null, "" -> MobileFallbackMode.HIDE
         else -> MobileFallbackMode.HIDE
     }

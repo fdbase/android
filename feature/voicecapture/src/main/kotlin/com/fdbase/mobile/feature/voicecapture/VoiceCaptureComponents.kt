@@ -396,7 +396,12 @@ fun VoiceCaptureControlPanel(
                 style = ToneTheme.typography.xs.tabularNums(),
             )
             ToneText(
-                text = "已封存分片：${uiState.sealedSegmentCount} · 中断恢复：${uiState.interruptionCount} 次 · 路由切换：${uiState.routeHistory.size} 次",
+                text = "已封存分片：${uiState.sealedSegmentCount} · 中断恢复：${uiState.interruptionCount} 次",
+                color = colors.inkMuted,
+                style = ToneTheme.typography.xs.tabularNums(),
+            )
+            ToneText(
+                text = "路由切换：${uiState.routeHistory.size} 次",
                 color = colors.inkMuted,
                 style = ToneTheme.typography.xs.tabularNums(),
             )

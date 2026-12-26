@@ -32,6 +32,18 @@ jobs:
           set -euo pipefail
           python3 -m unittest scripts/test_generate_tone_tokens.py -v
 
+  constitution:
+    name: Android HCI v2.0 & Constitution Static Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Run Android source-level HCI v2.0 & constitution static checks
+        run: |
+          set -euo pipefail
+          python3 scripts/check-android-constitution.py
+
   android:
     name: Android Native (Kotlin/Compose — JDK 21)
     runs-on: ubuntu-latest
@@ -56,7 +68,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [hygiene, android]
+    needs: [hygiene, constitution, android]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -64,12 +76,17 @@ jobs:
       - name: Enforce aggregate CI Gate
         env:
           HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          CONSTITUTION_RESULT: ${{ needs.constitution.result }}
           ANDROID_RESULT: ${{ needs.android.result }}
         run: |
           set -euo pipefail
-          echo "hygiene=${HYGIENE_RESULT}, android=${ANDROID_RESULT}"
+          echo "hygiene=${HYGIENE_RESULT}, constitution=${CONSTITUTION_RESULT}, android=${ANDROID_RESULT}"
           if [[ "${HYGIENE_RESULT}" != "success" ]]; then
             echo "::error::Android Repo Hygiene failed (${HYGIENE_RESULT})"
+            exit 1
+          fi
+          if [[ "${CONSTITUTION_RESULT}" != "success" ]]; then
+            echo "::error::Android HCI v2.0 & Constitution Gate failed (${CONSTITUTION_RESULT})"
             exit 1
           fi
           if [[ "${ANDROID_RESULT}" != "success" ]]; then

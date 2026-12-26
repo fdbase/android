@@ -243,6 +243,11 @@ class ToneIrRendererRobolectricTest {
         assertEquals(mapOf("fld_status" to "待审批"), capturedFilter)
 
         composeRule.onNodeWithText("第 1 / 3 页 · 共 45 条").performScrollTo().assertIsDisplayed()
+
+        // Switch to virtualized LazyColumn table mode and verify first row renders cleanly
+        composeRule.onNodeWithText("表格").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("ORD-0").assertIsDisplayed()
     }
 
     @Test

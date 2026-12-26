@@ -387,3 +387,97 @@ data class OntologyActionExecuteResponse(
     val approvalId: String? = null,
     val message: String? = null,
 )
+
+// --- Dynamic Ontology Data Binding (`POST /api/v1/ontology/batch-query`) ---
+
+@Serializable
+data class OntologyFilterClause(
+    val property: String,
+    val op: String,
+    val value: JsonElement,
+)
+
+@Serializable
+data class OntologySortSpec(
+    val property: String,
+    val desc: Boolean = false,
+)
+
+@Serializable
+data class OntologyAggregateSpec(
+    val alias: String,
+    val op: String,
+    val property: String? = null,
+)
+
+@Serializable
+data class OntologyBatchQueryItem(
+    val key: String? = null,
+    @SerialName("space_slug")
+    val spaceSlug: String? = null,
+    val namespace: String,
+    @SerialName("object_type")
+    val objectType: String,
+    val filters: List<OntologyFilterClause> = emptyList(),
+    val where: Map<String, JsonElement>? = null,
+    val sort: List<OntologySortSpec> = emptyList(),
+    val aggregates: List<OntologyAggregateSpec> = emptyList(),
+    val limit: Int? = null,
+    val offset: Int? = null,
+)
+
+@Serializable
+data class OntologyBatchQueryRequest(
+    @SerialName("space_slug")
+    val spaceSlug: String? = null,
+    val queries: List<OntologyBatchQueryItem>,
+)
+
+@Serializable
+data class OntologyObjectInstance(
+    val uri: String = "",
+    @SerialName("ontology_uri")
+    val ontologyUri: String = "",
+    val namespace: String = "",
+    @SerialName("object_type")
+    val objectType: String = "",
+    val id: String = "",
+    val title: String? = null,
+    @SerialName("backing_kind")
+    val backingKind: String = "",
+    @SerialName("backing_uri")
+    val backingUri: String? = null,
+    val properties: Map<String, JsonElement> = emptyMap(),
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class OntologyQueryObjectsResult(
+    @SerialName("ontology_uri")
+    val ontologyUri: String = "",
+    val namespace: String = "",
+    @SerialName("object_type")
+    val objectType: String = "",
+    @SerialName("backing_kind")
+    val backingKind: String = "",
+    val items: List<OntologyObjectInstance> = emptyList(),
+    val total: Int = 0,
+    @SerialName("has_more")
+    val hasMore: Boolean = false,
+    val aggregations: Map<String, JsonElement> = emptyMap(),
+)
+
+@Serializable
+data class OntologyBatchQueryItemResult(
+    val key: String? = null,
+    val index: Int = 0,
+    val result: OntologyQueryObjectsResult? = null,
+    val error: String? = null,
+    val code: String? = null,
+)
+
+@Serializable
+data class OntologyBatchQueryResponse(
+    val results: List<OntologyBatchQueryItemResult> = emptyList(),
+)

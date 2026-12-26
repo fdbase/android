@@ -59,6 +59,31 @@ fun summarizeToolStepsL0(steps: List<ChatToolStep>): String? {
     }
 }
 
+/**
+ * Returns `true` only when the conversation contains at least two distinct non-user senders
+ * (multi-Agent or group room), preventing redundant label noise in single-Agent 1v1 chats.
+ */
+fun shouldShowAssistantSenderLabels(messages: List<ChatMessageUiItem>): Boolean {
+    val distinctSenders = messages
+        .asSequence()
+        .map { it.message }
+        .filter { it.role != com.fdbase.mobile.core.model.ChatMessageRole.USER }
+        .mapNotNull { it.senderName?.trim()?.takeIf { name -> name.isNotEmpty() } }
+        .map { it.lowercase() }
+        .toSet()
+    return distinctSenders.size >= 2
+}
+
+fun resolveAssistantSenderLabel(
+    message: ChatMessage,
+    showSenderLabels: Boolean,
+): String? {
+    if (!showSenderLabels || message.role == com.fdbase.mobile.core.model.ChatMessageRole.USER) {
+        return null
+    }
+    return message.senderName?.trim()?.takeIf { it.isNotEmpty() }
+}
+
 @Immutable
 data class ChatUiState(
     val conversationId: String = "",

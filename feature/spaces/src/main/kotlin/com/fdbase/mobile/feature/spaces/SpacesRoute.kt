@@ -36,10 +36,12 @@ import com.fdbase.mobile.core.tone.ToneBadge
 import com.fdbase.mobile.core.tone.ToneButton
 import com.fdbase.mobile.core.tone.ToneButtonVariant
 import com.fdbase.mobile.core.tone.ToneCard
+import com.fdbase.mobile.core.tone.ToneChip
 import com.fdbase.mobile.core.tone.ToneDivider
 import com.fdbase.mobile.core.tone.ToneEmptyState
 import com.fdbase.mobile.core.tone.ToneIconButton
 import com.fdbase.mobile.core.tone.ToneInlineBanner
+import com.fdbase.mobile.core.tone.ToneMarkdownText
 import com.fdbase.mobile.core.tone.ToneSemanticTone
 import com.fdbase.mobile.core.tone.ToneSpinner
 import com.fdbase.mobile.core.tone.ToneText
@@ -124,6 +126,8 @@ fun SpacesRoute(
         onSubmitToneForm = viewModel::submitToneForm,
         onDecideToneApproval = viewModel::decideToneApproval,
         onDismissActionStatus = viewModel::dismissActionStatus,
+        onMarkdownPreviewModeChanged = viewModel::setMarkdownPreviewMode,
+        onMarkdownLinkClick = viewModel::onMarkdownLinkClick,
         modifier = modifier,
     )
 }
@@ -147,6 +151,8 @@ fun SpacesScreen(
     onSubmitToneForm: (slotId: String, pluginSlug: String?, actionUri: String?, values: Map<String, String>) -> Unit = { _, _, _, _ -> },
     onDecideToneApproval: (slotId: String, pluginSlug: String?, blockId: String, actionUri: String?, approve: Boolean, note: String?) -> Unit = { _, _, _, _, _, _ -> },
     onDismissActionStatus: (String) -> Unit = {},
+    onMarkdownPreviewModeChanged: (MarkdownPreviewMode) -> Unit = {},
+    onMarkdownLinkClick: (String) -> Unit = {},
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
@@ -155,6 +161,8 @@ fun SpacesScreen(
         SpacesPane.LIST -> "空间"
         SpacesPane.TREE -> state.activeSpace?.name ?: "文件浏览"
         SpacesPane.FILE_PREVIEW -> state.previewFile?.name?.takeIf { it.isNotBlank() }
+            ?: state.previewBinaryFile?.name?.takeIf { it.isNotBlank() }
+            ?: state.previewFileName?.takeIf { it.isNotBlank() }
             ?: state.previewFile?.path?.substringAfterLast("/")
             ?: "文档预览"
         SpacesPane.SEARCH -> "搜索结果"
@@ -162,6 +170,8 @@ fun SpacesScreen(
     val topSubtitle = when (state.pane) {
         SpacesPane.TREE -> state.currentPath.takeIf { it.isNotBlank() }
         SpacesPane.FILE_PREVIEW -> state.previewFile?.path?.takeIf { it.isNotBlank() }
+            ?: state.previewBinaryFile?.path?.takeIf { it.isNotBlank() }
+            ?: state.previewFilePath?.takeIf { it.isNotBlank() }
         else -> null
     }
 
@@ -448,7 +458,8 @@ fun SpacesScreen(
 
                 SpacesPane.FILE_PREVIEW -> {
                     val file = state.previewFile
-                    if (state.isLoading && file == null) {
+                    val binary = state.previewBinaryFile
+                    if (state.isLoading && file == null && binary == null) {
                         item(key = "file_loading") {
                             Row(
                                 modifier = Modifier
@@ -460,19 +471,36 @@ fun SpacesScreen(
                                 ToneSpinner(contentDescription = "正在读取文档")
                                 Spacer(modifier = Modifier.width(spacing.space2))
                                 ToneText(
-                                    text = "正在读取文档内容…",
+                                    text = "正在读取文件内容…",
                                     color = colors.inkMuted,
                                     style = ToneTheme.typography.sm,
                                 )
                             }
                         }
+                    } else if (binary != null && state.previewMediaKind == SpacePreviewMediaKind.IMAGE) {
+                        item(key = "image_preview_card") {
+                            NativeImagePreviewCard(
+                                binary = binary,
+                                sizeLabel = formatFileSize(binary.sizeBytes),
+                            )
+                        }
+                    } else if (binary != null && state.previewMediaKind == SpacePreviewMediaKind.PDF) {
+                        item(key = "pdf_preview_card") {
+                            NativePdfPreviewCard(
+                                binary = binary,
+                                sizeLabel = formatFileSize(binary.sizeBytes),
+                            )
+                        }
                     } else if (file != null) {
+                        val isMarkdown = state.previewMediaKind == SpacePreviewMediaKind.MARKDOWN ||
+                            SpaceFilePreviewSupport.isMarkdownFile(file.path, file.mimeType)
                         item(key = "file_preview_card") {
                             ToneCard(modifier = Modifier.fillMaxWidth()) {
                                 Column(verticalArrangement = Arrangement.spacedBy(spacing.space3)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         ToneBadge(label = "只读预览", tone = ToneSemanticTone.Neutral)
                                         if (file.sizeBytes > 0L) {
@@ -483,16 +511,54 @@ fun SpacesScreen(
                                             )
                                         }
                                     }
+                                    if (isMarkdown) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            ToneChip(
+                                                label = "渲染预览",
+                                                selected = state.markdownPreviewMode == MarkdownPreviewMode.RENDERED,
+                                                onClick = { onMarkdownPreviewModeChanged(MarkdownPreviewMode.RENDERED) },
+                                                modifier = Modifier.semantics { testTag = "spaces_md_rendered_chip" },
+                                            )
+                                            ToneChip(
+                                                label = "原始文本",
+                                                selected = state.markdownPreviewMode == MarkdownPreviewMode.RAW,
+                                                onClick = { onMarkdownPreviewModeChanged(MarkdownPreviewMode.RAW) },
+                                                modifier = Modifier.semantics { testTag = "spaces_md_raw_chip" },
+                                            )
+                                        }
+                                    }
                                     ToneDivider(subtle = true)
-                                    ToneText(
-                                        text = file.content.ifBlank { "（该文件内容为空）" },
-                                        color = colors.ink,
-                                        style = if (isCodeOrMarkdown(file.path, file.mimeType)) {
-                                            ToneTheme.typography.code
+                                    if (isMarkdown && state.markdownPreviewMode == MarkdownPreviewMode.RENDERED) {
+                                        if (file.content.isBlank()) {
+                                            ToneText(
+                                                text = "（该文件内容为空）",
+                                                color = colors.inkMuted,
+                                                style = ToneTheme.typography.base,
+                                            )
                                         } else {
-                                            ToneTheme.typography.base
-                                        },
-                                    )
+                                            ToneMarkdownText(
+                                                markdown = file.content,
+                                                color = colors.ink,
+                                                baseStyle = ToneTheme.typography.base,
+                                                onLinkClick = onMarkdownLinkClick,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                        }
+                                    } else {
+                                        ToneText(
+                                            text = file.content.ifBlank { "（该文件内容为空）" },
+                                            color = colors.ink,
+                                            style = if (isMarkdown || isCodeFile(file.path, file.mimeType)) {
+                                                ToneTheme.typography.code
+                                            } else {
+                                                ToneTheme.typography.base
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -567,7 +633,7 @@ private fun formatFileSize(bytes: Long): String = when {
     else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
 
-private fun isCodeOrMarkdown(path: String, mimeType: String?): Boolean {
+private fun isCodeFile(path: String, mimeType: String?): Boolean {
     val lower = path.lowercase()
     return lower.endsWith(".json") ||
         lower.endsWith(".yaml") ||

@@ -383,6 +383,29 @@ class OkHttpFdbaseApiClient(
         )
     }
 
+    override suspend fun fetchSpaceFileBytes(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+        maxBytes: Int,
+    ): AppResult<SpaceFileBinary> {
+        val cleanSlug = try {
+            sanitizePathSegment(spaceSlug, "space_slug")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid space_slug", ex.message)
+        }
+        if (maxBytes <= 0) {
+            return validationFailure("Invalid maxBytes", "maxBytes must be positive")
+        }
+        return executeAuthenticatedBoundedBinaryFile(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "spaces", cleanSlug, "file"),
+            queryParams = mapOf("path" to path),
+            requestedPath = path,
+            maxBytes = maxBytes,
+        )
+    }
+
     override suspend fun search(
         endpoint: ServerEndpoint,
         query: String,
@@ -1195,6 +1218,93 @@ class OkHttpFdbaseApiClient(
         val truncated: Boolean,
     )
 
+    private suspend fun executeAuthenticatedBoundedBinaryFile(
+        endpoint: ServerEndpoint,
+        pathSegments: List<String>,
+        queryParams: Map<String, String>,
+        requestedPath: String,
+        maxBytes: Int,
+    ): AppResult<SpaceFileBinary> = withContext(ioDispatcher) {
+        try {
+            val url = buildUrl(endpoint.baseUrl, pathSegments, queryParams)
+            val gate = authGateFor(endpoint.serverId)
+            var attempt = 0
+            while (true) {
+                val generation = gate.generation.get()
+                val request = buildRequest(
+                    url = url,
+                    method = "GET",
+                    bodyJson = null,
+                    endpoint = endpoint,
+                    includeOriginHeader = true,
+                    extraHeaders = mapOf("Accept" to "*/*"),
+                )
+                httpClient.newCall(request).execute().use { response ->
+                    val status = response.code
+                    if (status == 401 && attempt == 0) {
+                        val recovered = gate.handleUnauthorized(generation) {
+                            unauthorizedHandler.onUnauthorized(endpoint.serverId)
+                        }
+                        if (recovered) {
+                            attempt++
+                            continue
+                        }
+                    }
+
+                    val contentType = response.header("Content-Type").orEmpty()
+                    val mimeType = contentType.substringBefore(";").trim().lowercase()
+                    if (!response.isSuccessful) {
+                        val errorBytes = readBoundedBytes(response, MAX_ERROR_BODY_BYTES).bytes
+                        val failure = NetworkErrorMapper.parseHttpFailure(
+                            status = status,
+                            contentType = contentType,
+                            body = errorBytes.toString(Charsets.UTF_8),
+                            json = json,
+                        )
+                        return@withContext AppResult.Failure(NetworkErrorMapper.toHumanError(failure, errorLocale))
+                    }
+
+                    val declaredLength = response.header("Content-Length")?.toLongOrNull()
+                    if (declaredLength != null && declaredLength > maxBytes.toLong()) {
+                        return@withContext AppResult.Failure(
+                            NetworkErrorMapper.toHumanError(
+                                UnexpectedHttpStatusException(413, "space_file_binary_exceeds_limit"),
+                                errorLocale,
+                            ),
+                        )
+                    }
+
+                    val readResult = readBoundedBytes(response, maxBytes)
+                    if (readResult.truncated) {
+                        return@withContext AppResult.Failure(
+                            NetworkErrorMapper.toHumanError(
+                                UnexpectedHttpStatusException(413, "space_file_binary_exceeds_limit"),
+                                errorLocale,
+                            ),
+                        )
+                    }
+
+                    return@withContext AppResult.Success(
+                        SpaceFileBinary(
+                            path = requestedPath,
+                            name = requestedPath.substringAfterLast('/'),
+                            bytes = readResult.bytes,
+                            mimeType = mimeType.ifBlank { null },
+                            sizeBytes = readResult.bytes.size.toLong(),
+                            etag = response.header("ETag"),
+                        ),
+                    )
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            AppResult.Failure(NetworkErrorMapper.toHumanError(IllegalStateException("Unreachable"), errorLocale))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppResult.Failure(NetworkErrorMapper.toHumanError(t, errorLocale))
+        }
+    }
+
     private fun readBoundedBytes(response: Response, maxBytes: Int): BoundedReadResult {
         val source = response.body.source()
         val buffer = java.io.ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
@@ -1913,6 +2023,7 @@ class OkHttpFdbaseApiClient(
         fallbackConversationId: String,
     ): ChatMessage? {
         val obj = element as? JsonObject ?: return null
+        val resolvedSenderName = extractChatSenderName(obj)
         // Try direct model decode first if canonical fields (content + role) are present
         val direct = runCatching {
             if (obj.containsKey("content") && obj.containsKey("role") && obj["id"] is JsonPrimitive) {
@@ -1921,7 +2032,13 @@ class OkHttpFdbaseApiClient(
                 null
             }
         }.getOrNull()
-        if (direct != null) return direct
+        if (direct != null) {
+            return if (direct.senderName.isNullOrBlank() && resolvedSenderName != null) {
+                direct.copy(senderName = resolvedSenderName)
+            } else {
+                direct
+            }
+        }
 
         val id = obj["id"]?.asStringOrNull() ?: return null
         val convId = obj["conversation_id"]?.asStringOrNull() ?: fallbackConversationId
@@ -1949,7 +2066,30 @@ class OkHttpFdbaseApiClient(
             runId = obj["run_id"]?.asStringOrNull(),
             isStreaming = isStreaming,
             seq = obj["seq"]?.asLongOrNull(),
+            senderName = resolvedSenderName,
         )
+    }
+
+    private fun extractChatSenderName(obj: JsonObject): String? {
+        val directCandidates = listOf(
+            obj["sender_name"],
+            obj["agent_name"],
+            obj["author_display_name"],
+            obj["sender_display_name"],
+            obj["agent_display_name"],
+            obj["agent_slug"],
+        )
+        for (candidate in directCandidates) {
+            val text = candidate?.asStringOrNull()?.trim()
+            if (!text.isNullOrEmpty()) return text
+        }
+        val senderObj = obj["sender"] as? JsonObject
+        if (senderObj != null) {
+            val nested = senderObj["display_name"]?.asStringOrNull()?.trim()
+                ?: senderObj["name"]?.asStringOrNull()?.trim()
+            if (!nested.isNullOrEmpty()) return nested
+        }
+        return null
     }
 
     private fun parseToolSteps(obj: JsonObject): List<ChatToolStep> {

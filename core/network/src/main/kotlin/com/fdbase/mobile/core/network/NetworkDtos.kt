@@ -162,6 +162,36 @@ data class SpaceFileContent(
     val truncated: Boolean = false,
 )
 
+data class SpaceFileBinary(
+    val path: String,
+    val name: String = path.substringAfterLast('/'),
+    val bytes: ByteArray,
+    val mimeType: String? = null,
+    val sizeBytes: Long = bytes.size.toLong(),
+    val etag: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SpaceFileBinary) return false
+        return path == other.path &&
+            name == other.name &&
+            bytes.contentEquals(other.bytes) &&
+            mimeType == other.mimeType &&
+            sizeBytes == other.sizeBytes &&
+            etag == other.etag
+    }
+
+    override fun hashCode(): Int {
+        var result = path.hashCode()
+        result = 31 * result + name.hashCode()
+        result = 31 * result + bytes.contentHashCode()
+        result = 31 * result + (mimeType?.hashCode() ?: 0)
+        result = 31 * result + sizeBytes.hashCode()
+        result = 31 * result + (etag?.hashCode() ?: 0)
+        return result
+    }
+}
+
 @Serializable
 data class CreateConversationRequest(
     val title: String? = null,

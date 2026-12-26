@@ -98,6 +98,23 @@ interface FdbaseApiClient : CapabilitiesApi {
         path: String,
     ): AppResult<SpaceFileContent>
 
+    suspend fun fetchSpaceFileBytes(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+        maxBytes: Int = DEFAULT_MAX_BINARY_FILE_BYTES,
+    ): AppResult<SpaceFileBinary> = AppResult.Failure(
+        HumanError(
+            title = "当前环境暂不支持二进制文件预览",
+            message = "请升级客户端或联系管理员确认服务配置。",
+            recoveryAction = ErrorRecoveryAction.DISMISS,
+        ),
+    )
+
+    companion object {
+        const val DEFAULT_MAX_BINARY_FILE_BYTES: Int = 10 * 1024 * 1024
+    }
+
     suspend fun search(
         endpoint: ServerEndpoint,
         query: String,

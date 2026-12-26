@@ -226,6 +226,7 @@ fun ChatScreen(
                     )
                 }
             } else {
+                val showAssistantSenderLabels = shouldShowAssistantSenderLabels(state.messages)
                 items(
                     items = state.messages,
                     key = { it.message.id },
@@ -233,6 +234,7 @@ fun ChatScreen(
                 ) { item ->
                     ChatMessageItemView(
                         item = item,
+                        senderLabel = resolveAssistantSenderLabel(item.message, showAssistantSenderLabels),
                         actionStatus = state.actionStatusByMessageId[item.message.id] ?: ToneIrActionStatus.Idle,
                         onOpenDeepLink = onOpenDeepLink,
                         onOpenApprovalBanner = onOpenApprovalBanner,
@@ -298,6 +300,7 @@ fun ChatScreen(
 @Composable
 private fun ChatMessageItemView(
     item: ChatMessageUiItem,
+    senderLabel: String?,
     actionStatus: ToneIrActionStatus,
     onOpenDeepLink: (String) -> Unit,
     onOpenApprovalBanner: (String?) -> Unit,
@@ -367,6 +370,16 @@ private fun ChatMessageItemView(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(spacing.space2),
             ) {
+                if (!senderLabel.isNullOrBlank()) {
+                    ToneText(
+                        text = senderLabel,
+                        color = colors.inkMuted,
+                        style = ToneTheme.typography.xs,
+                        modifier = Modifier
+                            .padding(start = spacing.space1)
+                            .semantics { testTag = "chat_sender_label_${msg.id}" },
+                    )
+                }
                 // Aggregated L0 human summary for tool steps + L2 engineering disclosure
                 val l0Summary = item.l0ToolSummary
                 if (l0Summary != null) {

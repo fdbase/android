@@ -31,6 +31,8 @@ import com.fdbase.mobile.core.network.FdbSseClientProvider
 import com.fdbase.mobile.core.network.FdbaseApiClient
 import com.fdbase.mobile.core.network.SendMessageRequest
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.network.SteerAgentRunRequest
+import com.fdbase.mobile.core.network.SubmitClarificationRequest
 import com.fdbase.mobile.core.network.ToneIrActionExecutor
 import com.fdbase.mobile.core.network.ToneIrActionOutcome
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
@@ -52,10 +54,12 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import java.util.UUID
 import javax.inject.Inject
@@ -73,6 +77,8 @@ class ChatViewModel internal constructor(
     private val json: Json,
     private val actionExecutor: ToneIrActionExecutor,
     private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
+    private val runEventStreamSource: AgentRunEventStreamSource? = null,
+    streamFlushIntervalMs: Long = StreamingTurnBuffer.DEFAULT_FLUSH_INTERVAL_MS,
 ) : ViewModel() {
 
     @Inject
@@ -96,6 +102,9 @@ class ChatViewModel internal constructor(
         initialTitle = "对话",
         json = FdbNetworkJson.instance,
         actionExecutor = ToneIrActionExecutor(apiClient, FdbNetworkJson.instance),
+        runEventStreamSource = AgentRunEventStreamSource.from(
+            sseClientProvider.sseClientFor(resolveEndpoint(savedStateHandle, activeServerProvider).baseUrl),
+        ),
     )
 
     constructor(
@@ -110,6 +119,8 @@ class ChatViewModel internal constructor(
         savedStateHandle: SavedStateHandle = SavedStateHandle(),
         outboxSyncScheduler: OutboxSyncScheduler = OutboxSyncScheduler.NoOp,
         clockEpochMs: () -> Long = { System.currentTimeMillis() },
+        runEventStreamSource: AgentRunEventStreamSource? = null,
+        streamFlushIntervalMs: Long = StreamingTurnBuffer.DEFAULT_FLUSH_INTERVAL_MS,
     ) : this(
         savedStateHandle = savedStateHandle,
         endpoint = endpoint,
@@ -122,9 +133,17 @@ class ChatViewModel internal constructor(
         json = json,
         actionExecutor = actionExecutor,
         clockEpochMs = clockEpochMs,
+        runEventStreamSource = runEventStreamSource,
+        streamFlushIntervalMs = streamFlushIntervalMs,
     )
 
     private var conversationId: String = initialConversationId
+
+    private val ledger = ThreadStateLedger()
+    private val streamingBuffer = StreamingTurnBuffer(
+        scope = viewModelScope,
+        flushIntervalMs = streamFlushIntervalMs,
+    )
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
@@ -140,13 +159,38 @@ class ChatViewModel internal constructor(
     private var sseJob: Job? = null
     private var cacheObserveJob: Job? = null
     private var observedConversationId: String? = null
-    private var lastSeq: Long? = null
+
+    // Dual cursors: SSE stream cursor vs persisted message cursor
+    private var lastSseSeq: Long? = null
+    private var lastSseEventId: String? = null
+    private var lastMessageSeq: Long? = null
     private var lastMarkedReadSeq: Long = 0L
 
+    private var pendingStreamingToneIr: ToneIrDocument? = null
+    private var lastMonotonicMs: Long = 0L
+
     init {
+        viewModelScope.launch {
+            streamingBuffer.state.collect { turn ->
+                _uiState.update { state ->
+                    if (state.streamingTurn === turn) state else state.copy(streamingTurn = turn)
+                }
+            }
+        }
         if (initialConversationId.isNotBlank()) {
             startObservingConversationCache(initialConversationId)
         }
+    }
+
+    private fun nextMonotonicMs(): Long {
+        val raw = clockEpochMs()
+        val next = if (raw > lastMonotonicMs) raw else lastMonotonicMs + 1L
+        lastMonotonicMs = next
+        return next
+    }
+
+    fun setForeground(isForeground: Boolean) {
+        streamingBuffer.setForeground(isForeground)
     }
 
     fun bindConversation(targetConversationId: String) {
@@ -157,17 +201,31 @@ class ChatViewModel internal constructor(
         }
         val changed = clean != conversationId
         if (changed) {
-            disconnectStream()
+            applyThreadGeneratingEvent(
+                wasGenerating = _uiState.value.isStreaming,
+                event = ThreadGeneratingEvent(generating = false, reason = "reset"),
+                onReset = {
+                    disconnectStream()
+                    streamingBuffer.clear()
+                    pendingStreamingToneIr = null
+                },
+            )
             conversationId = clean
             savedStateHandle[KEY_CONVERSATION_ID] = clean
-            lastSeq = null
+            ledger.setEntryFence(clean, nextMonotonicMs())
+            lastSseSeq = null
+            lastSseEventId = null
+            lastMessageSeq = null
             lastMarkedReadSeq = 0L
-            _uiState.update {
+            _uiState.update { state ->
                 ChatUiState(
                     conversationId = clean,
                     title = initialTitle,
+                    supportsSteerClarify = state.supportsSteerClarify,
                 )
             }
+        } else if (ledger.getEntryFence(clean) == null) {
+            ledger.setEntryFence(clean, nextMonotonicMs())
         }
         startObservingConversationCache(clean)
         loadMessages()
@@ -180,6 +238,7 @@ class ChatViewModel internal constructor(
                 if (resolved == null) return@launch
                 conversationId = resolved.id
                 savedStateHandle[KEY_CONVERSATION_ID] = resolved.id
+                ledger.setEntryFence(resolved.id, nextMonotonicMs())
                 _uiState.update {
                     it.copy(
                         conversationId = resolved.id,
@@ -187,10 +246,11 @@ class ChatViewModel internal constructor(
                     )
                 }
             }
-            startObservingConversationCache(conversationId)
+            val targetConvId = conversationId
+            startObservingConversationCache(targetConvId)
             val cachedTitle = if (_uiState.value.title == "对话") {
                 offlineCacheStore.readConversations(endpoint.serverId)
-                    .firstOrNull { it.id == conversationId }
+                    .firstOrNull { it.id == targetConvId }
                     ?.title
                     ?.takeIf { it.isNotBlank() }
             } else {
@@ -198,22 +258,68 @@ class ChatViewModel internal constructor(
             }
             _uiState.update {
                 it.copy(
-                    conversationId = conversationId,
+                    conversationId = targetConvId,
                     title = cachedTitle ?: it.title,
                     isLoading = true,
                     error = null,
                 )
             }
-            when (val result = apiClient.listMessages(endpoint, conversationId)) {
+
+            // Record request start timestamp BEFORE network call for L-04/L-05 fence & reconcile
+            val fetchRequestedAt = nextMonotonicMs()
+            when (val result = apiClient.listMessages(endpoint, targetConvId)) {
                 is AppResult.Success -> {
+                    if (targetConvId != conversationId) return@launch
                     val messages = result.value
-                    lastSeq = messages.mapNotNull { it.seq }.maxOrNull() ?: lastSeq
-                    offlineCacheStore.cacheMessages(endpoint.serverId, conversationId, messages)
-                    val pendingDrafts = readPendingDraftItemsForConversation(conversationId)
+                    val maxMsgSeq = messages.mapNotNull { it.seq }.maxOrNull()
+                    if (maxMsgSeq != null) {
+                        lastMessageSeq = maxOf(lastMessageSeq ?: Long.MIN_VALUE, maxMsgSeq)
+                        lastSseSeq = maxOf(lastSseSeq ?: Long.MIN_VALUE, maxMsgSeq)
+                    }
+                    offlineCacheStore.cacheMessages(endpoint.serverId, targetConvId, messages)
+                    val pendingDrafts = readPendingDraftItemsForConversation(targetConvId)
                     val combinedItems = mergeMessagesWithPendingDrafts(messages, pendingDrafts)
-                    _uiState.update {
-                        it.copy(
-                            messages = combinedItems.toImmutableList(),
+
+                    val entryFence = ledger.getEntryFence(targetConvId)
+                    val isGenuine = isGenuineEntryFetch(
+                        requestedAt = fetchRequestedAt,
+                        entryFence = entryFence,
+                        fromCache = false,
+                    )
+                    val decision = decideSnapshotApplication(
+                        SnapshotDecisionInput(
+                            isGenuineFetch = isGenuine,
+                            hasLiveState = _uiState.value.messages.isNotEmpty() || _uiState.value.isStreaming,
+                            isNewChatHandshake = false,
+                        ),
+                    )
+                    val nowMs = nextMonotonicMs()
+                    _uiState.update { state ->
+                        if (state.conversationId != targetConvId) return@update state
+                        val nextMessages = when (decision) {
+                            SnapshotDecisionAction.RECONCILE -> {
+                                val preservedIr = state.messages
+                                    .mapNotNull { item -> item.inlineToneIr?.let { item.message.id to it } }
+                                    .toMap()
+                                val snapshotWithIr = combinedItems.map { item ->
+                                    val ir = preservedIr[item.message.id]
+                                    if (ir != null && item.inlineToneIr == null) item.copy(inlineToneIr = ir) else item
+                                }
+                                ledger.reconcileSnapshot(
+                                    prev = state.messages,
+                                    snapshot = snapshotWithIr,
+                                    requestedAt = fetchRequestedAt,
+                                    nowMs = nowMs,
+                                    adapter = ChatMessageUiItemLedgerAdapter,
+                                    threadId = targetConvId,
+                                )
+                            }
+
+                            SnapshotDecisionAction.CACHE_METADATA,
+                            SnapshotDecisionAction.BLOCK -> state.messages
+                        }
+                        state.copy(
+                            messages = nextMessages.toImmutableList(),
                             isLoading = false,
                             isOffline = false,
                             isChatUnavailable = false,
@@ -223,7 +329,7 @@ class ChatViewModel internal constructor(
                     if (pendingDrafts.isNotEmpty()) {
                         outboxSyncScheduler.scheduleReplay(endpoint.serverId)
                     }
-                    markLatestReadIfNeeded(lastSeq)
+                    markLatestReadIfNeeded(lastMessageSeq)
                 }
 
                 is AppResult.Failure -> {
@@ -244,15 +350,28 @@ class ChatViewModel internal constructor(
                         }
                         return@launch
                     }
-                    val cached = offlineCacheStore.readMessages(endpoint.serverId, conversationId)
-                    val pendingDrafts = readPendingDraftItemsForConversation(conversationId)
+                    val cached = offlineCacheStore.readMessages(endpoint.serverId, targetConvId)
+                    val pendingDrafts = readPendingDraftItemsForConversation(targetConvId)
                     val combinedItems = mergeMessagesWithPendingDrafts(cached, pendingDrafts)
-                    _uiState.update {
-                        it.copy(
-                            messages = combinedItems.toImmutableList(),
+                    val nowMs = nextMonotonicMs()
+                    _uiState.update { state ->
+                        val reconciled = if (state.messages.isEmpty()) {
+                            combinedItems
+                        } else {
+                            ledger.reconcileSnapshot(
+                                prev = state.messages,
+                                snapshot = combinedItems,
+                                requestedAt = fetchRequestedAt,
+                                nowMs = nowMs,
+                                adapter = ChatMessageUiItemLedgerAdapter,
+                                threadId = targetConvId,
+                            )
+                        }
+                        state.copy(
+                            messages = reconciled.toImmutableList(),
                             isLoading = false,
                             isOffline = true,
-                            error = if (combinedItems.isNotEmpty()) null else err,
+                            error = if (reconciled.isNotEmpty()) null else err,
                         )
                     }
                 }
@@ -274,6 +393,217 @@ class ChatViewModel internal constructor(
             return
         }
 
+        // Route to /steer while a run is actively streaming and server supports steer/clarify
+        val activeRunId = currentState.activeRunId
+        if (currentState.isStreaming &&
+            !activeRunId.isNullOrBlank() &&
+            currentState.supportsSteerClarify &&
+            !currentState.isOffline
+        ) {
+            steerActiveRun(runId = activeRunId, content = trimmed)
+            return
+        }
+
+        viewModelScope.launch {
+            sendMessageInternal(trimmed)
+        }
+    }
+
+    private fun steerActiveRun(runId: String, content: String) {
+        val clientSendKey = UUID.randomUUID().toString()
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    composerInput = "",
+                    steerQueueDepth = state.steerQueueDepth + 1,
+                    error = null,
+                )
+            }
+            val result = apiClient.steerAgentRun(
+                endpoint = endpoint,
+                runId = runId,
+                request = SteerAgentRunRequest(
+                    content = content,
+                    clientSendKey = clientSendKey,
+                ),
+                idempotencyKey = clientSendKey,
+            )
+            when (result) {
+                is AppResult.Success -> {
+                    val serverDepth = result.value.queueDepth
+                    _uiState.update { state ->
+                        state.copy(
+                            steerQueueDepth = serverDepth ?: state.steerQueueDepth.coerceAtLeast(1),
+                        )
+                    }
+                }
+
+                is AppResult.Failure -> {
+                    val err = result.error
+                    val status = OutboxErrorClassifier.extractHttpStatus(err)
+                    when {
+                        err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN -> {
+                            _uiState.update { state ->
+                                state.copy(
+                                    steerQueueDepth = (state.steerQueueDepth - 1).coerceAtLeast(0),
+                                    sessionRevoked = true,
+                                    error = err,
+                                )
+                            }
+                            _effects.send(ChatEffect.SessionRevoked)
+                        }
+
+                        status == 409 -> {
+                            // Run already finished on server: finalize local streaming turn and
+                            // transparently fall back to normal message send.
+                            sseJob?.cancel()
+                            sseJob = null
+                            archiveStreamingTurn()
+                            _uiState.update { state ->
+                                state.copy(
+                                    steerQueueDepth = 0,
+                                    isStreaming = false,
+                                    activeRunId = null,
+                                )
+                            }
+                            sendMessageInternal(content)
+                        }
+
+                        status == 404 || status == 405 -> {
+                            // Legacy server without /steer: gracefully degrade & hide Steer/Clarify UI
+                            _uiState.update { state ->
+                                state.copy(
+                                    steerQueueDepth = (state.steerQueueDepth - 1).coerceAtLeast(0),
+                                    supportsSteerClarify = false,
+                                    activeClarification = null,
+                                    composerInput = if (state.composerInput.isBlank()) content else state.composerInput,
+                                    error = null,
+                                )
+                            }
+                        }
+
+                        else -> {
+                            _uiState.update { state ->
+                                state.copy(
+                                    steerQueueDepth = (state.steerQueueDepth - 1).coerceAtLeast(0),
+                                    composerInput = if (state.composerInput.isBlank()) content else state.composerInput,
+                                    error = err,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun submitClarification(selectedValues: List<String>, freeText: String) {
+        val currentClarify = _uiState.value.activeClarification ?: return
+        val cleanFreeText = freeText.trim()
+        val combinedAnswer = buildList {
+            addAll(selectedValues.map { it.trim() }.filter { it.isNotEmpty() })
+            if (cleanFreeText.isNotEmpty()) add(cleanFreeText)
+        }.joinToString("\n").takeIf { it.isNotBlank() }
+
+        if (combinedAnswer == null) return
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    activeClarification = state.activeClarification?.copy(isSubmitting = true),
+                    error = null,
+                )
+            }
+            val result = apiClient.submitAgentClarification(
+                endpoint = endpoint,
+                runId = currentClarify.runId,
+                questionId = currentClarify.questionId,
+                request = SubmitClarificationRequest(
+                    answer = combinedAnswer,
+                    selectedOptions = selectedValues,
+                    text = cleanFreeText.takeIf { it.isNotEmpty() },
+                ),
+                idempotencyKey = "clarify_${currentClarify.runId}_${currentClarify.questionId}",
+            )
+            when (result) {
+                is AppResult.Success -> {
+                    _uiState.update { state ->
+                        if (state.activeClarification?.questionId == currentClarify.questionId) {
+                            state.copy(activeClarification = null)
+                        } else {
+                            state
+                        }
+                    }
+                }
+
+                is AppResult.Failure -> {
+                    val err = result.error
+                    val status = OutboxErrorClassifier.extractHttpStatus(err)
+                    when {
+                        err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN -> {
+                            _uiState.update { state ->
+                                state.copy(
+                                    activeClarification = null,
+                                    sessionRevoked = true,
+                                    error = err,
+                                )
+                            }
+                            _effects.send(ChatEffect.SessionRevoked)
+                        }
+
+                        status == 404 || status == 405 -> {
+                            _uiState.update { state ->
+                                state.copy(
+                                    supportsSteerClarify = false,
+                                    activeClarification = null,
+                                    composerInput = mergeDraftIntoComposer(state.composerInput, cleanFreeText),
+                                    error = null,
+                                )
+                            }
+                        }
+
+                        else -> {
+                            _uiState.update { state ->
+                                state.copy(
+                                    activeClarification = state.activeClarification?.copy(isSubmitting = false),
+                                    error = err,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissClarification(uncommittedDraft: String) {
+        _uiState.update { state ->
+            state.copy(
+                activeClarification = null,
+                composerInput = mergeDraftIntoComposer(state.composerInput, uncommittedDraft),
+            )
+        }
+    }
+
+    fun preserveClarificationDraft(uncommittedDraft: String) {
+        val trimmed = uncommittedDraft.trim()
+        if (trimmed.isEmpty()) return
+        _uiState.update { state ->
+            state.copy(
+                composerInput = mergeDraftIntoComposer(state.composerInput, trimmed),
+            )
+        }
+    }
+
+    private fun mergeDraftIntoComposer(existing: String, draft: String): String {
+        val cleanDraft = draft.trim()
+        if (cleanDraft.isEmpty()) return existing
+        if (existing.isBlank()) return cleanDraft
+        if (existing.contains(cleanDraft)) return existing
+        return "$existing\n$cleanDraft"
+    }
+
+    private suspend fun sendMessageInternal(trimmed: String) {
         val idempotencyKey = "chat_draft_${UUID.randomUUID()}"
         val optimisticId = "outbox_$idempotencyKey"
         val optimisticMessage = ChatMessage(
@@ -282,97 +612,111 @@ class ChatViewModel internal constructor(
             role = ChatMessageRole.USER,
             content = trimmed,
         )
+        val optimisticItem = ChatMessageUiItem(
+            message = optimisticMessage,
+            optimisticId = optimisticId,
+        )
+        val writeAt = nextMonotonicMs()
 
-        viewModelScope.launch {
-            _uiState.update { state ->
-                state.copy(
-                    composerInput = "",
-                    isSending = true,
-                    error = null,
-                    messages = (state.messages + ChatMessageUiItem(optimisticMessage)).toImmutableList(),
-                )
-            }
+        _uiState.update { state ->
+            val merged = ledger.mergeMessageIntoThread(
+                prev = state.messages,
+                incoming = optimisticItem,
+                nowMs = writeAt,
+                adapter = ChatMessageUiItemLedgerAdapter,
+            )
+            state.copy(
+                composerInput = "",
+                isSending = true,
+                error = null,
+                messages = merged.toImmutableList(),
+            )
+        }
 
-            val request = SendMessageRequest(content = trimmed, contentMd = trimmed, message = trimmed)
-            when (val result = apiClient.sendMessage(endpoint, conversationId, request, idempotencyKey = idempotencyKey)) {
-                is AppResult.Success -> {
-                    val response = result.value
-                    val serverUserMsg = response.userMessage
-                    val inlineRunId = response.run?.id
-                    val updatedTitle = response.conversation?.title?.takeIf { it.isNotBlank() }
-                    val seqAfterSend = response.lastSeq ?: serverUserMsg?.seq
-                    if (seqAfterSend != null && (lastSeq == null || seqAfterSend > (lastSeq ?: Long.MIN_VALUE))) {
-                        lastSeq = seqAfterSend
-                    }
+        val request = SendMessageRequest(content = trimmed, contentMd = trimmed, message = trimmed)
+        when (val result = apiClient.sendMessage(endpoint, conversationId, request, idempotencyKey = idempotencyKey)) {
+            is AppResult.Success -> {
+                val response = result.value
+                val serverUserMsg = response.userMessage
+                val inlineRunId = response.run?.id
+                val updatedTitle = response.conversation?.title?.takeIf { it.isNotBlank() }
+                val seqAfterSend = response.lastSeq ?: serverUserMsg?.seq
+                if (seqAfterSend != null) {
+                    lastMessageSeq = maxOf(lastMessageSeq ?: Long.MIN_VALUE, seqAfterSend)
+                    lastSseSeq = maxOf(lastSseSeq ?: Long.MIN_VALUE, seqAfterSend)
+                }
+                val confirmAt = nextMonotonicMs()
 
-                    _uiState.update { state ->
-                        val replaced = if (serverUserMsg != null) {
-                            state.messages.map { item ->
-                                if (item.message.id == optimisticId) {
-                                    item.copy(
-                                        message = serverUserMsg,
-                                        isPendingOutbox = false,
-                                        outboxIdempotencyKey = null,
-                                    )
-                                } else {
-                                    item
-                                }
-                            }
-                        } else {
-                            state.messages
-                        }
-                        state.copy(
-                            title = updatedTitle ?: state.title,
-                            messages = replaced.toImmutableList(),
-                            isSending = false,
-                            isOffline = false,
-                            isStreaming = inlineRunId != null,
-                            activeRunId = inlineRunId,
+                _uiState.update { state ->
+                    val nextMessages = if (serverUserMsg != null) {
+                        val serverItem = ChatMessageUiItem(
+                            message = serverUserMsg,
+                            isPendingOutbox = false,
+                            outboxIdempotencyKey = null,
+                            optimisticId = optimisticId,
                         )
-                    }
-
-                    if (serverUserMsg != null && conversationId.isNotBlank() && endpoint.serverId.isNotBlank()) {
-                        offlineCacheStore.upsertMessages(endpoint.serverId, conversationId, listOf(serverUserMsg))
-                    }
-
-                    if (inlineRunId != null) {
-                        startSseStream(runId = inlineRunId)
+                        ledger.mergeMessageIntoThread(
+                            prev = state.messages,
+                            incoming = serverItem,
+                            nowMs = confirmAt,
+                            adapter = ChatMessageUiItemLedgerAdapter,
+                        )
                     } else {
-                        triggerRunAfterMessage(prompt = trimmed, idempotencyKey = "$idempotencyKey:run")
+                        state.messages
                     }
+                    state.copy(
+                        title = updatedTitle ?: state.title,
+                        messages = nextMessages.toImmutableList(),
+                        isSending = false,
+                        isOffline = false,
+                        isStreaming = inlineRunId != null,
+                        activeRunId = inlineRunId,
+                    )
                 }
 
-                is AppResult.Failure -> {
-                    val err = result.error
-                    if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
-                        _uiState.update { it.copy(isSending = false, sessionRevoked = true, error = err) }
-                        _effects.send(ChatEffect.SessionRevoked)
-                    } else if (isPluginUnavailableError(err)) {
-                        _uiState.update { state ->
-                            state.copy(
-                                isSending = false,
-                                isChatUnavailable = true,
-                                composerInput = trimmed,
-                                messages = state.messages.filterNot { it.message.id == optimisticId }.toImmutableList(),
-                                error = null,
-                            )
-                        }
-                    } else if (conversationId.isNotBlank() && OutboxErrorClassifier.isOfflineFallbackCandidate(err)) {
-                        enqueueOfflineChatDraft(
-                            idempotencyKey = idempotencyKey,
-                            optimisticMessage = optimisticMessage,
-                            content = trimmed,
-                            alreadyAppended = true,
+                if (serverUserMsg != null && conversationId.isNotBlank() && endpoint.serverId.isNotBlank()) {
+                    offlineCacheStore.upsertMessages(endpoint.serverId, conversationId, listOf(serverUserMsg))
+                }
+
+                if (inlineRunId != null) {
+                    startSseStream(runId = inlineRunId)
+                } else {
+                    triggerRunAfterMessage(prompt = trimmed, idempotencyKey = "$idempotencyKey:run")
+                }
+            }
+
+            is AppResult.Failure -> {
+                val err = result.error
+                if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                    _uiState.update { it.copy(isSending = false, sessionRevoked = true, error = err) }
+                    _effects.send(ChatEffect.SessionRevoked)
+                } else if (isPluginUnavailableError(err)) {
+                    ledger.markTombstone(optimisticId, nextMonotonicMs())
+                    _uiState.update { state ->
+                        state.copy(
+                            isSending = false,
+                            isChatUnavailable = true,
+                            composerInput = trimmed,
+                            messages = state.messages.filterNot { it.message.id == optimisticId }.toImmutableList(),
+                            error = null,
                         )
-                    } else {
-                        _uiState.update { state ->
-                            state.copy(
-                                isSending = false,
-                                composerInput = trimmed,
-                                messages = state.messages.filterNot { it.message.id == optimisticId }.toImmutableList(),
-                                error = err,
-                            )
-                        }
+                    }
+                } else if (conversationId.isNotBlank() && OutboxErrorClassifier.isOfflineFallbackCandidate(err)) {
+                    enqueueOfflineChatDraft(
+                        idempotencyKey = idempotencyKey,
+                        optimisticMessage = optimisticMessage,
+                        content = trimmed,
+                        alreadyAppended = true,
+                    )
+                } else {
+                    ledger.markTombstone(optimisticId, nextMonotonicMs())
+                    _uiState.update { state ->
+                        state.copy(
+                            isSending = false,
+                            composerInput = trimmed,
+                            messages = state.messages.filterNot { it.message.id == optimisticId }.toImmutableList(),
+                            error = err,
+                        )
                     }
                 }
             }
@@ -391,6 +735,7 @@ class ChatViewModel internal constructor(
                 conversationId = conversationId,
                 content = content,
                 triggerRun = true,
+                optimisticId = optimisticMessage.id,
             ),
         )
         offlineCacheStore.enqueueOutboxMutation(
@@ -406,14 +751,24 @@ class ChatViewModel internal constructor(
             message = optimisticMessage,
             isPendingOutbox = true,
             outboxIdempotencyKey = idempotencyKey,
+            optimisticId = optimisticMessage.id,
         )
+        val nowMs = nextMonotonicMs()
         _uiState.update { state ->
             val nextMessages = if (alreadyAppended) {
-                state.messages.map { item ->
-                    if (item.message.id == optimisticMessage.id) pendingItem else item
-                }
+                ledger.mergeMessageIntoThread(
+                    prev = state.messages,
+                    incoming = pendingItem,
+                    nowMs = nowMs,
+                    adapter = ChatMessageUiItemLedgerAdapter,
+                )
             } else {
-                state.messages + pendingItem
+                ledger.mergeMessageIntoThread(
+                    prev = state.messages,
+                    incoming = pendingItem,
+                    nowMs = nowMs,
+                    adapter = ChatMessageUiItemLedgerAdapter,
+                )
             }
             state.copy(
                 composerInput = "",
@@ -448,8 +803,9 @@ class ChatViewModel internal constructor(
             }.collect { (cachedMessages, pendingDrafts) ->
                 if (targetConversationId != conversationId) return@collect
                 val cachedMaxSeq = cachedMessages.mapNotNull { it.seq }.maxOrNull()
-                if (cachedMaxSeq != null && (lastSeq == null || cachedMaxSeq > (lastSeq ?: Long.MIN_VALUE))) {
-                    lastSeq = cachedMaxSeq
+                if (cachedMaxSeq != null) {
+                    lastMessageSeq = maxOf(lastMessageSeq ?: Long.MIN_VALUE, cachedMaxSeq)
+                    lastSseSeq = maxOf(lastSseSeq ?: Long.MIN_VALUE, cachedMaxSeq)
                 }
                 val cachedIds = cachedMessages.mapTo(HashSet()) { it.id }
                 val hasNewCachedMessages = hasReceivedInitialSnapshot &&
@@ -462,24 +818,25 @@ class ChatViewModel internal constructor(
 
                 _uiState.update { state ->
                     if (state.conversationId != targetConversationId) return@update state
-                    val existingInlineToneIrById = state.messages
-                        .mapNotNull { item -> item.inlineToneIr?.let { item.message.id to it } }
-                        .toMap()
+                    val existingById = state.messages.associateBy { it.message.id }
                     val mergedFromCache = mergeMessagesWithPendingDrafts(cachedMessages, pendingDrafts)
                         .map { item ->
-                            val preservedIr = existingInlineToneIrById[item.message.id]
-                            if (preservedIr != null && item.inlineToneIr == null) {
-                                item.copy(inlineToneIr = preservedIr)
-                            } else {
-                                item
-                            }
+                            val existing = existingById[item.message.id]
+                            val preservedIr = existing?.inlineToneIr
+                            val preservedOptId = item.optimisticId ?: existing?.optimisticId
+                            item.copy(
+                                inlineToneIr = item.inlineToneIr ?: preservedIr,
+                                optimisticId = preservedOptId,
+                            )
                         }
                     val mergedIds = mergedFromCache.mapTo(HashSet()) { it.message.id }
+                    val mergedSendKeys = mergedFromCache.mapTo(HashSet()) { it.sendKey }
                     val preservedEphemeral = if (state.isStreaming || state.isSending) {
                         state.messages.filter { item ->
-                            item.message.id !in mergedIds && (
+                            item.message.id !in mergedIds &&
+                                item.sendKey !in mergedSendKeys && (
                                 item.message.isStreaming ||
-                                    (state.isSending && !item.isPendingOutbox && item.message.id.startsWith("outbox_"))
+                                    (state.isSending && !item.isPendingOutbox && isOptimisticId(item.message.id))
                                 )
                         }
                     } else {
@@ -527,16 +884,18 @@ class ChatViewModel internal constructor(
             if (payload.conversationId != convId || payload.content.isBlank()) {
                 return@mapNotNull null
             }
+            val optId = payload.optimisticId?.takeIf { it.isNotBlank() } ?: "outbox_${mutation.idempotencyKey}"
             PendingDraftEntry(
                 uiItem = ChatMessageUiItem(
                     message = ChatMessage(
-                        id = "outbox_${mutation.idempotencyKey}",
+                        id = optId,
                         conversationId = convId,
                         role = ChatMessageRole.USER,
                         content = payload.content,
                     ),
                     isPendingOutbox = true,
                     outboxIdempotencyKey = mutation.idempotencyKey,
+                    optimisticId = optId,
                 ),
                 deliveredUserMessageId = payload.deliveredUserMessageId?.takeIf { it.isNotBlank() },
             )
@@ -546,7 +905,18 @@ class ChatViewModel internal constructor(
         baseMessages: List<ChatMessage>,
         pendingDrafts: List<PendingDraftEntry>,
     ): List<ChatMessageUiItem> {
-        val baseItems = baseMessages.map { msg -> ChatMessageUiItem(message = msg) }
+        val optIdByDeliveredId = pendingDrafts
+            .mapNotNull { draft ->
+                val delivered = draft.deliveredUserMessageId
+                if (delivered != null) delivered to draft.uiItem.optimisticId else null
+            }
+            .toMap()
+        val baseItems = baseMessages.map { msg ->
+            ChatMessageUiItem(
+                message = msg,
+                optimisticId = optIdByDeliveredId[msg.id],
+            )
+        }
         if (pendingDrafts.isEmpty()) return baseItems
         val existingIds = baseItems.mapTo(HashSet()) { it.message.id }
         val nonDuplicateDrafts = pendingDrafts
@@ -578,7 +948,7 @@ class ChatViewModel internal constructor(
                     (assistantMsg != null && !assistantMsg.isStreaming && assistantMsg.content.isNotBlank())
 
                 if (isCompleted) {
-                    val fallbackSeq = lastSeq?.takeIf { it > 0L }?.plus(1L) ?: 0L
+                    val fallbackSeq = lastMessageSeq?.takeIf { it > 0L }?.plus(1L) ?: 0L
                     val resolvedAssistant = assistantMsg?.copy(isStreaming = false)
                         ?: triggered.run?.output?.takeIf { it.isNotBlank() }?.let { out ->
                             ChatMessage(
@@ -593,12 +963,20 @@ class ChatViewModel internal constructor(
                         }
                     if (resolvedAssistant != null) {
                         val resolvedSeq = resolvedAssistant.seq
-                        if (resolvedSeq != null && resolvedSeq > 0L && (lastSeq == null || resolvedSeq > (lastSeq ?: Long.MIN_VALUE))) {
-                            lastSeq = resolvedSeq
+                        if (resolvedSeq != null && resolvedSeq > 0L) {
+                            lastMessageSeq = maxOf(lastMessageSeq ?: Long.MIN_VALUE, resolvedSeq)
+                            lastSseSeq = maxOf(lastSseSeq ?: Long.MIN_VALUE, resolvedSeq)
                         }
+                        val nowMs = nextMonotonicMs()
                         _uiState.update { state ->
+                            val merged = ledger.mergeMessageIntoThread(
+                                prev = state.messages,
+                                incoming = ChatMessageUiItem(resolvedAssistant),
+                                nowMs = nowMs,
+                                adapter = ChatMessageUiItemLedgerAdapter,
+                            )
                             state.copy(
-                                messages = (state.messages + ChatMessageUiItem(resolvedAssistant)).toImmutableList(),
+                                messages = merged.toImmutableList(),
                                 isStreaming = false,
                                 activeRunId = null,
                             )
@@ -642,7 +1020,7 @@ class ChatViewModel internal constructor(
                 eventStreamSource.streamConversationEvents(
                     endpoint = endpoint,
                     conversationId = conversationId,
-                    initialAfterSeq = lastSeq,
+                    initialAfterSeq = lastSseSeq,
                     runId = runId,
                 ).collect { frame ->
                     handleSseFrame(frame)
@@ -651,6 +1029,45 @@ class ChatViewModel internal constructor(
                 throw ce
             } catch (t: Throwable) {
                 FdbLogger.w(TAG, "Chat SSE collector terminated unexpectedly", t)
+                _uiState.update {
+                    it.copy(
+                        isStreaming = false,
+                        error = HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("sse_error")),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Subscribes directly to the L2 agent run SSE endpoint (`/api/v1/agent/runs/{run_id}/events`)
+     * with `Last-Event-ID` resumption when supported by the host server.
+     */
+    fun startAgentRunStream(runId: String) {
+        val runSource = runEventStreamSource ?: run {
+            startSseStream(runId = runId)
+            return
+        }
+        sseJob?.cancel()
+        sseJob = viewModelScope.launch {
+            _uiState.update { it.copy(isStreaming = true, activeRunId = runId) }
+            try {
+                runSource.streamAgentRunEvents(
+                    endpoint = endpoint,
+                    runId = runId,
+                    initialLastEventId = lastSseEventId,
+                ).collect { frame ->
+                    if (frame.event.equals(FdbSseClient.EVENT_PLUGIN_UNAVAILABLE, ignoreCase = true)) {
+                        // Legacy server without /api/v1/agent/runs/{id}/events -> fall back to conversation SSE
+                        startSseStream(runId = runId)
+                        return@collect
+                    }
+                    handleSseFrame(frame)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                FdbLogger.w(TAG, "Agent run SSE collector terminated unexpectedly", t)
                 _uiState.update {
                     it.copy(
                         isStreaming = false,
@@ -673,7 +1090,7 @@ class ChatViewModel internal constructor(
                     apiClient.cancelAgentRun(endpoint, runIdToCancel, reason = "user_canceled")
                 }
             }
-            finalizeStreamingAssistantMessage()
+            archiveStreamingTurn()
         }
     }
 
@@ -695,14 +1112,18 @@ class ChatViewModel internal constructor(
     override fun onCleared() {
         cacheObserveJob?.cancel()
         cacheObserveJob = null
+        streamingBuffer.clear()
         disconnectStream()
         super.onCleared()
     }
 
     private suspend fun handleSseFrame(frame: SseFrame) {
+        if (!frame.id.isNullOrBlank()) {
+            lastSseEventId = frame.id
+        }
         frame.seq?.let { seq ->
-            if (lastSeq == null || seq > (lastSeq ?: Long.MIN_VALUE)) {
-                lastSeq = seq
+            if (lastSseSeq == null || seq > (lastSseSeq ?: Long.MIN_VALUE)) {
+                lastSseSeq = seq
             }
         }
         val event = frame.event.trim().lowercase()
@@ -724,7 +1145,7 @@ class ChatViewModel internal constructor(
             FdbSseClient.EVENT_PLUGIN_UNAVAILABLE -> {
                 sseJob?.cancel()
                 sseJob = null
-                finalizeStreamingAssistantMessage()
+                archiveStreamingTurn()
                 _uiState.update {
                     it.copy(
                         isChatUnavailable = true,
@@ -740,7 +1161,7 @@ class ChatViewModel internal constructor(
             FdbSseClient.EVENT_KILL_SWITCH -> {
                 sseJob?.cancel()
                 sseJob = null
-                finalizeStreamingAssistantMessage()
+                archiveStreamingTurn()
                 _uiState.update {
                     it.copy(
                         sessionRevoked = true,
@@ -756,22 +1177,105 @@ class ChatViewModel internal constructor(
                 _effects.send(ChatEffect.SessionRevoked)
             }
 
+            "buffer.gap" -> {
+                // Ring buffer evicted older events while disconnected; reconcile full history snapshot
+                loadMessages()
+            }
+
+            "thread.generating", "generating" -> {
+                val generating = (dataObj?.get("generating") as? JsonPrimitive)?.booleanOrNull
+                    ?: (payloadObj?.get("generating") as? JsonPrimitive)?.booleanOrNull
+                    ?: return
+                val reason = extractString(dataObj, "reason") ?: extractString(payloadObj, "reason")
+                applyThreadGeneratingEvent(
+                    wasGenerating = _uiState.value.isStreaming,
+                    event = ThreadGeneratingEvent(generating = generating, reason = reason),
+                    onTurnComplete = {
+                        archiveStreamingTurn()
+                    },
+                    onReset = {
+                        streamingBuffer.clear()
+                        pendingStreamingToneIr = null
+                        _uiState.update {
+                            it.copy(
+                                isStreaming = generating,
+                                activeRunId = if (generating) it.activeRunId else null,
+                                activeClarification = null,
+                                steerQueueDepth = 0,
+                            )
+                        }
+                    },
+                )
+            }
+
+            "steer.queued", "run.steer.queued" -> {
+                val depth = extractInt(dataObj, "queue_depth")
+                    ?: extractInt(nestedPayload, "queue_depth")
+                _uiState.update { state ->
+                    state.copy(steerQueueDepth = depth ?: (state.steerQueueDepth + 1))
+                }
+            }
+
+            "steer.consumed", "run.steer.consumed" -> {
+                val depth = extractInt(dataObj, "queue_depth")
+                    ?: extractInt(nestedPayload, "queue_depth")
+                _uiState.update { state ->
+                    state.copy(steerQueueDepth = depth ?: (state.steerQueueDepth - 1).coerceAtLeast(0))
+                }
+            }
+
+            "clarify.required", "clarification.required" -> {
+                if (!_uiState.value.supportsSteerClarify) return
+                val clarifyModel = parseClarifyRequired(
+                    dataObj = dataObj,
+                    nestedPayload = nestedPayload,
+                    fallbackRunId = frameRunId ?: _uiState.value.activeRunId.orEmpty(),
+                ) ?: return
+                _uiState.update { it.copy(activeClarification = clarifyModel) }
+            }
+
+            "clarify.resolved", "clarification.resolved" -> {
+                val qId = extractString(dataObj, "question_id", "id")
+                    ?: extractString(nestedPayload, "question_id", "id")
+                _uiState.update { state ->
+                    if (qId == null || state.activeClarification?.questionId == qId) {
+                        state.copy(activeClarification = null)
+                    } else {
+                        state
+                    }
+                }
+            }
+
+            "approval.decided" -> {
+                val decidedApprovalId = extractString(dataObj, "approval_id", "id")
+                    ?: extractString(nestedPayload, "approval_id", "id")
+                _uiState.update { state ->
+                    val filtered = state.actionStatusByMessageId.filterValues { status ->
+                        if (status is ToneIrActionStatus.PendingApproval) {
+                            decidedApprovalId != null && status.approvalId != decidedApprovalId
+                        } else {
+                            true
+                        }
+                    }
+                    state.copy(actionStatusByMessageId = filtered.toImmutableMap())
+                }
+            }
+
             "text_delta", "content_delta", "delta", "message_delta", "message" -> {
                 val delta = extractString(dataObj, "delta", "text", "content")
                     ?: extractString(payloadObj, "delta", "text", "content")
                     ?: frame.data.takeIf { !it.trim().startsWith("{") && it.isNotEmpty() }
                     ?: return
-                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
+                val runId = frameRunId ?: _uiState.value.activeRunId
                 val senderName = extractSenderName(dataObj, payloadObj)
-                updateOrCreateStreamingAssistant(runId) { item ->
-                    item.copy(
-                        message = item.message.copy(
-                            content = item.message.content + delta,
-                            senderName = senderName ?: item.message.senderName,
-                            isStreaming = true,
-                        ),
-                    )
-                }
+                val msgId = extractString(dataObj, "message_id")
+                streamingBuffer.appendTextDelta(
+                    delta = delta,
+                    runId = runId,
+                    fallbackMessageId = msgId,
+                    senderName = senderName,
+                )
+                ensureStreamingFlag(runId)
             }
 
             "message.created" -> {
@@ -779,23 +1283,23 @@ class ChatViewModel internal constructor(
                 val senderType = (extractString(msgObj, "role", "sender_type") ?: "").lowercase()
                 val content = extractString(msgObj, "content", "content_md") ?: return
                 if (senderType == "assistant" || senderType == "agent") {
-                    val runId = extractString(msgObj, "run_id")
+                    val runId = extractString(msgObj, "run_id") ?: _uiState.value.activeRunId
                     val serverMsgId = extractString(msgObj, "id")
                     val senderName = extractSenderName(msgObj, payloadObj)
+                    val msgSeq = extractLong(msgObj, "seq") ?: frame.seq
                     val msgStatus = extractString(msgObj, "status")?.lowercase()
                     val isComplete = msgStatus == "complete" || msgStatus == "completed"
-                    updateOrCreateStreamingAssistant(runId) { item ->
-                        item.copy(
-                            message = item.message.copy(
-                                id = serverMsgId ?: item.message.id,
-                                content = if (item.message.content.isBlank() || isComplete) content else item.message.content,
-                                senderName = senderName ?: item.message.senderName,
-                                isStreaming = !isComplete,
-                            ),
-                        )
-                    }
                     if (isComplete) {
-                        finalizeStreamingAssistantMessage()
+                        if (msgSeq != null) {
+                            lastMessageSeq = maxOf(lastMessageSeq ?: Long.MIN_VALUE, msgSeq)
+                        }
+                        archiveStreamingTurn(
+                            finalMessageId = serverMsgId,
+                            finalContent = content,
+                            senderName = senderName,
+                            seq = msgSeq,
+                            runId = runId,
+                        )
                         sseJob?.cancel()
                         sseJob = null
                         offlineCacheStore.cacheMessages(
@@ -803,7 +1307,15 @@ class ChatViewModel internal constructor(
                             conversationId,
                             _uiState.value.messages.filterNot { it.isPendingOutbox }.map { it.message },
                         )
-                        markLatestReadIfNeeded(lastSeq)
+                        markLatestReadIfNeeded(lastMessageSeq)
+                    } else {
+                        streamingBuffer.replaceContent(
+                            content = content,
+                            runId = runId,
+                            fallbackMessageId = serverMsgId,
+                            senderName = senderName,
+                        )
+                        ensureStreamingFlag(runId)
                     }
                 }
             }
@@ -812,19 +1324,17 @@ class ChatViewModel internal constructor(
                 val delta = extractString(dataObj, "delta", "thinking", "text")
                     ?: extractString(payloadObj, "delta", "thinking", "text")
                     ?: return
-                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
-                updateOrCreateStreamingAssistant(runId) { item ->
-                    item.copy(
-                        message = item.message.copy(
-                            thinking = (item.message.thinking.orEmpty()) + delta,
-                            isStreaming = true,
-                        ),
-                    )
-                }
+                val runId = frameRunId ?: _uiState.value.activeRunId
+                streamingBuffer.appendThinkingDelta(
+                    delta = delta,
+                    runId = runId,
+                    fallbackMessageId = extractString(dataObj, "message_id"),
+                )
+                ensureStreamingFlag(runId)
             }
 
             "tool_start", "tool_call" -> {
-                val stepId = extractString(dataObj, "step_id", "tool_call_id", "id")
+                val toolCallId = extractString(dataObj, "step_id", "tool_call_id", "id")
                     ?: extractString(payloadObj, "step_id", "tool_call_id", "id")
                     ?: "tool_${UUID.randomUUID()}"
                 val toolName = extractString(dataObj, "tool_name", "name")
@@ -834,32 +1344,29 @@ class ChatViewModel internal constructor(
                     ?: extractString(dataObj, "human_summary", "summary")
                     ?: humanizeToolName(toolName)
                 val inputPreview = extractString(dataObj, "input_preview", "arguments")
-                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
+                val runId = frameRunId ?: _uiState.value.activeRunId
+                val partIndex = extractInt(dataObj, "part_index")
+                val msgId = extractString(dataObj, "message_id")
                 val newStep = ChatToolStep(
-                    id = stepId,
+                    id = toolCallId,
                     toolName = toolName,
                     humanSummary = humanSummary,
                     status = ChatToolStepStatus.RUNNING,
                     inputPreview = inputPreview,
                 )
-                updateOrCreateStreamingAssistant(runId) { item ->
-                    val existing = item.message.toolSteps
-                    val nextSteps = if (existing.any { it.id == stepId }) {
-                        existing.map { if (it.id == stepId) newStep else it }
-                    } else {
-                        existing + newStep
-                    }
-                    item.copy(
-                        message = item.message.copy(
-                            toolSteps = nextSteps,
-                            isStreaming = true,
-                        ),
-                    )
-                }
+                streamingBuffer.upsertToolStep(
+                    runId = runId,
+                    toolCallId = toolCallId,
+                    step = newStep,
+                    partIndex = partIndex,
+                    fallbackMessageId = msgId,
+                )
+                streamingBuffer.flushNow()
+                ensureStreamingFlag(runId)
             }
 
             "tool_end", "tool_result" -> {
-                val stepId = extractString(dataObj, "step_id", "tool_call_id", "id")
+                val toolCallId = extractString(dataObj, "step_id", "tool_call_id", "id")
                     ?: extractString(payloadObj, "step_id", "tool_call_id", "id")
                 val toolName = extractString(dataObj, "tool_name", "name")
                     ?: extractString(payloadObj, "tool_name", "name")
@@ -876,43 +1383,39 @@ class ChatViewModel internal constructor(
                     ?: extractString(dataObj, "output_preview", "result")
                 val humanSummary = extractString(nestedPayload, "human_summary", "summary")
                     ?: extractString(dataObj, "human_summary", "summary")
-                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
+                val runId = frameRunId ?: _uiState.value.activeRunId
+                val partIndex = extractInt(dataObj, "part_index")
+                val msgId = extractString(dataObj, "message_id")
 
-                updateOrCreateStreamingAssistant(runId) { item ->
-                    val existing = item.message.toolSteps
-                    val targetIdx = existing.indexOfLast { s ->
-                        (stepId != null && s.id == stepId) || (stepId == null && s.toolName == toolName && s.status == ChatToolStepStatus.RUNNING)
-                    }
-                    val nextSteps = if (targetIdx >= 0) {
-                        existing.mapIndexed { idx, step ->
-                            if (idx == targetIdx) {
-                                step.copy(
-                                    status = status,
-                                    durationMs = durationMs ?: step.durationMs,
-                                    outputPreview = outputPreview ?: step.outputPreview,
-                                    humanSummary = humanSummary ?: step.humanSummary,
-                                )
-                            } else {
-                                step
-                            }
-                        }
-                    } else {
-                        existing + ChatToolStep(
-                            id = stepId ?: "tool_${UUID.randomUUID()}",
-                            toolName = toolName,
-                            humanSummary = humanSummary ?: humanizeToolName(toolName),
-                            status = status,
-                            durationMs = durationMs,
-                            outputPreview = outputPreview,
-                        )
-                    }
-                    item.copy(
-                        message = item.message.copy(
-                            toolSteps = nextSteps,
-                            isStreaming = true,
-                        ),
+                val existingStep = streamingBuffer.state.value?.toolSteps?.lastOrNull { step ->
+                    (toolCallId != null && step.id.endsWith("::$toolCallId")) ||
+                        (toolCallId == null && step.toolName == toolName && step.status == ChatToolStepStatus.RUNNING)
+                }
+                val updatedStep = if (existingStep != null) {
+                    existingStep.copy(
+                        status = status,
+                        durationMs = durationMs ?: existingStep.durationMs,
+                        outputPreview = outputPreview ?: existingStep.outputPreview,
+                        humanSummary = humanSummary ?: existingStep.humanSummary,
+                    )
+                } else {
+                    ChatToolStep(
+                        id = toolCallId ?: "tool_${UUID.randomUUID()}",
+                        toolName = toolName,
+                        humanSummary = humanSummary ?: humanizeToolName(toolName),
+                        status = status,
+                        durationMs = durationMs,
+                        outputPreview = outputPreview,
                     )
                 }
+                streamingBuffer.upsertToolStep(
+                    runId = runId,
+                    toolCallId = toolCallId ?: existingStep?.id?.substringAfterLast("::"),
+                    step = updatedStep,
+                    partIndex = partIndex,
+                    fallbackMessageId = msgId,
+                )
+                ensureStreamingFlag(runId)
             }
 
             "tone_ir", "ui_block" -> {
@@ -920,10 +1423,8 @@ class ChatViewModel internal constructor(
                 val doc = docElement?.let { el ->
                     runCatching { json.decodeFromJsonElement(ToneIrDocument.serializer(), el) }.getOrNull()
                 } ?: return
-                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
-                updateOrCreateStreamingAssistant(runId) { item ->
-                    item.copy(inlineToneIr = doc)
-                }
+                pendingStreamingToneIr = doc
+                ensureStreamingFlag(frameRunId ?: _uiState.value.activeRunId)
             }
 
             "agent.run.started", "run.started" -> {
@@ -940,31 +1441,19 @@ class ChatViewModel internal constructor(
             "completed" -> {
                 val finalContent = extractString(dataObj, "content_md", "content", "output")
                 val senderName = extractSenderName(dataObj, payloadObj)
-                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
+                val runId = frameRunId ?: _uiState.value.activeRunId
                 val serverMsgId = extractString(dataObj, "id")
-                if (!finalContent.isNullOrBlank()) {
-                    updateOrCreateStreamingAssistant(runId) { item ->
-                        item.copy(
-                            message = item.message.copy(
-                                id = serverMsgId ?: item.message.id,
-                                content = finalContent,
-                                senderName = senderName ?: item.message.senderName,
-                                isStreaming = false,
-                            ),
-                        )
-                    }
-                } else if (senderName != null) {
-                    updateOrCreateStreamingAssistant(runId) { item ->
-                        item.copy(
-                            message = item.message.copy(
-                                id = serverMsgId ?: item.message.id,
-                                senderName = senderName,
-                                isStreaming = false,
-                            ),
-                        )
-                    }
+                val terminalSeq = extractLong(dataObj, "seq") ?: frame.seq
+                if (terminalSeq != null) {
+                    lastMessageSeq = maxOf(lastMessageSeq ?: Long.MIN_VALUE, terminalSeq)
                 }
-                finalizeStreamingAssistantMessage()
+                archiveStreamingTurn(
+                    finalMessageId = serverMsgId,
+                    finalContent = finalContent,
+                    senderName = senderName,
+                    seq = terminalSeq,
+                    runId = runId,
+                )
                 sseJob?.cancel()
                 sseJob = null
                 offlineCacheStore.cacheMessages(
@@ -972,11 +1461,11 @@ class ChatViewModel internal constructor(
                     conversationId,
                     _uiState.value.messages.filterNot { it.isPendingOutbox }.map { it.message },
                 )
-                markLatestReadIfNeeded(lastSeq)
+                markLatestReadIfNeeded(lastMessageSeq)
             }
 
             "room.stopped" -> {
-                finalizeStreamingAssistantMessage()
+                archiveStreamingTurn()
                 sseJob?.cancel()
                 sseJob = null
             }
@@ -986,7 +1475,7 @@ class ChatViewModel internal constructor(
             "run.failed",
             "run.aborted",
             "agent.run.failed" -> {
-                finalizeStreamingAssistantMessage()
+                archiveStreamingTurn()
                 sseJob?.cancel()
                 sseJob = null
                 val code = extractString(dataObj, "code") ?: extractString(payloadObj, "code")
@@ -994,6 +1483,8 @@ class ChatViewModel internal constructor(
                     it.copy(
                         isStreaming = false,
                         activeRunId = null,
+                        activeClarification = null,
+                        steerQueueDepth = 0,
                         error = HumanError(
                             title = "本次回复未能完成",
                             message = "智能助手处理过程中遇到问题，请稍后重试。",
@@ -1006,60 +1497,169 @@ class ChatViewModel internal constructor(
         }
     }
 
+    private fun parseClarifyRequired(
+        dataObj: JsonObject?,
+        nestedPayload: JsonObject?,
+        fallbackRunId: String,
+    ): ClarifyRequiredUiModel? {
+        val src = nestedPayload ?: dataObj ?: return null
+        val questionId = extractString(src, "question_id", "id")
+            ?: extractString(dataObj, "question_id", "id")
+            ?: return null
+        val runId = extractString(src, "run_id")
+            ?: extractString(dataObj, "run_id")
+            ?: fallbackRunId
+        if (runId.isBlank()) return null
+        val prompt = extractString(src, "prompt", "question", "title", "message")
+            ?: extractString(dataObj, "prompt", "question", "title")
+            ?: return null
+        val multiSelect = (src["multi_select"] as? JsonPrimitive)?.booleanOrNull
+            ?: (src["allow_multiple"] as? JsonPrimitive)?.booleanOrNull
+            ?: (dataObj?.get("multi_select") as? JsonPrimitive)?.booleanOrNull
+            ?: false
+        val allowFreeText = (src["allow_free_text"] as? JsonPrimitive)?.booleanOrNull
+            ?: (dataObj?.get("allow_free_text") as? JsonPrimitive)?.booleanOrNull
+            ?: true
+        val rawOptions = (src["options"] as? JsonArray)
+            ?: (dataObj?.get("options") as? JsonArray)
+        val parsedOptions = rawOptions?.mapNotNull { el ->
+            when (el) {
+                is JsonPrimitive -> el.contentOrNull?.takeIf { it.isNotBlank() }?.let { raw ->
+                    parseClarificationOption(rawLabel = raw, rawValue = raw)
+                }
+
+                is JsonObject -> {
+                    val label = extractString(el, "label", "title", "text", "value") ?: return@mapNotNull null
+                    val value = extractString(el, "value", "id") ?: label
+                    val desc = extractString(el, "description", "detail")
+                    val rec = (el["recommended"] as? JsonPrimitive)?.booleanOrNull == true
+                    parseClarificationOption(
+                        rawLabel = label,
+                        rawValue = value,
+                        description = desc,
+                        explicitRecommended = rec,
+                    )
+                }
+
+                else -> null
+            }
+        }.orEmpty()
+
+        return ClarifyRequiredUiModel(
+            questionId = questionId,
+            runId = runId,
+            prompt = prompt,
+            options = parsedOptions.toImmutableList(),
+            multiSelect = multiSelect,
+            allowFreeText = allowFreeText,
+        )
+    }
+
+    private fun ensureStreamingFlag(runId: String?) {
+        val current = _uiState.value
+        val nextRunId = runId ?: current.activeRunId
+        if (!current.isStreaming || current.activeRunId != nextRunId) {
+            _uiState.update { state ->
+                state.copy(
+                    isStreaming = true,
+                    activeRunId = runId ?: state.activeRunId,
+                )
+            }
+        }
+    }
+
+    /**
+     * Drains the isolated [streamingBuffer] ONCE on terminal event and merges the finalized
+     * assistant turn into [ChatUiState.messages] through [ThreadStateLedger.mergeMessageIntoThread].
+     */
+    private fun archiveStreamingTurn(
+        finalMessageId: String? = null,
+        finalContent: String? = null,
+        senderName: String? = null,
+        seq: Long? = null,
+        runId: String? = null,
+    ) {
+        val drained = streamingBuffer.finishAndDrain()
+        val toneIr = pendingStreamingToneIr
+        pendingStreamingToneIr = null
+
+        val resolvedContent = when {
+            !finalContent.isNullOrBlank() -> finalContent
+            drained != null -> drained.content
+            else -> ""
+        }
+        val hasContentOrTools = resolvedContent.isNotBlank() ||
+            (drained != null && (drained.toolSteps.isNotEmpty() || !drained.thinking.isNullOrBlank())) ||
+            toneIr != null
+
+        if (!hasContentOrTools) {
+            _uiState.update { state ->
+                state.copy(
+                    streamingTurn = null,
+                    isStreaming = false,
+                    activeRunId = null,
+                    activeClarification = null,
+                    steerQueueDepth = 0,
+                )
+            }
+            return
+        }
+
+        val effectiveRunId = runId ?: drained?.runId ?: _uiState.value.activeRunId
+        val resolvedId = finalMessageId?.takeIf { it.isNotBlank() }
+            ?: drained?.messageId
+            ?: "run_${effectiveRunId ?: UUID.randomUUID()}"
+        val archivedMsg = if (drained != null) {
+            drained.toArchivedChatMessage(
+                conversationId = conversationId,
+                finalMessageId = resolvedId,
+                seq = seq,
+            ).copy(
+                content = resolvedContent,
+                senderName = senderName ?: drained.senderName,
+                runId = effectiveRunId,
+            )
+        } else {
+            ChatMessage(
+                id = resolvedId,
+                conversationId = conversationId,
+                role = ChatMessageRole.ASSISTANT,
+                content = resolvedContent,
+                runId = effectiveRunId,
+                isStreaming = false,
+                seq = seq,
+                senderName = senderName,
+            )
+        }
+
+        val archivedItem = ChatMessageUiItem(
+            message = archivedMsg,
+            inlineToneIr = toneIr,
+        )
+        val nowMs = nextMonotonicMs()
+        _uiState.update { state ->
+            val merged = ledger.mergeMessageIntoThread(
+                prev = state.messages,
+                incoming = archivedItem,
+                nowMs = nowMs,
+                adapter = ChatMessageUiItemLedgerAdapter,
+            )
+            state.copy(
+                messages = merged.toImmutableList(),
+                streamingTurn = null,
+                isStreaming = false,
+                activeRunId = null,
+                activeClarification = null,
+                steerQueueDepth = 0,
+            )
+        }
+    }
+
     private fun humanizeToolName(toolName: String): String = when (toolName.lowercase()) {
         "kb_search", "search" -> "检索空间知识库"
         "table_list", "table_query" -> "查阅空间数据表"
         "file_read", "read_file" -> "查阅工作区文档"
         else -> "查阅工作区资料"
-    }
-
-    private fun updateOrCreateStreamingAssistant(
-        runId: String?,
-        transform: (ChatMessageUiItem) -> ChatMessageUiItem,
-    ) {
-        _uiState.update { state ->
-            val list = state.messages.toMutableList()
-            val lastIdx = list.indexOfLast {
-                it.message.role == ChatMessageRole.ASSISTANT && it.message.isStreaming
-            }
-            if (lastIdx >= 0) {
-                list[lastIdx] = transform(list[lastIdx])
-            } else {
-                val fresh = ChatMessageUiItem(
-                    message = ChatMessage(
-                        id = "stream_${runId ?: UUID.randomUUID()}",
-                        conversationId = conversationId,
-                        role = ChatMessageRole.ASSISTANT,
-                        content = "",
-                        runId = runId ?: state.activeRunId,
-                        isStreaming = true,
-                    ),
-                )
-                list.add(transform(fresh))
-            }
-            state.copy(
-                messages = list.toImmutableList(),
-                isStreaming = true,
-                activeRunId = runId ?: state.activeRunId,
-            )
-        }
-    }
-
-    private fun finalizeStreamingAssistantMessage() {
-        _uiState.update { state ->
-            val updated = state.messages.map { item ->
-                if (item.message.isStreaming) {
-                    item.copy(message = item.message.copy(isStreaming = false))
-                } else {
-                    item
-                }
-            }
-            state.copy(
-                messages = updated.toImmutableList(),
-                isStreaming = false,
-                activeRunId = null,
-            )
-        }
     }
 
     fun executeInlineToneAction(
@@ -1268,6 +1868,15 @@ class ChatViewModel internal constructor(
         if (obj == null) return null
         for (key in keys) {
             val v = (obj[key] as? JsonPrimitive)?.longOrNull
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun extractInt(obj: JsonObject?, vararg keys: String): Int? {
+        if (obj == null) return null
+        for (key in keys) {
+            val v = (obj[key] as? JsonPrimitive)?.intOrNull
             if (v != null) return v
         }
         return null

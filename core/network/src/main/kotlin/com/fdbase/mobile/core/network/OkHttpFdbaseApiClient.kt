@@ -676,6 +676,72 @@ class OkHttpFdbaseApiClient(
         )
     }
 
+    override suspend fun steerAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+        request: SteerAgentRunRequest,
+        idempotencyKey: String?,
+    ): AppResult<SteerAgentRunResult> {
+        val cleanRunId = try {
+            sanitizePathSegment(runId, "run_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid run_id", ex.message)
+        }
+        val headers = buildMap {
+            idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Idempotency-Key", it) }
+        }
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "agent", "runs", cleanRunId, "steer"),
+            method = "POST",
+            bodyJson = json.encodeToString(SteerAgentRunRequest.serializer(), request),
+            extraHeaders = headers,
+            parser = { body, _ ->
+                if (body.isBlank()) {
+                    SteerAgentRunResult(queued = true, clientSendKey = request.clientSendKey)
+                } else {
+                    decodeJson(SteerAgentRunResult.serializer(), body)
+                }
+            },
+        )
+    }
+
+    override suspend fun submitAgentClarification(
+        endpoint: ServerEndpoint,
+        runId: String,
+        questionId: String,
+        request: SubmitClarificationRequest,
+        idempotencyKey: String?,
+    ): AppResult<SubmitClarificationResult> {
+        val cleanRunId = try {
+            sanitizePathSegment(runId, "run_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid run_id", ex.message)
+        }
+        val cleanQuestionId = try {
+            sanitizePathSegment(questionId, "question_id")
+        } catch (ex: IllegalArgumentException) {
+            return validationFailure("Invalid question_id", ex.message)
+        }
+        val headers = buildMap {
+            idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Idempotency-Key", it) }
+        }
+        return executeAuthenticated(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "agent", "runs", cleanRunId, "clarify", cleanQuestionId),
+            method = "POST",
+            bodyJson = json.encodeToString(SubmitClarificationRequest.serializer(), request),
+            extraHeaders = headers,
+            parser = { body, _ ->
+                if (body.isBlank()) {
+                    SubmitClarificationResult(accepted = true, questionId = cleanQuestionId)
+                } else {
+                    decodeJson(SubmitClarificationResult.serializer(), body)
+                }
+            },
+        )
+    }
+
     // --- HITL Approvals ---
 
     override suspend fun listApprovals(

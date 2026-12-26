@@ -526,6 +526,102 @@ class ToneIrGoldenContractTest {
         assertEquals("xss_payload @ blocks[0].title", uiModel.diagnostic)
     }
 
+    @Test
+    fun `trusted_esm and tone_ir_compact route to native Tone IR mobile summary endpoint instead of HideSlot`() {
+        // 1. trusted_esm in-table slot (`table.view`) with tone_ir_compact and omitted tone_ir_endpoint
+        //    derives `/api/v1/ext/routes/<slug>/mobile/summary` and resolves to RenderDynamicL1
+        val trustedSlotJson = """
+            {
+              "id": "tables-pro.gantt",
+              "slot": "table.view",
+              "extension": "fdbase.plugin-tables-pro",
+              "title": "Gantt View",
+              "title_zh": "甘特图视图",
+              "entry_url": "/api/v1/ext/trusted-esm/plugin-tables-pro/deadbeef/index.mjs",
+              "meta": {
+                "render_mode": "trusted_esm",
+                "platforms": ["web", "desktop"],
+                "mobile_fallback": "tone_ir_compact"
+              }
+            }
+        """.trimIndent()
+        val trustedSlot = json.decodeFromString<UiManifestSlot>(trustedSlotJson)
+        assertEquals("trusted_esm", trustedSlot.effectiveRenderTier())
+
+        val decision = UiManifestMobileResolver.resolve(trustedSlot)
+        assertTrue(
+            decision is UiManifestSlotDecision.RenderDynamicL1,
+            "Expected trusted_esm + tone_ir_compact to resolve RenderDynamicL1, got $decision",
+        )
+        val dyn = decision as UiManifestSlotDecision.RenderDynamicL1
+        assertEquals("/api/v1/ext/routes/plugin-tables-pro/mobile/summary", dyn.toneIrEndpoint)
+        assertEquals("plugin-tables-pro", dyn.pluginSlug)
+        assertEquals("mobile/summary", dyn.subpath)
+        assertEquals(MobileFallbackMode.TONE_IR_COMPACT, dyn.fallback?.mode)
+        assertEquals("/api/v1/ext/trusted-esm/plugin-tables-pro/deadbeef/index.mjs", dyn.safeEntryUrl)
+
+        // 2. Explicit tone_ir_endpoint overrides default /mobile/summary on trusted_esm + tone_ir_compact
+        val customCompact = UiManifestSlot(
+            id = "tables-pro.sidebar",
+            slot = "table.recordSidebar",
+            extension = "plugin-tables-pro",
+            title = "Record Sidebar",
+            renderTier = "trusted_esm",
+            entryUrl = "/api/v1/ext/trusted-esm/plugin-tables-pro/deadbeef/index.mjs",
+            meta = UiManifestSlotMeta(
+                platforms = listOf("web", "desktop"),
+                mobileFallback = MobileFallbackPolicy(mode = MobileFallbackMode.TONE_IR_COMPACT, titleZh = "记录摘要"),
+                toneIrEndpoint = "/api/v1/ext/routes/plugin-tables-pro/mobile/compact-sidebar",
+            ),
+        )
+        val customDecision = UiManifestMobileResolver.resolve(customCompact)
+        assertTrue(customDecision is UiManifestSlotDecision.RenderDynamicL1)
+        assertEquals(
+            "/api/v1/ext/routes/plugin-tables-pro/mobile/compact-sidebar",
+            (customDecision as UiManifestSlotDecision.RenderDynamicL1).toneIrEndpoint,
+        )
+
+        // 3. l2_iframe + tone_ir_compact also routes to /mobile/summary instead of HideSlot
+        val l2Compact = UiManifestSlot(
+            id = "cockpit.nav",
+            slot = "nav.workspace",
+            extension = "ext-ceo-cockpit",
+            title = "CEO Cockpit",
+            renderTier = "l2_iframe",
+            entryUrl = "/apps/ext-ceo-cockpit/index.html",
+            meta = UiManifestSlotMeta(
+                platforms = listOf("web", "desktop"),
+                mobileFallback = MobileFallbackPolicy(mode = MobileFallbackMode.TONE_IR_COMPACT),
+            ),
+        )
+        val l2Decision = UiManifestMobileResolver.resolve(l2Compact)
+        assertTrue(l2Decision is UiManifestSlotDecision.RenderDynamicL1)
+        assertEquals(
+            "/api/v1/ext/routes/ext-ceo-cockpit/mobile/summary",
+            (l2Decision as UiManifestSlotDecision.RenderDynamicL1).toneIrEndpoint,
+        )
+
+        // 4. Fail-closed: unsafe entry_url or cross-plugin endpoint on trusted_esm is rejected
+        val unsafeEsm = trustedSlot.copy(entryUrl = "javascript:alert(1)")
+        assertTrue(UiManifestMobileResolver.resolve(unsafeEsm) is UiManifestSlotDecision.Rejected)
+
+        val crossPluginEsm = customCompact.copy(
+            meta = customCompact.meta?.copy(toneIrEndpoint = "/api/v1/ext/routes/ext-pm/mobile/summary"),
+        )
+        assertTrue(UiManifestMobileResolver.resolve(crossPluginEsm) is UiManifestSlotDecision.Rejected)
+
+        // 5. Non-trusted_esm slot (l2_iframe) cannot mount Tier 1.5 table.view slot
+        val untrustedTable = UiManifestSlot(
+            id = "untrusted-table",
+            slot = "table.view",
+            extension = "third-party-app",
+            title = "Untrusted Table",
+            renderTier = "l2_iframe",
+            meta = UiManifestSlotMeta(mobileFallback = MobileFallbackPolicy(mode = MobileFallbackMode.SUMMARY_CARD)),
+        )
+        assertTrue(UiManifestMobileResolver.resolve(untrustedTable) is UiManifestSlotDecision.Rejected)
+    }
+
     private fun buildNestedBlocks(depth: Int): ToneIrBlock {
         var current = ToneIrBlock(id = "leaf", type = "MetricStrip", title = "Leaf")
         for (d in (depth - 1) downTo 1) {

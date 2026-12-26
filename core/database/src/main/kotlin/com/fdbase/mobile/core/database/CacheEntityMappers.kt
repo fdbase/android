@@ -112,6 +112,7 @@ internal object CacheEntityMappers {
             createdAt = createdAt,
             runId = runId,
             cachedAtEpochMs = cachedAtEpochMs,
+            seq = seq ?: 0L,
         )
 
     fun MessageCacheEntity.toDomain(): ChatMessage =
@@ -128,6 +129,7 @@ internal object CacheEntityMappers {
             createdAt = createdAt,
             runId = runId,
             isStreaming = false,
+            seq = seq.takeIf { it > 0L },
         )
 
     fun ApprovalItem.toEntity(serverId: String, cachedAtEpochMs: Long): ApprovalCacheEntity =

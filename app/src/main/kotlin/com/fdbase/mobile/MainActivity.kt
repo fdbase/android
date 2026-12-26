@@ -71,9 +71,14 @@ class MainActivity : FragmentActivity() {
                         subtitle = subtitle,
                     ) { result ->
                         when (result) {
-                            BiometricAuthResult.Succeeded -> onResult(true)
-                            is BiometricAuthResult.Unavailable -> onResult(true)
+                            BiometricAuthResult.Succeeded,
+                            is BiometricAuthResult.NoCredentialsEnrolled -> onResult(true)
+                            is BiometricAuthResult.Unavailable -> onResult(
+                                result.capability == com.fdbase.mobile.core.security.BiometricCapability.NOT_ENROLLED ||
+                                    result.capability == com.fdbase.mobile.core.security.BiometricCapability.NO_HARDWARE,
+                            )
                             BiometricAuthResult.Cancelled,
+                            is BiometricAuthResult.HardwareUnavailable,
                             is BiometricAuthResult.Failed -> onResult(false)
                         }
                     }

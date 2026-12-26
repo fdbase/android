@@ -22,6 +22,10 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.file.Path
+import java.security.GeneralSecurityException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class TinkCredentialVaultTest {
 
@@ -83,6 +87,144 @@ class TinkCredentialVaultTest {
                 assertTrue(redacted.contains("[REDACTED]"))
             } finally {
                 scope.closeAndWait()
+            }
+        }
+
+    @Test
+    fun `AndroidKeystoreAeadProvider self-heals on GeneralSecurityException under lock and wipes broken material`() {
+        val buildAttempts = AtomicInteger(0)
+        val aliasDeleted = AtomicInteger(0)
+        val prefsCleared = AtomicInteger(0)
+        val filesWiped = AtomicInteger(0)
+        val healthyAead = newAead()
+
+        val provider = AndroidKeystoreAeadProvider(
+            keysetBuilder = {
+                val attempt = buildAttempts.incrementAndGet()
+                if (attempt == 1) {
+                    throw GeneralSecurityException("Simulated KeyPermanentlyInvalidatedException")
+                }
+                healthyAead
+            },
+            deleteKeystoreAlias = { aliasDeleted.incrementAndGet() },
+            clearKeysetPrefs = { prefsCleared.incrementAndGet() },
+            wipeVaultFiles = { filesWiped.incrementAndGet() },
+        )
+
+        // Concurrent callers racing on corrupted keystore must synchronize and heal exactly once
+        val threadCount = 6
+        val pool = Executors.newFixedThreadPool(threadCount)
+        val startLatch = CountDownLatch(1)
+        val results = mutableListOf<Aead>()
+        try {
+            val futures = (1..threadCount).map {
+                pool.submit<Aead> {
+                    startLatch.await()
+                    provider.getAead()
+                }
+            }
+            startLatch.countDown()
+            for (f in futures) {
+                results.add(f.get())
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertEquals(threadCount, results.size)
+        assertTrue(results.all { it === healthyAead })
+        assertEquals(1, aliasDeleted.get())
+        assertEquals(1, prefsCleared.get())
+        assertEquals(1, filesWiped.get())
+        assertEquals(2, buildAttempts.get())
+    }
+
+    @Test
+    fun `saveCredentials recovers automatically when AEAD encrypt throws mid-session GeneralSecurityException`(
+        @TempDir tempDir: Path,
+    ) = runTest {
+        val freshAead = newAead()
+        val brokenAead = object : Aead {
+            override fun encrypt(plaintext: ByteArray, associatedData: ByteArray?): ByteArray {
+                throw GeneralSecurityException("Key permanently invalidated")
+            }
+            override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray?): ByteArray {
+                throw GeneralSecurityException("Key permanently invalidated")
+            }
+        }
+        val buildCount = AtomicInteger(0)
+        val recoveredCount = AtomicInteger(0)
+        val provider = AndroidKeystoreAeadProvider(
+            keysetBuilder = {
+                if (buildCount.incrementAndGet() == 1) brokenAead else freshAead
+            },
+            deleteKeystoreAlias = { recoveredCount.incrementAndGet() },
+            clearKeysetPrefs = {},
+            wipeVaultFiles = {},
+        )
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val vault = TinkCredentialVault(
+                vaultDirectory = tempDir.toFile(),
+                aeadProvider = provider,
+                scope = scope,
+            )
+            // First getAead() returns brokenAead; writeTo catches GeneralSecurityException, triggers self-heal, and succeeds!
+            vault.saveCredentials("srv-heal", ServerCredentials(bearerToken = "fdb_healed_token_123"))
+            assertEquals(1, recoveredCount.get())
+            assertEquals("fdb_healed_token_123", vault.readBearerToken("srv-heal"))
+        } finally {
+            scope.closeAndWait()
+        }
+    }
+
+    @Test
+    fun `persists and restores OidcPkceSession encrypted in TinkCredentialVault across restarts`(@TempDir tempDir: Path) =
+        runTest {
+            val aead = newAead()
+            val coordinator = OidcPkceCoordinator(
+                clockEpochMs = { 1_700_000_000_000L },
+                monotonicClockMs = { 12_345L },
+            )
+            val session = coordinator.createSession(
+                providerSlug = "okta-sso",
+                serverOrigin = "https://corp.fdbase.example",
+            )
+
+            val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val sessionFile: File
+            try {
+                val vault1 = TinkCredentialVault(
+                    vaultDirectory = tempDir.toFile(),
+                    aeadProvider = AeadProvider { aead },
+                    scope = scope1,
+                )
+                coordinator.persistSession(vault1, session)
+                sessionFile = vault1.oidcSessionFile()
+                assertTrue(sessionFile.exists())
+                val rawOnDisk = sessionFile.readText(Charsets.ISO_8859_1)
+                assertFalse(rawOnDisk.contains(session.codeVerifier))
+                assertFalse(rawOnDisk.contains(session.state))
+            } finally {
+                scope1.closeAndWait()
+            }
+
+            // Simulate fresh process restart reading from encrypted disk file
+            val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val vault2 = TinkCredentialVault(
+                    vaultDirectory = tempDir.toFile(),
+                    aeadProvider = AeadProvider { aead },
+                    scope = scope2,
+                )
+                val restored = coordinator.restoreSession(vault2)
+                assertEquals(session, restored)
+
+                coordinator.clearPersistedSession(vault2)
+                assertNull(coordinator.restoreSession(vault2))
+            } finally {
+                scope2.closeAndWait()
             }
         }
 

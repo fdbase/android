@@ -1,9 +1,11 @@
 package com.fdbase.mobile.core.security
 
 import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -20,9 +22,13 @@ class OidcPkceAndPairUriTest {
     }
 
     @Test
-    fun `creates high-entropy PKCE session, builds login URL, and verifies callback state strictly`() {
+    fun `creates high-entropy PKCE session, builds desktop login URL, and verifies callback state strictly`() {
         var now = 1_000_000L
-        val coordinator = OidcPkceCoordinator(clockEpochMs = { now })
+        var mono = 5_000L
+        val coordinator = OidcPkceCoordinator(
+            clockEpochMs = { now },
+            monotonicClockMs = { mono },
+        )
 
         val session1 = coordinator.createSession("okta-corp")
         val session2 = coordinator.createSession("okta-corp")
@@ -40,14 +46,15 @@ class OidcPkceAndPairUriTest {
 
         val authUrl = coordinator.buildAuthorizationUrl(
             serverOrigin = "https://fdbase.corp.example",
-            redirectUri = "fdb://auth/callback",
             session = session1,
         )
         assertTrue(authUrl.startsWith("https://fdbase.corp.example/api/v1/auth/oidc/okta-corp/login?"))
+        assertTrue(authUrl.contains("client=desktop"), "Expected client=desktop in authUrl: $authUrl")
+        assertTrue(authUrl.contains("redirect_uri=fdb%3A%2F%2Fauth-callback"))
         assertTrue(authUrl.contains("code_challenge_method=S256"))
         assertTrue(authUrl.contains("code_challenge=${session1.codeChallenge}"))
 
-        // Valid callback
+        // Valid legacy callback URI with state
         val ok = coordinator.verifyCallback(
             expectedSession = session1,
             callbackUri = "fdb://auth/callback?code=auth_code_42&state=${session1.state}",
@@ -61,7 +68,7 @@ class OidcPkceAndPairUriTest {
             ok,
         )
 
-        // CSRF state mismatch
+        // CSRF state mismatch when state is present
         val badState = coordinator.verifyCallback(
             expectedSession = session1,
             callbackUri = "fdb://auth/callback?code=auth_code_42&state=tampered_state",
@@ -84,23 +91,108 @@ class OidcPkceAndPairUriTest {
             ),
         )
 
-        // Provider error
+        // Provider error with RFC 3986 %20 decoding
         val providerErr = coordinator.verifyCallback(
             expectedSession = session1,
-            callbackUri = "fdb://auth/callback?error=access_denied&error_description=User+cancelled&state=${session1.state}",
+            callbackUri = "fdb://auth-callback?error=access_denied&error_description=User%20cancelled&state=${session1.state}",
         )
         assertEquals(
             OidcCallbackVerification.ProviderError("access_denied", "User cancelled"),
             providerErr,
         )
 
-        // Session expired
+        // Session expired via wall clock
         now += OidcPkceCoordinator.DEFAULT_MAX_SESSION_AGE_MS + 1L
         val expired = coordinator.verifyCallback(
             expectedSession = session1,
-            callbackUri = "fdb://auth/callback?code=auth_code_42&state=${session1.state}",
+            callbackUri = "fdb://auth-callback?code=auth_code_42&state=${session1.state}",
         )
         assertEquals(OidcCallbackVerification.SessionExpired, expired)
+    }
+
+    @Test
+    fun `upstream desktop callback without state verifies origin binding, preserves plus sign, and enforces monotonic TTL`() {
+        var wall = 2_000_000L
+        var mono = 10_000L
+        val coordinator = OidcPkceCoordinator(
+            clockEpochMs = { wall },
+            monotonicClockMs = { mono },
+        )
+
+        val session = coordinator.createSession(
+            providerSlug = "azure-ad",
+            serverOrigin = "https://workspace.corp.example:443",
+        )
+        assertEquals("https://workspace.corp.example", session.serverOrigin)
+
+        // Upstream fdbased emits fdb://auth-callback?origin=...&code=... without `state`.
+        // RFC 3986 percent-decoding MUST preserve literal `+` in code!
+        val verified = coordinator.verifyCallback(
+            expectedSession = session,
+            callbackUri = "fdb://auth-callback?origin=https%3A%2F%2Fworkspace.corp.example&code=tok+part1%2Bpart2",
+        )
+        assertEquals(
+            OidcCallbackVerification.Verified(
+                code = "tok+part1+part2",
+                codeVerifier = session.codeVerifier,
+                providerSlug = "azure-ad",
+            ),
+            verified,
+        )
+
+        // Mismatched origin MUST be rejected even when state is omitted
+        assertEquals(
+            OidcCallbackVerification.StateMismatch,
+            coordinator.verifyCallback(
+                expectedSession = session,
+                callbackUri = "fdb://auth-callback?origin=https%3A%2F%2Fevil.example&code=tok123",
+            ),
+        )
+
+        // Missing origin when session is bound to serverOrigin and state is omitted MUST be rejected
+        assertEquals(
+            OidcCallbackVerification.StateMismatch,
+            coordinator.verifyCallback(
+                expectedSession = session,
+                callbackUri = "fdb://auth-callback?code=tok123",
+            ),
+        )
+
+        // Wrong callback URI host MUST be rejected
+        assertEquals(
+            OidcCallbackVerification.StateMismatch,
+            coordinator.verifyCallback(
+                expectedSession = session,
+                callbackUri = "fdb://pair?origin=https%3A%2F%2Fworkspace.corp.example&code=tok123",
+            ),
+        )
+
+        // Wall-clock rollback attack MUST NOT bypass monotonic expiration
+        wall -= 60_000L
+        mono += OidcPkceCoordinator.DEFAULT_MAX_SESSION_AGE_MS + 1L
+        assertEquals(
+            OidcCallbackVerification.SessionExpired,
+            coordinator.verifyCallback(
+                expectedSession = session,
+                callbackUri = "fdb://auth-callback?origin=https%3A%2F%2Fworkspace.corp.example&code=tok123",
+            ),
+        )
+    }
+
+    @Test
+    fun `OidcPkceSession serializes and deserializes losslessly for process-death recovery`() {
+        val coordinator = OidcPkceCoordinator(
+            clockEpochMs = { 1_700_000_000_000L },
+            monotonicClockMs = { 42_000L },
+        )
+        val session = coordinator.createSession(
+            providerSlug = "corp-oidc",
+            serverOrigin = "https://team.example.com:8443",
+        )
+        val raw = coordinator.serializeSession(session)
+        val restored = coordinator.deserializeSession(raw)
+        assertNotNull(restored)
+        assertEquals(session, restored)
     }
 
     @Test
@@ -184,7 +276,7 @@ class OidcPkceAndPairUriTest {
     }
 
     @Test
-    fun `BiometricPromptHelper maps BiometricManager status codes gracefully`() {
+    fun `BiometricPromptHelper distinguishes NoCredentialsEnrolled from non-bypassable HardwareUnavailable`() {
         assertEquals(
             BiometricCapability.AVAILABLE,
             BiometricPromptHelper.mapBiometricStatus(BiometricManager.BIOMETRIC_SUCCESS),
@@ -204,6 +296,61 @@ class OidcPkceAndPairUriTest {
         assertEquals(
             BiometricCapability.UNSUPPORTED,
             BiometricPromptHelper.mapBiometricStatus(BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED),
+        )
+
+        // Pre-auth mapping: HARDWARE_UNAVAILABLE MUST NOT return Unavailable or NoCredentialsEnrolled
+        assertEquals(null, BiometricPromptHelper.mapPreAuthCapability(BiometricCapability.AVAILABLE))
+        assertEquals(
+            BiometricAuthResult.NoCredentialsEnrolled(BiometricCapability.NOT_ENROLLED),
+            BiometricPromptHelper.mapPreAuthCapability(BiometricCapability.NOT_ENROLLED),
+        )
+        assertEquals(
+            BiometricAuthResult.NoCredentialsEnrolled(BiometricCapability.NO_HARDWARE),
+            BiometricPromptHelper.mapPreAuthCapability(BiometricCapability.NO_HARDWARE),
+        )
+        assertEquals(
+            BiometricAuthResult.HardwareUnavailable(BiometricPrompt.ERROR_HW_UNAVAILABLE),
+            BiometricPromptHelper.mapPreAuthCapability(BiometricCapability.HARDWARE_UNAVAILABLE),
+        )
+        assertTrue(
+            BiometricPromptHelper.mapPreAuthCapability(BiometricCapability.UNSUPPORTED) is BiometricAuthResult.Failed,
+        )
+
+        // Runtime prompt callback mapping
+        assertEquals(
+            BiometricAuthResult.HardwareUnavailable(BiometricPrompt.ERROR_HW_UNAVAILABLE),
+            BiometricPromptHelper.mapAuthenticationError(
+                BiometricPrompt.ERROR_HW_UNAVAILABLE,
+                BiometricCapability.HARDWARE_UNAVAILABLE,
+            ),
+        )
+        assertEquals(
+            BiometricAuthResult.NoCredentialsEnrolled(BiometricCapability.NOT_ENROLLED),
+            BiometricPromptHelper.mapAuthenticationError(
+                BiometricPrompt.ERROR_NO_BIOMETRICS,
+                BiometricCapability.NOT_ENROLLED,
+            ),
+        )
+        assertEquals(
+            BiometricAuthResult.NoCredentialsEnrolled(BiometricCapability.NO_HARDWARE),
+            BiometricPromptHelper.mapAuthenticationError(
+                BiometricPrompt.ERROR_HW_NOT_PRESENT,
+                BiometricCapability.NO_HARDWARE,
+            ),
+        )
+        assertEquals(
+            BiometricAuthResult.Cancelled,
+            BiometricPromptHelper.mapAuthenticationError(
+                BiometricPrompt.ERROR_USER_CANCELED,
+                BiometricCapability.AVAILABLE,
+            ),
+        )
+        assertEquals(
+            BiometricAuthResult.Failed(BiometricPrompt.ERROR_LOCKOUT),
+            BiometricPromptHelper.mapAuthenticationError(
+                BiometricPrompt.ERROR_LOCKOUT,
+                BiometricCapability.AVAILABLE,
+            ),
         )
     }
 }

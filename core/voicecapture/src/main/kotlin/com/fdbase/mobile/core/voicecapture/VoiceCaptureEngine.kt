@@ -25,13 +25,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -61,6 +62,14 @@ private data class DiskSealTask(
     val completion: CompletableDeferred<SealedAudioSegment?> = CompletableDeferred(),
     val latch: CountDownLatch = CountDownLatch(1),
 )
+
+private sealed interface DiskWriteOp {
+    data class Seal(val task: DiskSealTask) : DiskWriteOp
+    class Barrier(
+        val completion: CompletableDeferred<Unit> = CompletableDeferred(),
+        val latch: CountDownLatch = CountDownLatch(1),
+    ) : DiskWriteOp
+}
 
 /**
  * Pure-native 6-layer anti-interference voice capture orchestrator (Stage 3B):
@@ -100,8 +109,8 @@ class VoiceCaptureEngine(
     // Single-threaded ordered IO pipeline keeping WAV encoding & fd.sync() off the 20ms audio thread.
     private val diskWriteDispatcher: CoroutineDispatcher = ioDispatcher.limitedParallelism(1)
     private val diskWriteScope = CoroutineScope(SupervisorJob() + diskWriteDispatcher)
-    private val diskWriteChannel = Channel<DiskSealTask>(Channel.UNLIMITED)
-    private val inFlightDiskWrites = CopyOnWriteArrayList<DiskSealTask>()
+    private val diskWriteChannel = Channel<DiskWriteOp>(Channel.UNLIMITED)
+    private val inFlightDiskWrites = ConcurrentHashMap.newKeySet<DiskSealTask>()
 
     val uploadQueue: PersistentSegmentUploadQueue = PersistentSegmentUploadQueue(
         queueDir = File(storageRootDir, "queue"),
@@ -114,6 +123,9 @@ class VoiceCaptureEngine(
 
     @Volatile
     private var activeWriter: RollingSegmentWriter? = null
+
+    @Volatile
+    private var activeGeneration: Long = 0L
 
     @Volatile
     private var activeEndpoint: ServerEndpoint? = null
@@ -162,47 +174,60 @@ class VoiceCaptureEngine(
 
     private fun startDiskWriterLoop() {
         diskWriteScope.launch {
-            for (task in diskWriteChannel) {
-                var lowStorage = false
-                var writeFailed = false
-                var sealedResult: SealedAudioSegment? = null
-                try {
-                    if (task.generation != captureGeneration.get()) {
-                        inFlightDiskWrites.remove(task)
-                        task.completion.complete(null)
-                        task.latch.countDown()
-                        continue
+            for (op in diskWriteChannel) {
+                when (op) {
+                    is DiskWriteOp.Barrier -> {
+                        op.completion.complete(Unit)
+                        op.latch.countDown()
                     }
-                    val sealed = task.writer.writeSealedSegmentToDisk(task.candidate)
-                    val accepted = synchronized(captureIoLock) {
-                        if (task.generation != captureGeneration.get() || activeWriter !== task.writer) {
-                            false
-                        } else {
-                            onSegmentSealedLocked(sealed)
-                            true
+
+                    is DiskWriteOp.Seal -> {
+                        val task = op.task
+                        var lowStorage = false
+                        var writeFailed = false
+                        var sealedResult: SealedAudioSegment? = null
+                        try {
+                            if (task.generation == captureGeneration.get() && !task.writer.isAborted) {
+                                try {
+                                    val sealed = task.writer.writeSealedSegmentToDisk(task.candidate)
+                                    val accepted = synchronized(captureIoLock) {
+                                        if (task.generation != captureGeneration.get() ||
+                                            task.writer.isAborted ||
+                                            activeWriter !== task.writer
+                                        ) {
+                                            false
+                                        } else {
+                                            onSegmentSealedLocked(sealed)
+                                            true
+                                        }
+                                    }
+                                    if (accepted) {
+                                        sealedResult = sealed
+                                    } else {
+                                        // Session was aborted concurrently while writing -> discard newly created file
+                                        runCatching { File(sealed.filePath).delete() }
+                                    }
+                                } catch (_: SegmentWriteAbortedException) {
+                                    // Writer was aborted concurrently; any temp/final file was cleaned up before abort.
+                                } catch (_: LowStorageException) {
+                                    lowStorage = true
+                                } catch (ex: Exception) {
+                                    FdbLogger.e(TAG, "Off-thread segment write failed", ex)
+                                    writeFailed = true
+                                }
+
+                                if (lowStorage && task.generation == captureGeneration.get() && !task.writer.isAborted) {
+                                    handleLowStorage(task.generation)
+                                } else if (writeFailed && task.generation == captureGeneration.get() && !task.writer.isAborted) {
+                                    handleSegmentWriteError(task.generation)
+                                }
+                            }
+                        } finally {
+                            inFlightDiskWrites.remove(task)
+                            task.completion.complete(sealedResult)
+                            task.latch.countDown()
                         }
                     }
-                    if (accepted) {
-                        sealedResult = sealed
-                    } else {
-                        // Session was aborted concurrently while writing -> discard newly created file
-                        runCatching { File(sealed.filePath).delete() }
-                    }
-                } catch (_: LowStorageException) {
-                    lowStorage = true
-                } catch (ex: Exception) {
-                    FdbLogger.e(TAG, "Off-thread segment write failed", ex)
-                    writeFailed = true
-                } finally {
-                    inFlightDiskWrites.remove(task)
-                    task.completion.complete(sealedResult)
-                    task.latch.countDown()
-                }
-
-                if (lowStorage && task.generation == captureGeneration.get()) {
-                    handleLowStorage()
-                } else if (writeFailed && task.generation == captureGeneration.get()) {
-                    handleSegmentWriteError()
                 }
             }
         }
@@ -294,6 +319,7 @@ class VoiceCaptureEngine(
                 return false
             }
             activeWriter = writer
+            activeGeneration = gen
             activeEndpoint = request.endpoint
             activeSpaceId = request.spaceId
             activeSpaceSlug = request.spaceSlug?.trim()?.takeIf { it.isNotEmpty() }
@@ -382,21 +408,28 @@ class VoiceCaptureEngine(
     fun onPcmFrame(pcm16Le: ByteArray): SealedAudioSegment? {
         if (stateMachine.currentState != CaptureSessionState.RECORDING) return null
 
-        var taskToEnqueue: DiskSealTask? = null
         synchronized(captureIoLock) {
             if (stateMachine.currentState != CaptureSessionState.RECORDING) return null
             val writer = activeWriter ?: return null
+            if (writer.isAborted) return null
+            val gen = activeGeneration
+            if (gen <= 0L || gen != captureGeneration.get()) return null
 
             val vadDecision = vad.analyzePcm16Le(pcm16Le)
             val rollCandidate = writer.takeRollCandidate(pcm16Le, isSpeechFrame = vadDecision.isSpeech)
             if (rollCandidate != null) {
                 val task = DiskSealTask(
-                    generation = captureGeneration.get(),
+                    generation = gen,
                     writer = writer,
                     candidate = rollCandidate,
                 )
                 inFlightDiskWrites.add(task)
-                taskToEnqueue = task
+                val sent = diskWriteChannel.trySend(DiskWriteOp.Seal(task))
+                if (sent.isFailure) {
+                    inFlightDiskWrites.remove(task)
+                    task.completion.complete(null)
+                    task.latch.countDown()
+                }
             }
 
             stateMachine.updateSnapshot { snap ->
@@ -410,15 +443,6 @@ class VoiceCaptureEngine(
                 )
             }
         }
-
-        taskToEnqueue?.let { task ->
-            val sent = diskWriteChannel.trySend(task)
-            if (sent.isFailure) {
-                inFlightDiskWrites.remove(task)
-                task.completion.complete(null)
-                task.latch.countDown()
-            }
-        }
         return null
     }
 
@@ -426,6 +450,17 @@ class VoiceCaptureEngine(
      * Suspends until all currently queued off-thread WAV disk writes complete.
      */
     suspend fun awaitPendingDiskWrites() {
+        val barrier = DiskWriteOp.Barrier()
+        val sent = synchronized(captureIoLock) {
+            if (inFlightDiskWrites.isEmpty()) {
+                false
+            } else {
+                diskWriteChannel.trySend(barrier).isSuccess
+            }
+        }
+        if (sent) {
+            runCatching { barrier.completion.await() }
+        }
         val pending = inFlightDiskWrites.toList()
         for (task in pending) {
             runCatching { task.completion.await() }
@@ -433,6 +468,19 @@ class VoiceCaptureEngine(
     }
 
     private fun awaitPendingDiskWritesBlocking() {
+        val barrier = DiskWriteOp.Barrier()
+        val sent = synchronized(captureIoLock) {
+            if (inFlightDiskWrites.isEmpty()) {
+                false
+            } else {
+                diskWriteChannel.trySend(barrier).isSuccess
+            }
+        }
+        if (sent) {
+            runCatching {
+                barrier.latch.await(DISK_WRITE_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            }
+        }
         val pending = inFlightDiskWrites.toList()
         for (task in pending) {
             runCatching { task.latch.await(DISK_WRITE_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
@@ -694,6 +742,7 @@ class VoiceCaptureEngine(
         foregroundController.stopForegroundCapture()
         synchronized(captureIoLock) {
             activeWriter = null
+            activeGeneration = 0L
             activeEndpoint = null
             activeSpaceId = null
             activeSpaceSlug = null
@@ -898,33 +947,41 @@ class VoiceCaptureEngine(
         }
     }
 
-    private fun handleLowStorage() {
+    private fun handleLowStorage(expectedGeneration: Long) {
+        if (captureGeneration.get() != expectedGeneration) return
         audioInputSource.stop()
         hardwareEffectsController.release()
         foregroundController.stopForegroundCapture()
         hasAudioFocus = false
         audioFocusController.abandonFocus()
-        stateMachine.transition(CaptureSessionState.ERROR, "low_storage") {
-            it.copy(
-                errorCode = VoiceCaptureErrorCode.LOW_STORAGE,
-                isSpeechActive = false,
-                vadLevel = 0f,
-            )
+        synchronized(captureIoLock) {
+            if (captureGeneration.get() != expectedGeneration) return
+            stateMachine.transition(CaptureSessionState.ERROR, "low_storage") {
+                it.copy(
+                    errorCode = VoiceCaptureErrorCode.LOW_STORAGE,
+                    isSpeechActive = false,
+                    vadLevel = 0f,
+                )
+            }
         }
     }
 
-    private fun handleSegmentWriteError() {
+    private fun handleSegmentWriteError(expectedGeneration: Long) {
+        if (captureGeneration.get() != expectedGeneration) return
         audioInputSource.stop()
         hardwareEffectsController.release()
         foregroundController.stopForegroundCapture()
         hasAudioFocus = false
         audioFocusController.abandonFocus()
-        stateMachine.transition(CaptureSessionState.ERROR, "segment_write_failed") {
-            it.copy(
-                errorCode = VoiceCaptureErrorCode.SEGMENT_WRITE_FAILED,
-                isSpeechActive = false,
-                vadLevel = 0f,
-            )
+        synchronized(captureIoLock) {
+            if (captureGeneration.get() != expectedGeneration) return
+            stateMachine.transition(CaptureSessionState.ERROR, "segment_write_failed") {
+                it.copy(
+                    errorCode = VoiceCaptureErrorCode.SEGMENT_WRITE_FAILED,
+                    isSpeechActive = false,
+                    vadLevel = 0f,
+                )
+            }
         }
     }
 
@@ -966,15 +1023,16 @@ class VoiceCaptureEngine(
 
     /**
      * Immediately aborts any active recording without sealing or uploading tail audio,
-     * draining in-flight off-thread disk writers before resetting state and wiping storage.
+     * atomically fencing new PCM frames and draining all in-flight off-thread disk writers
+     * before returning so subsequent directory purges can never race with delayed WAV writes.
      */
     fun abortCapture(reason: String = "aborted") {
-        captureGeneration.incrementAndGet()
-        stateMachine.forceResetToIdle(reason)
-        // Stop audio input and wait for any in-flight off-thread disk write outside captureIoLock to avoid deadlock.
-        audioInputSource.stop()
-        awaitPendingDiskWritesBlocking()
+        val drainBarrier = DiskWriteOp.Barrier()
+        val barrierSent: Boolean
         synchronized(captureIoLock) {
+            captureGeneration.incrementAndGet()
+            activeGeneration = 0L
+            activeWriter?.markAborted()
             activeWriter = null
             activeEndpoint = null
             activeSpaceId = null
@@ -984,6 +1042,19 @@ class VoiceCaptureEngine(
             hasAudioFocus = false
             vad.reset()
             stateMachine.forceResetToIdle(reason)
+            barrierSent = diskWriteChannel.trySend(drainBarrier).isSuccess
+        }
+        // Stop audio input and drain the FIFO IO writer pipeline OUTSIDE captureIoLock
+        // so any in-flight writer task cannot deadlock waiting for captureIoLock.
+        audioInputSource.stop()
+        if (barrierSent) {
+            runCatching {
+                drainBarrier.latch.await(DISK_WRITE_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            }
+        }
+        val remaining = inFlightDiskWrites.toList()
+        for (task in remaining) {
+            runCatching { task.latch.await(DISK_WRITE_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
         }
         hardwareEffectsController.release()
         audioRouteMonitor.stopMonitoring()
@@ -993,12 +1064,15 @@ class VoiceCaptureEngine(
     }
 
     /**
-     * Aborts any active recording first (stopping the mic and draining IO writers before touching disk)
-     * and then physically wipes the offline upload queue and all local WAV files under `captureIoLock`.
+     * Aborts any active recording first (fencing new frames, stopping the mic, and draining IO writers
+     * before touching disk) and then physically wipes the offline upload queue and all local WAV files
+     * under `captureIoLock`.
      */
     fun abortAndPurgeStorage(reason: String = "logout_purge") {
         abortCapture(reason)
         synchronized(captureIoLock) {
+            activeGeneration = 0L
+            activeWriter?.markAborted()
             activeWriter = null
             stateMachine.forceResetToIdle(reason)
             uploadQueue.clearAllAndDeleteFiles()
@@ -1010,9 +1084,21 @@ class VoiceCaptureEngine(
         }
     }
 
+    /**
+     * Releases the background disk-writer coroutine pipeline after aborting and draining
+     * any active capture session. Safe to invoke multiple times.
+     */
+    fun close() {
+        abortCapture(reason = "engine_closed")
+        diskWriteChannel.close()
+        diskWriteScope.cancel()
+    }
+
+    internal fun pendingDiskWriteCountForTest(): Int = inFlightDiskWrites.size
+
     companion object {
         private const val TAG = "VoiceCaptureEngine"
-        private const val DISK_WRITE_DRAIN_TIMEOUT_MS = 5_000L
+        private const val DISK_WRITE_DRAIN_TIMEOUT_MS = 15_000L
         private val SAFE_SERVER_ID_CHARS = Regex("[^A-Za-z0-9_-]")
 
         /**

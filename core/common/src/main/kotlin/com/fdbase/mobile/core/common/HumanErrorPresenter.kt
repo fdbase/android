@@ -1,7 +1,11 @@
 package com.fdbase.mobile.core.common
 
+import android.database.sqlite.SQLiteFullException
 import com.fdbase.mobile.core.model.FieldError
 import com.fdbase.mobile.core.model.ProblemError
+import java.security.GeneralSecurityException
+import java.security.KeyStoreException
+import javax.crypto.AEADBadTagException
 
 object HumanErrorPresenter {
     fun present(
@@ -71,19 +75,7 @@ object HumanErrorPresenter {
             ),
         )
 
-        is ErrorCause.Unexpected -> HumanError(
-            title = pick(locale, "操作暂时未能完成", "Something didn't go through"),
-            message = pick(
-                locale,
-                "请稍后重试；如果问题持续出现，可将技术详情发给管理员。",
-                "Please try again. If this keeps happening, share the technical details with your administrator.",
-            ),
-            recoveryAction = ErrorRecoveryAction.RETRY,
-            diagnostic = buildDiagnostic(
-                cause.throwable::class.simpleName ?: "unexpected",
-                cause.throwable.message,
-            ),
-        )
+        is ErrorCause.Unexpected -> presentUnexpected(cause.throwable, locale)
     }
 
     private fun presentProblem(
@@ -245,6 +237,17 @@ object HumanErrorPresenter {
                 diagnostic = diagnostic,
             )
 
+            408 -> HumanError(
+                title = pick(locale, "请求等待超时", "Request timed out"),
+                message = pick(
+                    locale,
+                    "服务器未能在限定时间内收到完整响应，请稍后重试。",
+                    "The server took too long to complete the request. Please try again.",
+                ),
+                recoveryAction = ErrorRecoveryAction.RETRY,
+                diagnostic = diagnostic,
+            )
+
             409 -> HumanError(
                 title = pick(locale, "内容状态已更新", "This item has changed"),
                 message = pick(
@@ -253,6 +256,28 @@ object HumanErrorPresenter {
                     "Someone else updated this item. Refresh to see the latest state.",
                 ),
                 recoveryAction = ErrorRecoveryAction.RETRY,
+                diagnostic = diagnostic,
+            )
+
+            412 -> HumanError(
+                title = pick(locale, "内容已被他人更新", "Content was updated elsewhere"),
+                message = pick(
+                    locale,
+                    "当前页面数据已不是最新版本，请刷新后重新操作。",
+                    "This item has changed since you last loaded it. Refresh and try again.",
+                ),
+                recoveryAction = ErrorRecoveryAction.RETRY,
+                diagnostic = diagnostic,
+            )
+
+            413 -> HumanError(
+                title = pick(locale, "内容体积超出限制", "Content is too large"),
+                message = pick(
+                    locale,
+                    "提交或读取的内容过大，请精简内容或在桌面端查看。",
+                    "The content exceeds the allowed size limit. Reduce its size or view it on desktop.",
+                ),
+                recoveryAction = ErrorRecoveryAction.FIX_INPUT,
                 diagnostic = diagnostic,
             )
 
@@ -276,6 +301,17 @@ object HumanErrorPresenter {
                     "Please wait a moment and try again.",
                 ),
                 recoveryAction = ErrorRecoveryAction.RETRY,
+                diagnostic = diagnostic,
+            )
+
+            501 -> HumanError(
+                title = pick(locale, "当前工作区暂不支持此功能", "This feature isn't enabled yet"),
+                message = pick(
+                    locale,
+                    "服务端尚未启用对应能力，请联系工作区管理员或升级服务端版本。",
+                    "Your workspace server does not have this capability enabled. Contact your administrator.",
+                ),
+                recoveryAction = ErrorRecoveryAction.CONTACT_ADMIN,
                 diagnostic = diagnostic,
             )
 
@@ -351,6 +387,85 @@ object HumanErrorPresenter {
 
             else -> pick(locale, "请检查此项填写内容", "Please check this field")
         }
+    }
+
+    private fun presentUnexpected(
+        throwable: Throwable,
+        locale: ErrorLocale,
+    ): HumanError {
+        if (isDiskFullThrowable(throwable)) {
+            return HumanError(
+                title = pick(locale, "设备存储空间不足", "Device storage is full"),
+                message = pick(
+                    locale,
+                    "请清理部分本机存储空间后再继续操作。",
+                    "Free up some storage space on your device and try again.",
+                ),
+                recoveryAction = ErrorRecoveryAction.DISMISS,
+                diagnostic = buildDiagnostic(
+                    "storage_full",
+                    "${throwable::class.simpleName}: ${throwable.message.orEmpty()}",
+                ),
+            )
+        }
+        if (isKeystoreCorruptionThrowable(throwable)) {
+            return HumanError(
+                title = pick(locale, "本机安全凭证需要重新验证", "Security credentials need attention"),
+                message = pick(
+                    locale,
+                    "系统安全密钥已重置或变更，请重新登录以恢复加密凭证。",
+                    "Your device's secure key state changed. Please sign in again to refresh credentials.",
+                ),
+                recoveryAction = ErrorRecoveryAction.SIGN_IN_AGAIN,
+                diagnostic = buildDiagnostic(
+                    "keystore_corrupted",
+                    "${throwable::class.simpleName}: ${throwable.message.orEmpty()}",
+                ),
+            )
+        }
+        return HumanError(
+            title = pick(locale, "操作暂时未能完成", "Something didn't go through"),
+            message = pick(
+                locale,
+                "请稍后重试；如果问题持续出现，可将技术详情发给管理员。",
+                "Please try again. If this keeps happening, share the technical details with your administrator.",
+            ),
+            recoveryAction = ErrorRecoveryAction.RETRY,
+            diagnostic = buildDiagnostic(
+                throwable::class.simpleName ?: "unexpected",
+                throwable.message,
+            ),
+        )
+    }
+
+    private fun isDiskFullThrowable(root: Throwable): Boolean =
+        anyInCauseChain(root) { ex ->
+            ex is SQLiteFullException ||
+                ex.javaClass.simpleName.equals("SQLiteFullException", ignoreCase = true) ||
+                ex.message.orEmpty().let { msg ->
+                    msg.contains("ENOSPC", ignoreCase = true) ||
+                        msg.contains("no space left on device", ignoreCase = true) ||
+                        msg.contains("database or disk is full", ignoreCase = true)
+                }
+        }
+
+    private fun isKeystoreCorruptionThrowable(root: Throwable): Boolean =
+        anyInCauseChain(root) { ex ->
+            ex is KeyStoreException ||
+                ex is AEADBadTagException ||
+                ex is GeneralSecurityException ||
+                ex.javaClass.simpleName.equals("KeyPermanentlyInvalidatedException", ignoreCase = true)
+        }
+
+    private fun anyInCauseChain(root: Throwable, predicate: (Throwable) -> Boolean): Boolean {
+        var current: Throwable? = root
+        var depth = 0
+        while (current != null && depth < 12) {
+            if (predicate(current)) return true
+            current = current.cause
+            depth++
+        }
+        return false
     }
 
     private fun buildDiagnostic(tag: String, raw: String?): String {

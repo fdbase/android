@@ -10,6 +10,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 interface StorageSpaceProvider {
     fun usableBytes(directory: File): Long
@@ -28,6 +29,8 @@ class LowStorageException(
     val availableBytes: Long,
     val requiredBytes: Long,
 ) : IOException("Insufficient storage for voice capture segment")
+
+class SegmentWriteAbortedException : IOException("Voice capture segment write aborted")
 
 data class SegmentWriterConfig(
     val sampleRateHz: Int = 16_000,
@@ -98,6 +101,7 @@ class RollingSegmentWriter(
 ) {
     private val bufferLock = Any()
     private val fingerprintLock = Any()
+    private val aborted = AtomicBoolean(false)
     private val pcmBuffer = ByteArrayOutputStream()
     private val sessionBucketEnergies = mutableListOf<Float>()
 
@@ -106,6 +110,9 @@ class RollingSegmentWriter(
     private var totalCapturedMs: Long = 0L
     private var segmentSpeechFrames: Long = 0L
     private var segmentTotalFrames: Long = 0L
+
+    val isAborted: Boolean
+        get() = aborted.get()
 
     val currentSeqNo: Int
         get() = synchronized(bufferLock) { nextSeqNo }
@@ -117,13 +124,26 @@ class RollingSegmentWriter(
         get() = synchronized(bufferLock) { bytesToDurationMs(pcmBuffer.size().toLong()) }
 
     /**
+     * Atomically marks this writer as aborted, drops any in-memory buffered PCM,
+     * and causes in-flight disk writes to abort before creating directories or renaming WAV files.
+     */
+    fun markAborted() {
+        aborted.set(true)
+        synchronized(bufferLock) {
+            pcmBuffer.reset()
+            segmentSpeechFrames = 0L
+            segmentTotalFrames = 0L
+        }
+    }
+
+    /**
      * Real-time audio-thread safe PCM append (pure in-memory, zero disk I/O or `fd.sync()`).
      * Returns a [PendingRawSegment] when the 30s–60s threshold triggers a roll so the caller
      * can hand off encoding and disk persistence to a dedicated single-threaded IO dispatcher.
      */
     fun takeRollCandidate(pcmBytes: ByteArray, isSpeechFrame: Boolean): PendingRawSegment? =
         synchronized(bufferLock) {
-            if (pcmBytes.isEmpty()) return null
+            if (aborted.get() || pcmBytes.isEmpty()) return null
 
             pcmBuffer.write(pcmBytes)
             segmentTotalFrames++
@@ -148,7 +168,7 @@ class RollingSegmentWriter(
      * Returns `null` if no audio bytes are buffered.
      */
     fun takeCurrentSegment(): PendingRawSegment? = synchronized(bufferLock) {
-        if (pcmBuffer.size() == 0) return null
+        if (aborted.get() || pcmBuffer.size() == 0) return null
         extractPendingSegmentLocked()
     }
 
@@ -158,10 +178,13 @@ class RollingSegmentWriter(
      * Designed to run on a dedicated single-threaded `Dispatchers.IO` pipeline.
      */
     fun writeSealedSegmentToDisk(candidate: PendingRawSegment): SealedAudioSegment {
+        checkNotAborted()
         ensureStorageHeadroom()
+        checkNotAborted()
         if (!segmentsDir.exists()) {
             segmentsDir.mkdirs()
         }
+        checkNotAborted()
 
         val fingerprint = AudioFingerprint.computeEnv32V1FromPcm16Le(candidate.rawPcm, config.channels)
         AudioFingerprint.parseEnv32V1(fingerprint)?.let { bins ->
@@ -178,6 +201,7 @@ class RollingSegmentWriter(
             channels = config.channels,
         )
         val sha256 = sha256Hex(wavBytes)
+        checkNotAborted()
 
         val finalFile = File(segmentsDir, "seg_${candidate.seqNo.toString().padStart(5, '0')}.wav")
         val tmpFile = File(segmentsDir, ".seg_${candidate.seqNo}_${UUID.randomUUID().toString().take(8)}.tmp")
@@ -187,7 +211,15 @@ class RollingSegmentWriter(
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
+            if (aborted.get()) {
+                runCatching { tmpFile.delete() }
+                throw SegmentWriteAbortedException()
+            }
             atomicMove(tmpFile, finalFile)
+            if (aborted.get()) {
+                runCatching { finalFile.delete() }
+                throw SegmentWriteAbortedException()
+            }
         } catch (ex: IOException) {
             runCatching { tmpFile.delete() }
             throw ex
@@ -264,6 +296,12 @@ class RollingSegmentWriter(
             rawPcm = rawPcm,
             speechRatio = speechRatio,
         )
+    }
+
+    private fun checkNotAborted() {
+        if (aborted.get()) {
+            throw SegmentWriteAbortedException()
+        }
     }
 
     private fun ensureStorageHeadroom() {

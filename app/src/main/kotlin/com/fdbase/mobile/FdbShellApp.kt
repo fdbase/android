@@ -191,6 +191,15 @@ fun FdbShellApp(
             }
 
             when (val route = FdbDeepLinkParser.parse(rawUri)) {
+                is FdbRoute.AuthCallback -> {
+                    if (onboardingViewModel.hasPendingOidcSession) {
+                        if (activeServer != null) {
+                            isAddingServer = true
+                        }
+                        onboardingViewModel.handleOidcCallback(route.rawUri)
+                    }
+                }
+
                 is FdbRoute.PairConfirm -> {
                     if (activeServer != null) {
                         isAddingServer = true
@@ -205,6 +214,7 @@ fun FdbShellApp(
                 is FdbRoute.Spaces,
                 is FdbRoute.SpaceDetail,
                 is FdbRoute.Settings,
+                is FdbRoute.VoiceCapture,
                 is FdbRoute.ExtensionView -> {
                     if (activeServer != null) {
                         isAddingServer = false

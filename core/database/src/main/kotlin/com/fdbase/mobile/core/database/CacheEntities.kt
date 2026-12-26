@@ -107,6 +107,8 @@ data class MessageCacheEntity(
     val runId: String? = null,
     @ColumnInfo(name = "cached_at_epoch_ms")
     val cachedAtEpochMs: Long = 0L,
+    @ColumnInfo(name = "seq", defaultValue = "0")
+    val seq: Long = 0L,
 )
 
 @Entity(

@@ -1,14 +1,20 @@
 package com.fdbase.mobile.core.security
 
+import java.net.Socket
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Base64
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLSession
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -80,12 +86,16 @@ object SpkiCertificateInspector {
 }
 
 /**
- * TLS trust manager combining system CA validation with per-server TOFU SPKI SHA-256 pinning.
+ * TLS trust manager extending [X509ExtendedTrustManager] that combines system CA validation with
+ * per-server TOFU SPKI SHA-256 pinning (supporting both leaf pins and private Enterprise CA pins).
  *
  * Security invariants:
  * - Never trusts arbitrary certificates.
- * - If per-server SPKI pins exist, the presented chain MUST match an approved pin (and pass validity
- *   window checks), or [SpkiPinMismatchException] is thrown immediately.
+ * - If per-server SPKI pins exist, the presented chain MUST match an approved leaf pin OR
+ *   cryptographically chain to an approved CA pin (with valid CA basicConstraints, keyUsage,
+ *   issuer DN linkage, signatures, and validity windows), or [SpkiPinMismatchException] is thrown.
+ * - Private Enterprise CA non-leaf pins do NOT erroneously require the private CA to be present
+ *   in the system root trust store.
  * - If no SPKI pins exist, validates against the platform default [X509TrustManager]; if untrusted,
  *   throws [UntrustedCertificateException] carrying leaf metadata for L2 TOFU user confirmation.
  */
@@ -93,13 +103,81 @@ class SpkiPinningTrustManager(
     private val host: String,
     private val approvedPinsProvider: () -> Set<String>,
     private val systemTrustManager: X509TrustManager = defaultSystemTrustManager(),
-) : X509TrustManager {
+) : X509ExtendedTrustManager() {
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         systemTrustManager.checkClientTrusted(chain, authType)
     }
 
+    override fun checkClientTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        socket: Socket?,
+    ) {
+        val extended = systemTrustManager as? X509ExtendedTrustManager
+        if (extended != null) {
+            extended.checkClientTrusted(chain, authType, socket)
+        } else {
+            systemTrustManager.checkClientTrusted(chain, authType)
+        }
+    }
+
+    override fun checkClientTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        engine: SSLEngine?,
+    ) {
+        val extended = systemTrustManager as? X509ExtendedTrustManager
+        if (extended != null) {
+            extended.checkClientTrusted(chain, authType, engine)
+        } else {
+            systemTrustManager.checkClientTrusted(chain, authType)
+        }
+    }
+
     override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+        verifyServerChain(chain) {
+            systemTrustManager.checkServerTrusted(chain, authType)
+        }
+    }
+
+    override fun checkServerTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        socket: Socket?,
+    ) {
+        verifyServerChain(chain) {
+            val extended = systemTrustManager as? X509ExtendedTrustManager
+            if (extended != null) {
+                extended.checkServerTrusted(chain, authType, socket)
+            } else {
+                systemTrustManager.checkServerTrusted(chain, authType)
+            }
+        }
+    }
+
+    override fun checkServerTrusted(
+        chain: Array<out X509Certificate>?,
+        authType: String?,
+        engine: SSLEngine?,
+    ) {
+        verifyServerChain(chain) {
+            val extended = systemTrustManager as? X509ExtendedTrustManager
+            if (extended != null) {
+                extended.checkServerTrusted(chain, authType, engine)
+            } else {
+                systemTrustManager.checkServerTrusted(chain, authType)
+            }
+        }
+    }
+
+    override fun getAcceptedIssuers(): Array<X509Certificate> =
+        systemTrustManager.acceptedIssuers
+
+    private fun verifyServerChain(
+        chain: Array<out X509Certificate>?,
+        delegateSystemCheck: () -> Unit,
+    ) {
         if (chain == null || chain.isEmpty()) {
             throw CertificateException("Server presented an empty certificate chain for $host")
         }
@@ -115,21 +193,20 @@ class SpkiPinningTrustManager(
             .toSet()
 
         if (approvedPins.isNotEmpty()) {
-            // Exact leaf SPKI pin match (TLS handshake CertificateVerify proves leaf key possession)
+            // 1. Exact leaf SPKI pin match (TLS handshake CertificateVerify proves leaf key possession)
             if (leafPin in approvedPins) {
                 leaf.checkValidity()
                 return
             }
 
-            // Non-leaf (CA) pin match: MUST verify full cryptographic chain & system trust store
-            // so a MITM cannot smuggle [attackerLeaf, victimPinnedCert] past pinning.
-            val hasNonLeafPinMatch = chain.drop(1).any { cert ->
-                SpkiCertificateInspector.computeSpkiSha256Pin(cert) in approvedPins
-            }
-            if (hasNonLeafPinMatch) {
+            // 2. Non-leaf (Private / Enterprise CA) pin match:
+            //    Verify full cryptographic chain linkage, CA basicConstraints / pathLen / keyCertSign,
+            //    DN chaining, and validity windows from leaf up to the pinned trust anchor.
+            //    Does NOT fall back to system root store so private Enterprise CAs succeed.
+            val pinnedCaIndex = findMatchingNonLeafIndex(chain, approvedPins)
+            if (pinnedCaIndex > 0) {
                 try {
-                    verifyChainLinksAndCaConstraints(chain)
-                    systemTrustManager.checkServerTrusted(chain, authType)
+                    verifyChainUpToPinnedAnchor(chain, pinnedCaIndex)
                     return
                 } catch (ex: Exception) {
                     throw SpkiPinMismatchException(
@@ -153,7 +230,7 @@ class SpkiPinningTrustManager(
         }
 
         try {
-            systemTrustManager.checkServerTrusted(chain, authType)
+            delegateSystemCheck()
         } catch (ex: CertificateException) {
             throw UntrustedCertificateException(
                 host = host,
@@ -165,23 +242,53 @@ class SpkiPinningTrustManager(
         }
     }
 
-    override fun getAcceptedIssuers(): Array<X509Certificate> =
-        systemTrustManager.acceptedIssuers
-
-    private fun verifyChainLinksAndCaConstraints(chain: Array<out X509Certificate>) {
-        for (i in 0 until chain.lastIndex) {
-            val subjectCert = chain[i]
-            val issuerCert = chain[i + 1]
-            subjectCert.checkValidity()
-            issuerCert.checkValidity()
-            if (issuerCert.basicConstraints < 0) {
-                throw CertificateException("Non-CA certificate cannot vouch for leaf certificate")
-            }
-            subjectCert.verify(issuerCert.publicKey)
-        }
-    }
-
     companion object {
+        private const val KEY_USAGE_KEY_CERT_SIGN_BIT = 5
+
+        internal fun findMatchingNonLeafIndex(
+            chain: Array<out X509Certificate>,
+            approvedPins: Set<String>,
+        ): Int {
+            for (i in 1 until chain.size) {
+                if (SpkiCertificateInspector.computeSpkiSha256Pin(chain[i]) in approvedPins) {
+                    return i
+                }
+            }
+            return -1
+        }
+
+        internal fun verifyChainUpToPinnedAnchor(
+            chain: Array<out X509Certificate>,
+            anchorIndex: Int,
+        ) {
+            require(anchorIndex in 1 until chain.size) {
+                "Pinned CA anchor index out of range"
+            }
+            chain[0].checkValidity()
+            for (i in 0 until anchorIndex) {
+                val subjectCert = chain[i]
+                val issuerCert = chain[i + 1]
+                subjectCert.checkValidity()
+                issuerCert.checkValidity()
+                val basicConstraints = issuerCert.basicConstraints
+                if (basicConstraints < 0) {
+                    throw CertificateException("Non-CA certificate cannot vouch for leaf certificate")
+                }
+                // RFC 5280 pathLenConstraint: at step i, there are `i` intermediate CA certs below issuerCert
+                if (basicConstraints < i) {
+                    throw CertificateException("CA pathLenConstraint violated at depth $i")
+                }
+                val keyUsage = issuerCert.keyUsage
+                if (keyUsage != null && (keyUsage.size <= KEY_USAGE_KEY_CERT_SIGN_BIT || !keyUsage[KEY_USAGE_KEY_CERT_SIGN_BIT])) {
+                    throw CertificateException("Issuer certificate lacks keyCertSign KeyUsage")
+                }
+                if (subjectCert.issuerX500Principal != issuerCert.subjectX500Principal) {
+                    throw CertificateException("Certificate issuer DN does not match parent subject DN")
+                }
+                subjectCert.verify(issuerCert.publicKey)
+            }
+        }
+
         fun defaultSystemTrustManager(): X509TrustManager {
             val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
             factory.init(null as KeyStore?)
@@ -194,12 +301,68 @@ class SpkiPinningTrustManager(
 }
 
 /**
- * Encapsulates a configured [SSLSocketFactory] and [X509TrustManager] created inside `:core:security`
- * so `:core:network` never directly touches `X509TrustManager` APIs.
+ * Companion [HostnameVerifier] for TOFU-pinned private-LAN servers.
+ *
+ * Delegates to [defaultVerifier] first. Only when the peer certificate fails standard SAN/CN
+ * verification (e.g. a private-LAN IP self-signed cert lacking an IP-SAN) AND:
+ * 1. `hostname` exactly matches [expectedHost] (case-insensitive), AND
+ * 2. [approvedPinsProvider] returns non-empty user-approved SPKI pins for [expectedHost], AND
+ * 3. The TLS session's peer X.509 chain strictly satisfies those SPKI pins (exact leaf pin or
+ *    cryptographically verified private CA chain),
+ * will the handshake be accepted. All unpinned or mismatched hosts strictly fail closed.
+ */
+class SpkiPinnedHostnameVerifier(
+    private val expectedHost: String,
+    private val approvedPinsProvider: () -> Set<String>,
+    private val defaultVerifier: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
+) : HostnameVerifier {
+
+    override fun verify(hostname: String?, session: SSLSession?): Boolean {
+        if (hostname.isNullOrBlank() || session == null) return false
+        if (defaultVerifier.verify(hostname, session)) {
+            return true
+        }
+        val cleanTarget = expectedHost.trim()
+        if (cleanTarget.isEmpty() || !hostname.trim().equals(cleanTarget, ignoreCase = true)) {
+            return false
+        }
+        val approvedPins = approvedPinsProvider()
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (approvedPins.isEmpty()) {
+            return false
+        }
+
+        val peerCerts = runCatching { session.peerCertificates }.getOrNull() ?: return false
+        if (peerCerts.isEmpty()) return false
+        val x509Chain = peerCerts.map { it as? X509Certificate ?: return false }.toTypedArray()
+        val leaf = x509Chain[0]
+        val leafPin = SpkiCertificateInspector.computeSpkiSha256Pin(leaf)
+        if (leafPin in approvedPins) {
+            return runCatching { leaf.checkValidity(); true }.getOrDefault(false)
+        }
+        val anchorIdx = SpkiPinningTrustManager.findMatchingNonLeafIndex(x509Chain, approvedPins)
+        if (anchorIdx > 0) {
+            return runCatching {
+                SpkiPinningTrustManager.verifyChainUpToPinnedAnchor(x509Chain, anchorIdx)
+                true
+            }.getOrDefault(false)
+        }
+        return false
+    }
+}
+
+/**
+ * Encapsulates a configured [SSLSocketFactory], [X509ExtendedTrustManager], and companion
+ * [HostnameVerifier] created inside `:core:security` so `:core:network` never directly touches
+ * raw `X509TrustManager` APIs.
  */
 data class ServerTlsConfig(
     val sslSocketFactory: SSLSocketFactory,
     val trustManager: X509TrustManager,
+    val hostnameVerifier: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
 )
 
 object ServerTlsConfigFactory {
@@ -207,17 +370,24 @@ object ServerTlsConfigFactory {
         host: String,
         approvedPinsProvider: () -> Set<String>,
         systemTrustManager: X509TrustManager = SpkiPinningTrustManager.defaultSystemTrustManager(),
+        defaultHostnameVerifier: HostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
     ): ServerTlsConfig {
         val trustManager = SpkiPinningTrustManager(
             host = host,
             approvedPinsProvider = approvedPinsProvider,
             systemTrustManager = systemTrustManager,
         )
+        val hostnameVerifier = SpkiPinnedHostnameVerifier(
+            expectedHost = host,
+            approvedPinsProvider = approvedPinsProvider,
+            defaultVerifier = defaultHostnameVerifier,
+        )
         val sslContext = SSLContext.getInstance("TLS")
         sslContext.init(null, arrayOf(trustManager), SecureRandom())
         return ServerTlsConfig(
             sslSocketFactory = sslContext.socketFactory,
             trustManager = trustManager,
+            hostnameVerifier = hostnameVerifier,
         )
     }
 }

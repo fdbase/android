@@ -1,6 +1,7 @@
 package com.fdbase.mobile.core.network
 
 import app.cash.turbine.test
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
@@ -289,5 +290,158 @@ class FdbSseClientTest {
         }
 
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `discards incomplete SSE frame at EOF without blank line and does not advance after_seq`() = runTest {
+        vault.saveBearerToken("srv-sse", "fdb_sse_token")
+        // First response emits complete seq=10, then an incomplete seq=11 missing terminating \n\n
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = "id: 10\nevent: text_delta\ndata: {\"delta\":\"ok\"}\n\nid: 11\nevent: text_delta\ndata: {\"delta\":\"trun",
+            ),
+        )
+        // Reconnect resumes from seq=10 (NOT 11!) and finishes cleanly
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = "id: 11\nevent: kill_switch\ndata: {\"done\":true}\n\n",
+            ),
+        )
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+        )
+
+        sseClient.streamConversationEvents(endpoint, conversationId = "conv-eof").test {
+            val f1 = awaitItem()
+            assertEquals("10", f1.id)
+            assertEquals("text_delta", f1.event)
+
+            val f2 = awaitItem()
+            assertEquals("11", f2.id)
+            assertEquals("kill_switch", f2.event)
+            awaitComplete()
+        }
+
+        server.takeRequest()
+        val req2 = server.takeRequest()
+        assertEquals("10", req2.headers["Last-Event-ID"])
+        assertTrue(req2.target.orEmpty().contains("after_seq=10"))
+    }
+
+    @Test
+    fun `cancelling coroutine on stalled SSE stream cancels OkHttp call immediately without deadlock`() = kotlinx.coroutines.runBlocking {
+        vault.saveBearerToken("srv-sse", "fdb_sse_token")
+        // Stalled SSE response: emits one frame then blocks the server writer until closed/cancelled
+        val releaseServer = java.util.concurrent.CountDownLatch(1)
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .headers(headersOf("Content-Type", "text/event-stream"))
+                .body(
+                    object : mockwebserver3.MockResponseBody {
+                        override val contentLength: Long = -1L
+                        override fun writeTo(sink: okio.BufferedSink) {
+                            sink.writeUtf8("id: 1\nevent: text_delta\ndata: {\"delta\":\"hi\"}\n\n")
+                            sink.flush()
+                            releaseServer.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                        }
+                    },
+                )
+                .build(),
+        )
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 1L },
+            readTimeoutMs = 30_000L,
+        )
+
+        val firstFrameReceived = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default).launch {
+            sseClient.streamConversationEvents(endpoint, conversationId = "conv-cancel").collect { frame ->
+                if (frame.id == "1") {
+                    firstFrameReceived.complete(Unit)
+                }
+            }
+        }
+
+        try {
+            kotlinx.coroutines.withTimeout(3_000L) {
+                firstFrameReceived.await()
+                val startMs = System.currentTimeMillis()
+                job.cancel()
+                job.join()
+                val elapsedMs = System.currentTimeMillis() - startMs
+                assertTrue(elapsedMs < 2_000L, "Expected prompt SSE cancellation, took ${elapsedMs}ms")
+            }
+        } finally {
+            releaseServer.countDown()
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun `finite readTimeoutMs triggers clean reconnect when SSE stream goes silent`() = kotlinx.coroutines.runBlocking {
+        vault.saveBearerToken("srv-sse", "fdb_sse_token")
+        val releaseFirst = java.util.concurrent.CountDownLatch(1)
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .headers(headersOf("Content-Type", "text/event-stream"))
+                .body(
+                    object : mockwebserver3.MockResponseBody {
+                        override val contentLength: Long = -1L
+                        override fun writeTo(sink: okio.BufferedSink) {
+                            sink.writeUtf8("id: 20\nevent: text_delta\ndata: {\"delta\":\"part1\"}\n\n")
+                            sink.flush()
+                            releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        }
+                    },
+                )
+                .build(),
+        )
+        server.enqueue(
+            MockResponse(
+                code = 200,
+                headers = headersOf("Content-Type", "text/event-stream"),
+                body = "id: 21\nevent: kill_switch\ndata: {\"resumed\":true}\n\n",
+            ),
+        )
+
+        val sseClient = FdbSseClient(
+            baseHttpClient = OkHttpClient(),
+            credentialVault = vault,
+            backoff = SseReconnectBackoff { 10L },
+            readTimeoutMs = 200L,
+        )
+
+        try {
+            kotlinx.coroutines.withTimeout(5_000L) {
+                sseClient.streamConversationEvents(endpoint, conversationId = "conv-timeout").test {
+                    val f1 = awaitItem()
+                    assertEquals("20", f1.id)
+
+                    val f2 = awaitItem()
+                    assertEquals("21", f2.id)
+                    assertEquals("kill_switch", f2.event)
+                    awaitComplete()
+                }
+            }
+        } finally {
+            releaseFirst.countDown()
+        }
+
+        server.takeRequest()
+        val req2 = server.takeRequest()
+        assertEquals("20", req2.headers["Last-Event-ID"])
+        assertTrue(req2.target.orEmpty().contains("after_seq=20"))
     }
 }

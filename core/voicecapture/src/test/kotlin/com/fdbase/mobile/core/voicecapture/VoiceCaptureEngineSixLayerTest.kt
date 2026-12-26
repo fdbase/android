@@ -841,22 +841,113 @@ class VoiceCaptureEngineSixLayerTest {
 
             val audioThread = Thread {
                 startedLatch.countDown()
-                while (!stopProducer.get()) {
+                var frames = 0
+                while (!stopProducer.get() && frames < 120) {
                     engine.onPcmFrame(chunk)
+                    frames++
+                    try {
+                        Thread.sleep(1)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             }
-            audioThread.start()
-            assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
-            Thread.sleep(25)
+            try {
+                audioThread.start()
+                assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
+                Thread.sleep(25)
 
-            // Concurrently abort & purge while zombie audio thread continues invoking onPcmFrame
-            engine.abortAndPurgeStorage(reason = "logout_race")
-            Thread.sleep(25)
-            stopProducer.set(true)
-            audioThread.join(2_000)
+                // Concurrently abort & purge while zombie audio thread continues invoking onPcmFrame
+                engine.abortAndPurgeStorage(reason = "logout_race")
+                Thread.sleep(25)
+                stopProducer.set(true)
+                audioThread.join(2_000)
 
-            assertEquals(CaptureSessionState.IDLE, engine.snapshot.value.state)
-            assertEquals(0, engine.uploadQueue.pendingCount())
-            assertFalse(serverDir.exists(), "Concurrent onPcmFrame must never recreate WAV or queue files after purge")
+                assertEquals(CaptureSessionState.IDLE, engine.snapshot.value.state)
+                assertEquals(0, engine.uploadQueue.pendingCount())
+                assertEquals(0, engine.pendingDiskWriteCountForTest())
+                assertFalse(serverDir.exists(), "Concurrent onPcmFrame must never recreate WAV or queue files after purge")
+            } finally {
+                stopProducer.set(true)
+                audioThread.join(2_000)
+                engine.close()
+            }
+        }
+
+    @Test
+    fun `repeated concurrent onPcmFrame and abortAndPurgeStorage with slow disk IO leaves zero residual files`(@TempDir tempDir: File) =
+        runTest {
+            repeat(15) { round ->
+                val serverDir = VoiceCaptureEngine.serverStorageDir(tempDir, "srv-race-stress-$round")
+                val writeEnteredLatch = CountDownLatch(1)
+                val engine = VoiceCaptureEngine(
+                    storageRootDir = serverDir,
+                    foregroundController = FakeForegroundController(),
+                    audioFocusController = FakeAudioFocusController(),
+                    audioRouteMonitor = FakeAudioRouteMonitor(),
+                    hardwareEffectsController = FakeHardwareEffectsController(),
+                    audioInputSource = FakeAudioInputSource(),
+                    syncClient = RecordingSyncClient(offline = true),
+                    writerConfig = SegmentWriterConfig(
+                        sampleRateHz = 16_000,
+                        minSegmentDurationMs = 1_000L,
+                        maxSegmentDurationMs = 1_000L,
+                        minFreeStorageBytes = 1024L,
+                    ),
+                    storageSpaceProvider = object : StorageSpaceProvider {
+                        override fun usableBytes(directory: File): Long {
+                            writeEnteredLatch.countDown()
+                            // Simulate slow flash/CI I/O while abortAndPurgeStorage races with off-thread writer
+                            Thread.sleep(3)
+                            return 500L * 1024L * 1024L
+                        }
+                    },
+                )
+
+                val stopProducer = java.util.concurrent.atomic.AtomicBoolean(false)
+                val chunk = pcmChunk(500, amplitude = 4000)
+                val audioThread = Thread {
+                    var frames = 0
+                    while (!stopProducer.get() && frames < 120) {
+                        engine.onPcmFrame(chunk)
+                        frames++
+                        try {
+                            Thread.sleep(1)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
+                try {
+                    assertTrue(
+                        engine.startCapture(
+                            VoiceCaptureStartRequest(
+                                endpoint = ServerEndpoint("srv-race-stress-$round", "https://race.example.com"),
+                                deviceId = "android-race-$round",
+                            ),
+                        ),
+                    )
+
+                    audioThread.start()
+                    assertTrue(writeEnteredLatch.await(2, TimeUnit.SECONDS))
+
+                    engine.abortAndPurgeStorage(reason = "logout_race_round_$round")
+                    Thread.sleep(10)
+                    stopProducer.set(true)
+                    audioThread.join(2_000)
+
+                    assertEquals(CaptureSessionState.IDLE, engine.snapshot.value.state)
+                    assertEquals(0, engine.uploadQueue.pendingCount())
+                    assertEquals(0, engine.pendingDiskWriteCountForTest())
+                    assertFalse(
+                        serverDir.exists(),
+                        "Round $round: serverDir must not exist after abortAndPurgeStorage",
+                    )
+                } finally {
+                    stopProducer.set(true)
+                    audioThread.join(2_000)
+                    engine.close()
+                }
+            }
         }
 }

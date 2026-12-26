@@ -51,6 +51,10 @@
                 <data android:scheme="fdb" android:host="voice" />
                 <data android:scheme="fdb" android:host="voice-capture" />
                 <data android:scheme="fdb" android:host="ext" />
+                <data android:scheme="fdb" android:host="kb" />
+                <data android:scheme="fdb" android:host="tables" />
+                <data android:scheme="fdb" android:host="calendar" />
+                <data android:scheme="fdb" android:host="ontology" />
             </intent-filter>
         </activity>
 

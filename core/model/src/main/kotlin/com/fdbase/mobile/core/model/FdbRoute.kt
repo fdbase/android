@@ -40,6 +40,28 @@ sealed interface FdbRoute {
     ) : FdbRoute
 
     @Serializable
+    data class KnowledgeBase(
+        val spaceSlug: String,
+    ) : FdbRoute
+
+    @Serializable
+    data class Tables(
+        val spaceSlug: String,
+        val tableId: String? = null,
+    ) : FdbRoute
+
+    @Serializable
+    data class Calendar(
+        val spaceSlug: String? = null,
+    ) : FdbRoute
+
+    @Serializable
+    data class Ontology(
+        val spaceSlug: String,
+        val namespace: String? = null,
+    ) : FdbRoute
+
+    @Serializable
     data class PairConfirm(val origin: String, val code: String) : FdbRoute {
         override fun toString(): String = "PairConfirm(origin=$origin, code=[REDACTED])"
     }
@@ -121,6 +143,22 @@ object FdbDeepLinkParser {
                 val slug = segments.firstOrNull()?.takeIf { EXTENSION_SLUG_REGEX.matches(it) } ?: return null
                 val slotId = segments.getOrNull(1)
                 FdbRoute.ExtensionView(pluginSlug = slug, slotId = slotId)
+            }
+            "kb" -> {
+                if (segments.size != 1) return null
+                FdbRoute.KnowledgeBase(spaceSlug = segments[0])
+            }
+            "tables" -> {
+                if (segments.isEmpty() || segments.size > 2) return null
+                FdbRoute.Tables(spaceSlug = segments[0], tableId = segments.getOrNull(1))
+            }
+            "calendar" -> {
+                if (segments.size > 1) return null
+                FdbRoute.Calendar(spaceSlug = segments.firstOrNull())
+            }
+            "ontology" -> {
+                if (segments.isEmpty() || segments.size > 2) return null
+                FdbRoute.Ontology(spaceSlug = segments[0], namespace = segments.getOrNull(1))
             }
             else -> null
         }

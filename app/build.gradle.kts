@@ -47,6 +47,10 @@ dependencies {
     implementation(projects.feature.spaces)
     implementation(projects.feature.settings)
     implementation(projects.feature.voicecapture)
+    implementation(projects.feature.kb)
+    implementation(projects.feature.tables)
+    implementation(projects.feature.calendar)
+    implementation(projects.feature.ontology)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.core.splashscreen)

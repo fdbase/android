@@ -86,17 +86,25 @@ import com.fdbase.mobile.core.toneir.ToneHumanErrorView
 import com.fdbase.mobile.di.FdbServerRegistry
 import com.fdbase.mobile.feature.approvals.ApprovalsRoute
 import com.fdbase.mobile.feature.approvals.ApprovalsViewModel
+import com.fdbase.mobile.feature.calendar.CalendarRoute
+import com.fdbase.mobile.feature.calendar.CalendarViewModel
 import com.fdbase.mobile.feature.chat.ChatRoute
 import com.fdbase.mobile.feature.chat.ChatViewModel
 import com.fdbase.mobile.feature.hub.HubRoute
 import com.fdbase.mobile.feature.hub.HubViewModel
+import com.fdbase.mobile.feature.kb.KbRoute
+import com.fdbase.mobile.feature.kb.KbViewModel
 import com.fdbase.mobile.feature.onboarding.OnboardingRoute
 import com.fdbase.mobile.feature.onboarding.OnboardingViewModel
+import com.fdbase.mobile.feature.ontology.OntologyRoute
+import com.fdbase.mobile.feature.ontology.OntologyViewModel
 import com.fdbase.mobile.feature.settings.SettingsRoute
 import com.fdbase.mobile.feature.settings.SettingsViewModel
 import com.fdbase.mobile.feature.spaces.SpacesPane
 import com.fdbase.mobile.feature.spaces.SpacesRoute
 import com.fdbase.mobile.feature.spaces.SpacesViewModel
+import com.fdbase.mobile.feature.tables.TablesRoute
+import com.fdbase.mobile.feature.tables.TablesViewModel
 import com.fdbase.mobile.feature.voicecapture.VoiceCaptureRoute
 import com.fdbase.mobile.feature.voicecapture.VoiceCaptureViewModel
 import com.fdbase.mobile.navigation.FdbNavKey
@@ -646,7 +654,12 @@ private fun AuthenticatedShell(
         popBack()
     }
 
-    val showBottomBar = currentKey !is FdbNavKey.Chat && currentKey !is FdbNavKey.VoiceCapture
+    val showBottomBar = currentKey !is FdbNavKey.Chat &&
+        currentKey !is FdbNavKey.VoiceCapture &&
+        currentKey !is FdbNavKey.KnowledgeBase &&
+        currentKey !is FdbNavKey.Tables &&
+        currentKey !is FdbNavKey.Calendar &&
+        currentKey !is FdbNavKey.Ontology
 
     val visibleTabs = remember(orgMode, pendingApprovalsCount) {
         ShellNavigationPolicy.visibleTabs(
@@ -866,6 +879,63 @@ private fun AuthenticatedShell(
                             viewModel = voiceViewModel,
                             availableTargetSpaces = latestSpacesList.ifEmpty { latestHubSpaces },
                             onNavigateBack = { latestPopBack() },
+                        )
+                    }
+
+                    entry<FdbNavKey.KnowledgeBase> { kbKey ->
+                        val kbViewModel: KbViewModel = hiltViewModel(
+                            key = "kb_${server.id}_${sessionEpoch}_${kbKey.spaceSlug}",
+                        )
+                        KbRoute(
+                            spaceSlug = kbKey.spaceSlug,
+                            viewModel = kbViewModel,
+                            onBack = { latestPopBack() },
+                            onSessionExpired = { latestOnSessionExpired() },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
+                        )
+                    }
+
+                    entry<FdbNavKey.Tables> { tablesKey ->
+                        val tablesViewModel: TablesViewModel = hiltViewModel(
+                            key = "tables_${server.id}_${sessionEpoch}_${tablesKey.spaceSlug}",
+                        )
+                        TablesRoute(
+                            spaceSlug = tablesKey.spaceSlug,
+                            initialTableId = tablesKey.tableId,
+                            viewModel = tablesViewModel,
+                            onBack = { latestPopBack() },
+                            onSessionExpired = { latestOnSessionExpired() },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
+                        )
+                    }
+
+                    entry<FdbNavKey.Calendar> { calKey ->
+                        val calViewModel: CalendarViewModel = hiltViewModel(
+                            key = "calendar_${server.id}_${sessionEpoch}_${calKey.spaceSlug.orEmpty()}",
+                        )
+                        CalendarRoute(
+                            spaceSlug = calKey.spaceSlug,
+                            viewModel = calViewModel,
+                            onBack = { latestPopBack() },
+                            onSessionExpired = { latestOnSessionExpired() },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
+                        )
+                    }
+
+                    entry<FdbNavKey.Ontology> { ontKey ->
+                        val ontViewModel: OntologyViewModel = hiltViewModel(
+                            key = "ontology_${server.id}_${sessionEpoch}_${ontKey.spaceSlug}",
+                        )
+                        OntologyRoute(
+                            spaceSlug = ontKey.spaceSlug,
+                            initialNamespace = ontKey.namespace,
+                            viewModel = ontViewModel,
+                            onBack = { latestPopBack() },
+                            onSessionExpired = { latestOnSessionExpired() },
+                            onOpenApprovalDetail = { approvalId ->
+                                backStack.add(FdbNavKey.ApprovalDetail(approvalId = approvalId))
+                            },
+                            onOpenDeepLink = { latestOnOpenDeepLink(it) },
                         )
                     }
                 },

@@ -305,6 +305,12 @@ class ArchitectureConstitutionTest {
         assertTrue(manifest.contains("""android:allowBackup="false""""), "allowBackup must be false")
         assertTrue(manifest.contains("""android:windowSoftInputMode="adjustResize""""), "adjustResize is required for IME")
         assertTrue(manifest.contains("""android:enableOnBackInvokedCallback="true""""), "Predictive Back must be enabled")
+        for (host in listOf("kb", "tables", "calendar", "ontology")) {
+            assertTrue(
+                manifest.contains("""android:scheme="fdb" android:host="$host""""),
+                "AndroidManifest.xml must declare fdb://$host deep link host",
+            )
+        }
 
         val prodNetSec = File(androidRoot, "app/src/main/res/xml/network_security_config.xml").readText()
         assertTrue(prodNetSec.contains("""cleartextTrafficPermitted="false""""), "Prod network config must forbid cleartext")

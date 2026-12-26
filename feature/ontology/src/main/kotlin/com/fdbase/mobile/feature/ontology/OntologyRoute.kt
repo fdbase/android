@@ -38,6 +38,7 @@ import com.fdbase.mobile.core.tone.ToneChip
 import com.fdbase.mobile.core.tone.ToneDivider
 import com.fdbase.mobile.core.tone.ToneEmptyState
 import com.fdbase.mobile.core.tone.ToneInlineBanner
+import com.fdbase.mobile.core.tone.ToneL2Disclosure
 import com.fdbase.mobile.core.tone.ToneSemanticTone
 import com.fdbase.mobile.core.tone.ToneSpinner
 import com.fdbase.mobile.core.tone.ToneSwitch
@@ -710,13 +711,22 @@ private fun ActionOutcomeSection(
             }
             !outcome.error.isNullOrBlank() || outcome.validationErrors.isNotEmpty() -> {
                 val msg = outcome.validationErrors.firstOrNull()?.message
-                    ?: outcome.error
                     ?: "参数校验未通过，请检查输入后重试。"
                 ToneInlineBanner(
                     title = "执行未通过",
                     message = msg,
                     tone = ToneSemanticTone.Danger,
                 )
+                val rawError = outcome.error?.takeIf { it.isNotBlank() }
+                if (rawError != null) {
+                    ToneL2Disclosure(title = "技术详情") {
+                        ToneText(
+                            text = rawError,
+                            style = ToneTheme.typography.code,
+                            color = ToneTheme.colors.inkSecondary,
+                        )
+                    }
+                }
             }
             else -> {
                 ToneInlineBanner(

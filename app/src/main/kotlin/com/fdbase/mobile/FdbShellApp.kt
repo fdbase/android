@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,6 +24,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -34,7 +36,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.HasDefaultViewModelProviderFactory
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
@@ -149,10 +153,12 @@ fun FdbShellApp(
 ) {
     val scope = rememberCoroutineScope()
     val onboardingViewModel: OnboardingViewModel = hiltViewModel()
+    val sessionStoreHost: SessionScopedViewModelStoreHost = hiltViewModel()
+    val hostViewModelStoreOwner = LocalViewModelStoreOwner.current
 
     var isRestoringSession by remember { mutableStateOf(true) }
     var activeServer by remember { mutableStateOf<ServerProfile?>(null) }
-    var isAddingServer by remember { mutableStateOf(false) }
+    var isAddingServer by rememberSaveable { mutableStateOf(false) }
     var brandConfig by remember { mutableStateOf<BrandConfig?>(null) }
     var orgMode by remember { mutableStateOf<String?>(null) }
     var pendingApprovalsCount by remember { mutableIntStateOf(0) }
@@ -239,6 +245,9 @@ fun FdbShellApp(
                 val canRestoreOidc = onboardingViewModel.hasPendingOidcSession ||
                     onboardingViewModel.hasRestorableOidcSession()
                 if (activeServer == null || isAddingServer || canRestoreOidc) {
+                    if (canRestoreOidc && activeServer != null) {
+                        isAddingServer = true
+                    }
                     onboardingViewModel.handleOidcCallback(route.rawUri)
                 }
             }
@@ -290,6 +299,7 @@ fun FdbShellApp(
                         val nextBrand = withContext(deps.dispatchers.io) {
                             deps.offlineCacheStore.readBrand(profile.id)
                         }
+                        sessionStoreHost.clearSession(profile.id)
                         activeServer = profile
                         brandConfig = nextBrand
                         orgMode = null
@@ -319,7 +329,6 @@ fun FdbShellApp(
                             reason = if (expired) "session_expired" else "logout",
                         )
                     }
-                    onboardingViewModel.resetForm()
 
                     val nextActive = if (expired) {
                         null
@@ -342,6 +351,10 @@ fun FdbShellApp(
                         }
                     }
 
+                    // P0-2: Physically clear all session-scoped ViewModels & Nav3 entry ViewModels
+                    sessionStoreHost.clearSession(signedOutServer.id)
+                    onboardingViewModel.resetForm()
+
                     if (nextActive != null) {
                         val (nextServer, nextBrand) = nextActive
                         deps.serverRegistry.resetUnauthorizedGate(nextServer.id)
@@ -360,10 +373,20 @@ fun FdbShellApp(
                 }
             }
 
-            key(server.id) {
-                AuthenticatedShell(
-                    deps = deps,
-                    server = server,
+            val sessionEpoch = sessionStoreHost.sessionEpochFor(server.id)
+            val sessionHandle = remember(server.id, sessionEpoch, hostViewModelStoreOwner) {
+                sessionStoreHost.acquireSession(
+                    serverId = server.id,
+                    factoryDelegate = hostViewModelStoreOwner as? HasDefaultViewModelProviderFactory,
+                )
+            }
+
+            key(server.id, sessionHandle.epoch) {
+                CompositionLocalProvider(LocalViewModelStoreOwner provides sessionHandle.owner) {
+                    AuthenticatedShell(
+                        deps = deps,
+                        server = server,
+                        sessionEpoch = sessionHandle.epoch,
                     backStack = backStack,
                     orgMode = orgMode,
                     pendingApprovalsCount = pendingApprovalsCount,
@@ -405,9 +428,10 @@ fun FdbShellApp(
                         }
                     },
                     onAddServer = { isAddingServer = true },
-                    onSessionExpired = { transitionAfterServerSignOut(server, true) },
-                    onLoggedOut = { transitionAfterServerSignOut(server, false) },
-                )
+                        onSessionExpired = { transitionAfterServerSignOut(server, true) },
+                        onLoggedOut = { transitionAfterServerSignOut(server, false) },
+                    )
+                }
             }
         }
 
@@ -513,6 +537,7 @@ fun FdbShellApp(
 private fun AuthenticatedShell(
     deps: FdbShellDependencies,
     server: ServerProfile,
+    sessionEpoch: Long,
     backStack: NavBackStack<NavKey>,
     orgMode: String?,
     pendingApprovalsCount: Int,
@@ -532,11 +557,11 @@ private fun AuthenticatedShell(
         ServerEndpoint(serverId = server.id, baseUrl = server.baseUrl)
     }
 
-    // All feature ViewModels obtained exclusively through Hilt ViewModelStore (ZERO raw remember construction)
-    val hubViewModel: HubViewModel = hiltViewModel(key = "hub_${server.id}")
-    val approvalsViewModel: ApprovalsViewModel = hiltViewModel(key = "approvals_${server.id}")
-    val spacesViewModel: SpacesViewModel = hiltViewModel(key = "spaces_${server.id}")
-    val settingsViewModel: SettingsViewModel = hiltViewModel(key = "settings_${server.id}")
+    // All feature ViewModels obtained exclusively through session-scoped Hilt ViewModelStore (ZERO raw remember construction)
+    val hubViewModel: HubViewModel = hiltViewModel(key = "hub_${server.id}_$sessionEpoch")
+    val approvalsViewModel: ApprovalsViewModel = hiltViewModel(key = "approvals_${server.id}_$sessionEpoch")
+    val spacesViewModel: SpacesViewModel = hiltViewModel(key = "spaces_${server.id}_$sessionEpoch")
+    val settingsViewModel: SettingsViewModel = hiltViewModel(key = "settings_${server.id}_$sessionEpoch")
 
     // P0-2: React to single-flight HTTP 401 unauthorized events
     LaunchedEffect(server.id) {
@@ -568,6 +593,7 @@ private fun AuthenticatedShell(
         }
     }
 
+    val hubUiState by hubViewModel.uiState.collectAsStateWithLifecycle()
     val approvalsUiState by approvalsViewModel.uiState.collectAsStateWithLifecycle()
     val spacesUiState by spacesViewModel.uiState.collectAsStateWithLifecycle()
     val currentKey = (backStack.lastOrNull() as? FdbNavKey) ?: FdbNavKey.Hub
@@ -580,8 +606,15 @@ private fun AuthenticatedShell(
         }
     }
 
+    val hasSpaceDetailInternalBack = currentKey is FdbNavKey.SpaceDetail && (
+        spacesUiState.pane == SpacesPane.FILE_PREVIEW ||
+            spacesUiState.pane == SpacesPane.SEARCH ||
+            (spacesUiState.pane == SpacesPane.TREE && spacesUiState.pathStack.isNotEmpty())
+        )
+
     val hasInternalSubPane = (currentKey is FdbNavKey.Approvals && approvalsUiState.selectedApproval != null) ||
-        (currentKey is FdbNavKey.Spaces && spacesUiState.pane != SpacesPane.LIST)
+        (currentKey is FdbNavKey.Spaces && spacesUiState.pane != SpacesPane.LIST) ||
+        hasSpaceDetailInternalBack
 
     // Predictive Back handling for sub-screens, internal panes & secondary tabs
     BackHandler(enabled = hasInternalSubPane || backStack.size > 1 || currentKey != FdbNavKey.Hub) {
@@ -590,6 +623,9 @@ private fun AuthenticatedShell(
             return@BackHandler
         }
         if (currentKey is FdbNavKey.Spaces && spacesViewModel.navigateUp()) {
+            return@BackHandler
+        }
+        if (hasSpaceDetailInternalBack && spacesViewModel.navigateUp()) {
             return@BackHandler
         }
         popBack()
@@ -702,7 +738,7 @@ private fun AuthenticatedShell(
 
                     entry<FdbNavKey.Chat> { chatKey ->
                         val chatViewModel: ChatViewModel = hiltViewModel(
-                            key = "chat_${server.id}_${chatKey.conversationId.orEmpty()}",
+                            key = "chat_${server.id}_${sessionEpoch}_${chatKey.conversationId.orEmpty()}",
                         )
                         DisposableEffect(chatViewModel) {
                             onDispose { chatViewModel.disconnectStream() }
@@ -765,6 +801,7 @@ private fun AuthenticatedShell(
                             onOpenExternalUrl = onOpenExternalUrl,
                             onSessionExpired = onSessionExpired,
                             initialSpaceSlug = spaceKey.slug,
+                            onBackFromDeepLink = popBack,
                             onOpenDeepLink = onOpenDeepLink,
                             onOpenApprovalDetail = { approvalId ->
                                 if (!approvalId.isNullOrBlank()) {
@@ -789,11 +826,11 @@ private fun AuthenticatedShell(
 
                     entry<FdbNavKey.VoiceCapture> {
                         val voiceViewModel: VoiceCaptureViewModel = hiltViewModel(
-                            key = "voice_${server.id}",
+                            key = "voice_${server.id}_$sessionEpoch",
                         )
                         VoiceCaptureRoute(
                             viewModel = voiceViewModel,
-                            availableTargetSpaces = spacesUiState.spaces,
+                            availableTargetSpaces = spacesUiState.spaces.ifEmpty { hubUiState.spaces },
                             onNavigateBack = popBack,
                         )
                     }

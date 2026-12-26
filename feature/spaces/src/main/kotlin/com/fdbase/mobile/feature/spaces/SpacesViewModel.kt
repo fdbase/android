@@ -309,6 +309,21 @@ class SpacesViewModel internal constructor(
         }
     }
 
+    fun resetToList() {
+        _uiState.update {
+            it.copy(
+                pane = SpacesPane.LIST,
+                activeSpace = null,
+                currentPath = "",
+                pathStack = persistentListOf(),
+                treeNodes = persistentListOf(),
+                previewFile = null,
+                searchHits = persistentListOf(),
+                error = null,
+            )
+        }
+    }
+
     fun onOpenExternalUrl(url: String) {
         viewModelScope.launch {
             _effects.send(SpacesEffect.OpenExternalUrl(url))

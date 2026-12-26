@@ -62,6 +62,7 @@ fun SpacesRoute(
     onSessionExpired: () -> Unit,
     modifier: Modifier = Modifier,
     initialSpaceSlug: String? = null,
+    onBackFromDeepLink: (() -> Unit)? = null,
     onOpenDeepLink: (String) -> Unit = {},
     onOpenApprovalDetail: (String?) -> Unit = {},
 ) {
@@ -72,6 +73,8 @@ fun SpacesRoute(
         viewModel.loadSpaces()
         if (!initialSpaceSlug.isNullOrBlank()) {
             viewModel.openSpaceBySlug(initialSpaceSlug)
+        } else if (viewModel.uiState.value.pane != SpacesPane.LIST) {
+            viewModel.resetToList()
         }
     }
 
@@ -91,7 +94,16 @@ fun SpacesRoute(
     SpacesScreen(
         state = state,
         onRefresh = viewModel::retryCurrentPane,
-        onNavigateUp = { viewModel.navigateUp() },
+        onNavigateUp = {
+            val isAtDeepLinkRoot = !initialSpaceSlug.isNullOrBlank() &&
+                state.pane == SpacesPane.TREE &&
+                state.pathStack.isEmpty()
+            if (isAtDeepLinkRoot && onBackFromDeepLink != null) {
+                onBackFromDeepLink()
+            } else {
+                viewModel.navigateUp()
+            }
+        },
         onOpenSpace = viewModel::openSpace,
         onOpenTreeNode = viewModel::openTreeNode,
         onSearchQueryChanged = viewModel::onSearchQueryChanged,

@@ -131,6 +131,8 @@ class OnboardingViewModel internal constructor(
     private var pendingOidcSession: OidcPkceSession? = null
     private var pendingOidcOrigin: String? = savedStateHandle[KEY_OIDC_ORIGIN]
     private var pendingOidcServerId: String? = savedStateHandle[KEY_OIDC_SERVER_ID]
+    private var existingConsentConfirmed: Boolean = false
+    private var userModifiedDiagnosticsConsent: Boolean = savedStateHandle[KEY_DIAG_CONSENT_MODIFIED] ?: false
 
     val hasPendingOidcSession: Boolean
         get() = pendingOidcSession != null || pendingOidcOrigin != null
@@ -149,6 +151,17 @@ class OnboardingViewModel internal constructor(
                     savedStateHandle[KEY_OIDC_SERVER_ID] = pendingOidcServerId
                 }
             }
+            syncDiagnosticsPreferences()
+        }
+    }
+
+    private suspend fun syncDiagnosticsPreferences() {
+        val prefs = runCatching { diagnosticsService?.loadPreferences() }.getOrNull() ?: return
+        existingConsentConfirmed = prefs.consentConfirmed
+        if (!userModifiedDiagnosticsConsent) {
+            val syncedEnabled = prefs.consentConfirmed && (prefs.crashReportingEnabled || prefs.telemetryEnabled)
+            savedStateHandle[KEY_DIAG_CONSENT] = syncedEnabled
+            _uiState.update { it.copy(diagnosticsConsentEnabled = syncedEnabled) }
         }
     }
 
@@ -174,16 +187,19 @@ class OnboardingViewModel internal constructor(
         pendingOidcSession = null
         pendingOidcOrigin = null
         pendingOidcServerId = null
+        userModifiedDiagnosticsConsent = false
         savedStateHandle.remove<String>(KEY_SERVER_URL)
         savedStateHandle.remove<String>(KEY_USERNAME)
         savedStateHandle.remove<String>(KEY_PAIR_CODE)
         savedStateHandle.remove<String>(KEY_OIDC_ORIGIN)
         savedStateHandle.remove<String>(KEY_OIDC_SERVER_ID)
-        viewModelScope.launch {
-            runCatching { credentialVault.clearPendingOidcSession() }
-        }
+        savedStateHandle.remove<Boolean>(KEY_DIAG_CONSENT_MODIFIED)
         _uiState.update { current ->
             OnboardingUiState(diagnosticsConsentEnabled = current.diagnosticsConsentEnabled)
+        }
+        viewModelScope.launch {
+            runCatching { credentialVault.clearPendingOidcSession() }
+            syncDiagnosticsPreferences()
         }
     }
 
@@ -220,10 +236,13 @@ class OnboardingViewModel internal constructor(
     }
 
     fun onDiagnosticsConsentChanged(enabled: Boolean) {
+        userModifiedDiagnosticsConsent = true
+        savedStateHandle[KEY_DIAG_CONSENT_MODIFIED] = true
         savedStateHandle[KEY_DIAG_CONSENT] = enabled
         _uiState.update { it.copy(diagnosticsConsentEnabled = enabled) }
         viewModelScope.launch {
             diagnosticsService?.setOnboardingConsent(enabled)
+            existingConsentConfirmed = true
         }
     }
 
@@ -478,6 +497,11 @@ class OnboardingViewModel internal constructor(
             when (verification) {
                 is OidcCallbackVerification.Verified -> {
                     _uiState.update { it.copy(isAuthenticating = true, error = null) }
+                    // Hydrate saved SPKI pins before code exchange in case process died during Custom Tab flow
+                    val savedPins = runCatching { credentialVault.readSpkiPins(serverId) }.getOrDefault(emptySet())
+                    savedPins.forEach { pin ->
+                        onSpkiPinApproved(origin, pin, false)
+                    }
                     val request = DesktopExchangeRequest(
                         code = verification.code,
                         codeVerifier = verification.codeVerifier,
@@ -736,7 +760,19 @@ class OnboardingViewModel internal constructor(
         )
         offlineCacheStore.upsertServerProfile(profile)
         offlineCacheStore.setActiveServer(serverId)
-        diagnosticsService?.setOnboardingConsent(_uiState.value.diagnosticsConsentEnabled)
+        val service = diagnosticsService
+        if (service != null) {
+            if (!userModifiedDiagnosticsConsent) {
+                val persisted = runCatching { service.loadPreferences() }.getOrNull()
+                if (persisted != null) {
+                    existingConsentConfirmed = persisted.consentConfirmed
+                }
+            }
+            if (!existingConsentConfirmed || userModifiedDiagnosticsConsent) {
+                service.setOnboardingConsent(_uiState.value.diagnosticsConsentEnabled)
+                existingConsentConfirmed = true
+            }
+        }
         return profile
     }
 
@@ -820,6 +856,7 @@ class OnboardingViewModel internal constructor(
         private const val KEY_USERNAME = "onboarding_username"
         private const val KEY_PAIR_CODE = "onboarding_pair_code"
         private const val KEY_DIAG_CONSENT = "onboarding_diag_consent"
+        private const val KEY_DIAG_CONSENT_MODIFIED = "onboarding_diag_consent_modified"
         private const val KEY_OIDC_ORIGIN = "onboarding_oidc_origin"
         private const val KEY_OIDC_SERVER_ID = "onboarding_oidc_server_id"
 

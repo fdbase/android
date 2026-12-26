@@ -7,6 +7,12 @@ import com.fdbase.mobile.core.common.ErrorRecoveryAction
 import com.fdbase.mobile.core.common.HumanErrorPresenter
 import com.fdbase.mobile.core.database.OfflineCacheStore
 import com.fdbase.mobile.core.database.OutboxMutation
+import com.fdbase.mobile.core.diagnostics.DiagnosticsPreferencesSnapshot
+import com.fdbase.mobile.core.diagnostics.DiagnosticsRoute
+import com.fdbase.mobile.core.diagnostics.DiagnosticsService
+import com.fdbase.mobile.core.diagnostics.FeedbackSubmission
+import com.fdbase.mobile.core.diagnostics.FeedbackTicketReceipt
+import com.fdbase.mobile.core.diagnostics.PendingCrashReport
 import com.fdbase.mobile.core.model.ApprovalDecision
 import com.fdbase.mobile.core.model.ApprovalItem
 import com.fdbase.mobile.core.model.ApprovalTimelineEntry
@@ -54,6 +60,7 @@ import com.fdbase.mobile.core.network.StartAgentRunResult
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
 import com.fdbase.mobile.core.network.TriggerConversationRunResult
 import com.fdbase.mobile.core.security.CredentialVault
+import com.fdbase.mobile.core.security.OidcPkceSession
 import com.fdbase.mobile.core.security.ServerCredentials
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -437,10 +444,266 @@ class OnboardingViewModelTest {
             assertEquals("安全校验未通过", vm.uiState.value.error?.title)
         }
     }
+
+    @Test
+    fun `first install login persists onboarding diagnostics consent with consentConfirmed true`() = runTest {
+        val api = FakeOnboardingApiClient().apply {
+            capabilitiesResult = AppResult.Success(
+                ServerCapabilities(serverVersion = "0.5.0", passwordLoginEnabled = true),
+            )
+            loginResult = AppResult.Success(
+                LoginResponse(
+                    sessionId = "sess_first",
+                    desktopToken = "fdb_first_token",
+                    user = UserProfile(id = "u1", username = "alice", displayName = "Alice"),
+                    org = OrgSummary(id = "o1", name = "首装工作区"),
+                ),
+            )
+        }
+        val diagnostics = FakeDiagnosticsService(
+            initial = DiagnosticsPreferencesSnapshot(
+                installId = "install-1",
+                crashReportingEnabled = false,
+                telemetryEnabled = false,
+                consentConfirmed = false,
+                route = DiagnosticsRoute.WORKSPACE_SERVER,
+            ),
+        )
+        val vm = OnboardingViewModel(
+            apiClient = api,
+            credentialVault = FakeCredentialVault(),
+            offlineCacheStore = FakeOfflineCacheStore(),
+            diagnosticsService = diagnostics,
+        )
+        advanceUntilIdle()
+
+        vm.onServerUrlChanged("https://first.example.com")
+        vm.probeServer()
+        advanceUntilIdle()
+
+        vm.onUsernameChanged("alice")
+        vm.onPasswordChanged("secret")
+        vm.submitPasswordLogin()
+        advanceUntilIdle()
+
+        assertEquals(1, diagnostics.setOnboardingConsentCalls)
+        assertTrue(diagnostics.snapshot.consentConfirmed)
+        assertFalse(diagnostics.snapshot.crashReportingEnabled)
+        assertFalse(diagnostics.snapshot.telemetryEnabled)
+    }
+
+    @Test
+    fun `adding server or re-login preserves existing 3B diagnostics preferences when checkbox untouched`() = runTest {
+        val api = FakeOnboardingApiClient().apply {
+            capabilitiesResult = AppResult.Success(
+                ServerCapabilities(serverVersion = "0.5.0", passwordLoginEnabled = true),
+            )
+            loginResult = AppResult.Success(
+                LoginResponse(
+                    sessionId = "sess_second",
+                    desktopToken = "fdb_second_token",
+                    user = UserProfile(id = "u2", username = "bob", displayName = "Bob"),
+                    org = OrgSummary(id = "o2", name = "第二工作区"),
+                ),
+            )
+        }
+        val existing = DiagnosticsPreferencesSnapshot(
+            installId = "install-2",
+            crashReportingEnabled = true,
+            telemetryEnabled = false,
+            consentConfirmed = true,
+            route = DiagnosticsRoute.PUBLIC_CLOUD,
+        )
+        val diagnostics = FakeDiagnosticsService(initial = existing)
+        val vm = OnboardingViewModel(
+            apiClient = api,
+            credentialVault = FakeCredentialVault(),
+            offlineCacheStore = FakeOfflineCacheStore(),
+            diagnosticsService = diagnostics,
+        )
+        advanceUntilIdle()
+
+        // Synced checkbox reflects existing enabled diagnostics without writing back
+        assertTrue(vm.uiState.value.diagnosticsConsentEnabled)
+        assertEquals(0, diagnostics.setOnboardingConsentCalls)
+
+        // Also verify after resetForm() (simulating session expiry / re-login)
+        vm.resetForm()
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.diagnosticsConsentEnabled)
+
+        vm.onServerUrlChanged("https://second.example.com")
+        vm.probeServer()
+        advanceUntilIdle()
+
+        vm.onUsernameChanged("bob")
+        vm.onPasswordChanged("secret")
+        vm.submitPasswordLogin()
+        advanceUntilIdle()
+
+        assertEquals(0, diagnostics.setOnboardingConsentCalls)
+        assertEquals(existing, diagnostics.snapshot)
+    }
+
+    @Test
+    fun `explicitly toggling onboarding diagnostics checkbox updates existing 3B preferences`() = runTest {
+        val api = FakeOnboardingApiClient().apply {
+            capabilitiesResult = AppResult.Success(
+                ServerCapabilities(serverVersion = "0.5.0", passwordLoginEnabled = true),
+            )
+            loginResult = AppResult.Success(
+                LoginResponse(
+                    sessionId = "sess_toggle",
+                    desktopToken = "fdb_toggle_token",
+                    user = UserProfile(id = "u3", username = "carol", displayName = "Carol"),
+                    org = OrgSummary(id = "o3", name = "切换工作区"),
+                ),
+            )
+        }
+        val diagnostics = FakeDiagnosticsService(
+            initial = DiagnosticsPreferencesSnapshot(
+                installId = "install-3",
+                crashReportingEnabled = true,
+                telemetryEnabled = true,
+                consentConfirmed = true,
+                route = DiagnosticsRoute.WORKSPACE_SERVER,
+            ),
+        )
+        val vm = OnboardingViewModel(
+            apiClient = api,
+            credentialVault = FakeCredentialVault(),
+            offlineCacheStore = FakeOfflineCacheStore(),
+            diagnosticsService = diagnostics,
+        )
+        advanceUntilIdle()
+
+        vm.onDiagnosticsConsentChanged(false)
+        advanceUntilIdle()
+
+        vm.onServerUrlChanged("https://toggle.example.com")
+        vm.probeServer()
+        advanceUntilIdle()
+        vm.onUsernameChanged("carol")
+        vm.onPasswordChanged("secret")
+        vm.submitPasswordLogin()
+        advanceUntilIdle()
+
+        assertTrue(diagnostics.setOnboardingConsentCalls >= 1)
+        assertTrue(diagnostics.snapshot.consentConfirmed)
+        assertFalse(diagnostics.snapshot.crashReportingEnabled)
+        assertFalse(diagnostics.snapshot.telemetryEnabled)
+    }
+
+    @Test
+    fun `OIDC callback after process death hydrates saved SPKI pin before token exchange`() = runTest {
+        val origin = "https://private-sso.lan"
+        val serverId = OnboardingViewModel.deriveServerId(origin)
+        val savedPin = "sha256/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+        val events = mutableListOf<String>()
+
+        val vault = FakeCredentialVault().apply {
+            saveSpkiPins(serverId, setOf(savedPin))
+        }
+        val cache = FakeOfflineCacheStore()
+        val api = FakeOnboardingApiClient().apply {
+            capabilitiesResult = AppResult.Success(
+                ServerCapabilities(serverVersion = "0.6.0", passwordLoginEnabled = false, oidcEnabled = true),
+            )
+            oidcProviders = listOf(OidcProvider(slug = "corp-sso", displayName = "企业 SSO"))
+            onExchangeDesktopOidcCode = { events.add("exchange") }
+            loginResult = AppResult.Success(
+                LoginResponse(
+                    desktopToken = "fdb_restored_oidc_token",
+                    sessionId = "sess_restored",
+                    user = UserProfile(id = "u4", username = "dave", displayName = "Dave"),
+                    org = OrgSummary(id = "o4", name = "私有工作区"),
+                ),
+            )
+        }
+
+        // Process 1 starts OIDC login and persists pending session into vault
+        val vmBeforeDeath = OnboardingViewModel(api, vault, cache)
+        vmBeforeDeath.onServerUrlChanged(origin)
+        vmBeforeDeath.probeServer()
+        advanceUntilIdle()
+
+        var stateParam: String? = null
+        vmBeforeDeath.effects.test {
+            vmBeforeDeath.startOidcLogin(vmBeforeDeath.uiState.value.oidcProviders.single())
+            advanceUntilIdle()
+            val url = (awaitItem() as OnboardingEffect.LaunchCustomTab).authorizationUrl
+            stateParam = Regex("""state=([^&]+)""").find(url)?.groupValues?.get(1)
+        }
+        assertNotNull(stateParam)
+
+        // Process 2 cold-starts with fresh ViewModel & empty in-memory pin map
+        val vmAfterRestart = OnboardingViewModel(
+            apiClient = api,
+            credentialVault = vault,
+            offlineCacheStore = cache,
+            onSpkiPinApproved = { approvedOrigin, pin, replace ->
+                events.add("pin:$approvedOrigin:$pin:$replace")
+            },
+        )
+        assertTrue(vmAfterRestart.hasRestorableOidcSession())
+
+        vmAfterRestart.effects.test {
+            vmAfterRestart.handleOidcCallback("fdb://auth/callback?code=code_after_kill&state=$stateParam")
+            advanceUntilIdle()
+
+            val authed = awaitItem() as OnboardingEffect.Authenticated
+            assertEquals(origin, authed.serverProfile.baseUrl)
+        }
+
+        assertEquals(listOf("pin:$origin:$savedPin:false", "exchange"), events)
+    }
+}
+
+private class FakeDiagnosticsService(
+    initial: DiagnosticsPreferencesSnapshot,
+) : DiagnosticsService {
+    var snapshot: DiagnosticsPreferencesSnapshot = initial
+    var setOnboardingConsentCalls: Int = 0
+
+    override suspend fun loadPreferences(): DiagnosticsPreferencesSnapshot = snapshot
+
+    override suspend fun setCrashReportingEnabled(enabled: Boolean): DiagnosticsPreferencesSnapshot {
+        snapshot = snapshot.copy(crashReportingEnabled = enabled, consentConfirmed = true)
+        return snapshot
+    }
+
+    override suspend fun setTelemetryEnabled(enabled: Boolean): DiagnosticsPreferencesSnapshot {
+        snapshot = snapshot.copy(telemetryEnabled = enabled, consentConfirmed = true)
+        return snapshot
+    }
+
+    override suspend fun setOnboardingConsent(enabled: Boolean): DiagnosticsPreferencesSnapshot {
+        setOnboardingConsentCalls++
+        snapshot = snapshot.copy(
+            crashReportingEnabled = enabled,
+            telemetryEnabled = enabled,
+            consentConfirmed = true,
+        )
+        return snapshot
+    }
+
+    override suspend fun setRoute(route: DiagnosticsRoute): DiagnosticsPreferencesSnapshot {
+        snapshot = snapshot.copy(route = route)
+        return snapshot
+    }
+
+    override suspend fun resetInstallId(): DiagnosticsPreferencesSnapshot = snapshot
+    override suspend fun listPendingCrashes(): List<PendingCrashReport> = emptyList()
+    override suspend fun sendPendingCrash(id: String, userNote: String?): AppResult<Unit> = AppResult.Success(Unit)
+    override suspend fun discardPendingCrash(id: String) = Unit
+    override suspend fun submitFeedback(submission: FeedbackSubmission): AppResult<FeedbackTicketReceipt> =
+        AppResult.Success(FeedbackTicketReceipt())
+    override suspend fun sendTelemetryIfDue(appVersion: String, osVersion: String): Boolean = false
 }
 
 private class FakeCredentialVault : CredentialVault {
     private val map = linkedMapOf<String, ServerCredentials>()
+    private var pendingOidcSession: OidcPkceSession? = null
 
     override suspend fun saveCredentials(serverId: String, credentials: ServerCredentials) {
         map[serverId] = credentials
@@ -471,6 +734,16 @@ private class FakeCredentialVault : CredentialVault {
 
     override suspend fun clearServer(serverId: String) {
         map.remove(serverId)
+    }
+
+    override suspend fun savePendingOidcSession(session: OidcPkceSession) {
+        pendingOidcSession = session
+    }
+
+    override suspend fun readPendingOidcSession(): OidcPkceSession? = pendingOidcSession
+
+    override suspend fun clearPendingOidcSession() {
+        pendingOidcSession = null
     }
 }
 
@@ -524,6 +797,7 @@ private class FakeOnboardingApiClient : FdbaseApiClient {
     var previewCalls: Int = 0
     var redeemCalls: Int = 0
     var lastRedeemRequest: PairCodeRedeemRequest? = null
+    var onExchangeDesktopOidcCode: (() -> Unit)? = null
 
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = capabilitiesResult
     override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> =
@@ -555,7 +829,10 @@ private class FakeOnboardingApiClient : FdbaseApiClient {
         return pairRedeemResult
     }
     override suspend fun listOidcProviders(baseUrl: String): AppResult<List<OidcProvider>> = AppResult.Success(oidcProviders)
-    override suspend fun exchangeDesktopOidcCode(baseUrl: String, request: DesktopExchangeRequest): AppResult<LoginResponse> = loginResult
+    override suspend fun exchangeDesktopOidcCode(baseUrl: String, request: DesktopExchangeRequest): AppResult<LoginResponse> {
+        onExchangeDesktopOidcCode?.invoke()
+        return loginResult
+    }
     override suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>> = AppResult.Success(emptyList())
     override suspend fun fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?): AppResult<List<FileTreeNode>> =
         AppResult.Success(emptyList())

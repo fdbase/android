@@ -85,6 +85,7 @@ class SpacesViewModel internal constructor(
 
     private var lastRequestedPreviewSpaceSlug: String? = null
     private var lastRequestedPreviewPath: String? = null
+    private var lastRequestedPreviewMimeType: String? = null
 
     fun retryCurrentPane() {
         val state = _uiState.value
@@ -105,9 +106,15 @@ class SpacesViewModel internal constructor(
             SpacesPane.FILE_PREVIEW -> {
                 val active = state.activeSpace
                 val slug = active?.slug ?: lastRequestedPreviewSpaceSlug
-                val path = state.previewFile?.path ?: lastRequestedPreviewPath
+                val path = state.previewFile?.path
+                    ?: state.previewBinaryFile?.path
+                    ?: state.previewFilePath
+                    ?: lastRequestedPreviewPath
+                val mimeType = state.previewFile?.mimeType
+                    ?: state.previewBinaryFile?.mimeType
+                    ?: lastRequestedPreviewMimeType
                 if (!slug.isNullOrBlank() && !path.isNullOrBlank()) {
-                    loadFilePreview(slug, path)
+                    loadFilePreview(slug, path, mimeType)
                 } else if (active != null) {
                     loadTree(active, state.currentPath, state.pathStack)
                 } else {
@@ -194,7 +201,7 @@ class SpacesViewModel internal constructor(
             }
 
             FileTreeNodeKind.FILE -> {
-                loadFilePreview(spaceSlug = space.slug, path = node.path)
+                loadFilePreview(spaceSlug = space.slug, path = node.path, mimeType = node.mimeType)
             }
         }
     }
@@ -204,7 +211,19 @@ class SpacesViewModel internal constructor(
         val matchedSpace = _uiState.value.spaces.firstOrNull { it.slug == hit.spaceSlug }
             ?: SpaceSummary(id = hit.spaceSlug, slug = hit.spaceSlug, name = hit.spaceSlug)
         _uiState.update { it.copy(activeSpace = matchedSpace) }
-        loadFilePreview(spaceSlug = hit.spaceSlug, path = path)
+        loadFilePreview(spaceSlug = hit.spaceSlug, path = path, mimeType = null)
+    }
+
+    fun setMarkdownPreviewMode(mode: MarkdownPreviewMode) {
+        _uiState.update { it.copy(markdownPreviewMode = mode) }
+    }
+
+    fun onMarkdownLinkClick(rawUrl: String) {
+        when (val action = SpaceFilePreviewSupport.classifyMarkdownLink(rawUrl)) {
+            is SafeMarkdownLinkAction.OpenExternal -> onOpenExternalUrl(action.url)
+            is SafeMarkdownLinkAction.OpenDeepLink -> onOpenDeepLink(action.uri)
+            SafeMarkdownLinkAction.Blocked -> Unit
+        }
     }
 
     fun onSearchQueryChanged(query: String) {
@@ -267,6 +286,11 @@ class SpacesViewModel internal constructor(
                     it.copy(
                         pane = if (it.activeSpace != null) SpacesPane.TREE else SpacesPane.LIST,
                         previewFile = null,
+                        previewBinaryFile = null,
+                        previewFilePath = null,
+                        previewFileName = null,
+                        previewMediaKind = SpacePreviewMediaKind.TEXT,
+                        markdownPreviewMode = MarkdownPreviewMode.RENDERED,
                         error = null,
                     )
                 }
@@ -318,6 +342,11 @@ class SpacesViewModel internal constructor(
                 pathStack = persistentListOf(),
                 treeNodes = persistentListOf(),
                 previewFile = null,
+                previewBinaryFile = null,
+                previewFilePath = null,
+                previewFileName = null,
+                previewMediaKind = SpacePreviewMediaKind.TEXT,
+                markdownPreviewMode = MarkdownPreviewMode.RENDERED,
                 searchHits = persistentListOf(),
                 error = null,
             )
@@ -618,37 +647,80 @@ class SpacesViewModel internal constructor(
         }
     }
 
-    private fun loadFilePreview(spaceSlug: String, path: String) {
+    private fun loadFilePreview(spaceSlug: String, path: String, mimeType: String? = null) {
         lastRequestedPreviewSpaceSlug = spaceSlug
         lastRequestedPreviewPath = path
+        lastRequestedPreviewMimeType = mimeType
+        val initialKind = SpaceFilePreviewSupport.classifyMediaKind(path, mimeType)
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     pane = SpacesPane.FILE_PREVIEW,
                     previewFile = null,
+                    previewBinaryFile = null,
+                    previewFilePath = path,
+                    previewFileName = path.substringAfterLast('/'),
+                    previewMediaKind = initialKind,
+                    markdownPreviewMode = MarkdownPreviewMode.RENDERED,
                     isLoading = true,
                     error = null,
                 )
             }
-            when (val result = apiClient.fetchSpaceFile(endpoint, spaceSlug, path)) {
-                is AppResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            previewFile = result.value,
-                            isLoading = false,
-                            isOffline = false,
-                            error = null,
+            if (initialKind == SpacePreviewMediaKind.IMAGE || initialKind == SpacePreviewMediaKind.PDF) {
+                when (val result = apiClient.fetchSpaceFileBytes(endpoint, spaceSlug, path)) {
+                    is AppResult.Success -> {
+                        val resolvedKind = SpaceFilePreviewSupport.classifyMediaKind(
+                            path = result.value.path,
+                            mimeType = result.value.mimeType ?: mimeType,
                         )
+                        _uiState.update {
+                            it.copy(
+                                previewBinaryFile = result.value,
+                                previewMediaKind = resolvedKind,
+                                isLoading = false,
+                                isOffline = false,
+                                error = null,
+                            )
+                        }
+                    }
+
+                    is AppResult.Failure -> {
+                        val err = result.error
+                        if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                            _uiState.update { it.copy(isLoading = false, error = err) }
+                            _effects.send(SpacesEffect.SessionExpired)
+                        } else {
+                            _uiState.update { it.copy(isLoading = false, error = err) }
+                        }
                     }
                 }
+            } else {
+                when (val result = apiClient.fetchSpaceFile(endpoint, spaceSlug, path)) {
+                    is AppResult.Success -> {
+                        val resolvedKind = SpaceFilePreviewSupport.classifyMediaKind(
+                            path = result.value.path,
+                            mimeType = result.value.mimeType ?: mimeType,
+                        )
+                        _uiState.update {
+                            it.copy(
+                                previewFile = result.value,
+                                previewMediaKind = resolvedKind,
+                                markdownPreviewMode = MarkdownPreviewMode.RENDERED,
+                                isLoading = false,
+                                isOffline = false,
+                                error = null,
+                            )
+                        }
+                    }
 
-                is AppResult.Failure -> {
-                    val err = result.error
-                    if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
-                        _uiState.update { it.copy(isLoading = false, error = err) }
-                        _effects.send(SpacesEffect.SessionExpired)
-                    } else {
-                        _uiState.update { it.copy(isLoading = false, error = err) }
+                    is AppResult.Failure -> {
+                        val err = result.error
+                        if (err.recoveryAction == ErrorRecoveryAction.SIGN_IN_AGAIN) {
+                            _uiState.update { it.copy(isLoading = false, error = err) }
+                            _effects.send(SpacesEffect.SessionExpired)
+                        } else {
+                            _uiState.update { it.copy(isLoading = false, error = err) }
+                        }
                     }
                 }
             }

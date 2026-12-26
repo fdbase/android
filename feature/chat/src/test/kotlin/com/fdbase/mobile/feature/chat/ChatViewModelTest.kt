@@ -700,6 +700,51 @@ class ChatViewModelTest {
         // M2 was NOT queued into outbox (only M1 remains)
         assertEquals(1, cache.listPendingOutboxMutations(endpoint.serverId).size)
     }
+
+    @Test
+    fun `live SSE message created and room turn completed extract senderName across flat and nested fields`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient()
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_multi_agent",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        // Turn 1: message.created with nested sender.display_name
+        vm.startSseStream(runId = "run_legal")
+        advanceUntilIdle()
+        sseFlow.emit(
+            SseFrame(
+                id = "101",
+                event = "message.created",
+                seq = 101L,
+                data = """{"seq":101,"type":"message.created","data":{"id":"msg_legal","run_id":"run_legal","sender_type":"agent","sender":{"display_name":"法务顾问"},"content_md":"条款第 4 条需修订。","status":"complete"}}""",
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals("法务顾问", vm.uiState.value.messages.last().message.senderName)
+        assertEquals("条款第 4 条需修订。", vm.uiState.value.messages.last().message.content)
+
+        // Turn 2: room.turn.completed with agent_name
+        vm.startSseStream(runId = "run_finance")
+        advanceUntilIdle()
+        sseFlow.emit(
+            SseFrame(
+                id = "102",
+                event = "room.turn.completed",
+                seq = 102L,
+                data = """{"seq":102,"type":"room.turn.completed","data":{"id":"msg_finance","run_id":"run_finance","agent_name":"财务分析 Agent","content_md":"付款周期建议 30 天。"}}""",
+            ),
+        )
+        advanceUntilIdle()
+        val messages = vm.uiState.value.messages
+        assertEquals(2, messages.size)
+        assertEquals("财务分析 Agent", messages.last().message.senderName)
+        assertTrue(shouldShowAssistantSenderLabels(messages))
+    }
 }
 
 private class FakeOutboxSyncScheduler : OutboxSyncScheduler {

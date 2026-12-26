@@ -47,6 +47,7 @@ import com.fdbase.mobile.core.tone.ToneDivider
 import com.fdbase.mobile.core.tone.ToneEmptyState
 import com.fdbase.mobile.core.tone.ToneIconButton
 import com.fdbase.mobile.core.tone.ToneInlineBanner
+import com.fdbase.mobile.core.tone.ToneL2Disclosure
 import com.fdbase.mobile.core.tone.ToneSemanticTone
 import com.fdbase.mobile.core.tone.ToneSpinner
 import com.fdbase.mobile.core.tone.ToneSurface
@@ -264,9 +265,10 @@ private fun ApprovalRowCard(
                 )
             }
 
-            if (item.contextSummary.isNotBlank()) {
+            val formattedSummary = ApprovalContextFormatter.formatContextSummary(item.contextSummary)
+            if (formattedSummary.primarySummary.isNotBlank()) {
                 ToneText(
-                    text = item.contextSummary,
+                    text = formattedSummary.primarySummary,
                     color = colors.inkSecondary,
                     style = ToneTheme.typography.caption,
                     maxLines = 2,
@@ -383,9 +385,10 @@ private fun ApprovalDetailScreen(
                             style = ToneTheme.typography.xl,
                         )
 
-                        if (approval.contextSummary.isNotBlank()) {
+                        val formattedSummary = ApprovalContextFormatter.formatContextSummary(approval.contextSummary)
+                        if (formattedSummary.primarySummary.isNotBlank()) {
                             ToneText(
-                                text = approval.contextSummary,
+                                text = formattedSummary.primarySummary,
                                 color = colors.inkSecondary,
                                 style = ToneTheme.typography.base,
                             )
@@ -407,28 +410,58 @@ private fun ApprovalDetailScreen(
                             }
                         }
 
-                        if (approval.parameters.isNotEmpty()) {
+                        val formattedParams = ApprovalContextFormatter.partitionParameters(approval.parameters)
+                        val l2OverflowEntries = formattedSummary.l2OverflowEntries + formattedParams.l2OverflowEntries
+                        if (formattedParams.l0Entries.isNotEmpty()) {
                             ToneDivider(subtle = true)
                             ToneText(
                                 text = "关键参数",
                                 color = colors.inkMuted,
                                 style = ToneTheme.typography.xs,
                             )
-                            approval.parameters.forEach { (k, v) ->
+                            formattedParams.l0Entries.forEach { entry ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     ToneText(
-                                        text = k,
+                                        text = entry.label,
                                         color = colors.inkMuted,
                                         style = ToneTheme.typography.sm,
                                     )
+                                    Spacer(modifier = Modifier.width(spacing.space2))
                                     ToneText(
-                                        text = v,
+                                        text = entry.value,
                                         color = colors.ink,
                                         style = ToneTheme.typography.sm.tabularNums(),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
+                                }
+                            }
+                        }
+
+                        if (l2OverflowEntries.isNotEmpty()) {
+                            ToneL2Disclosure(title = "查看完整上下文参数（${l2OverflowEntries.size} 项）") {
+                                l2OverflowEntries.forEach { entry ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        ToneText(
+                                            text = entry.label,
+                                            color = colors.inkMuted,
+                                            style = ToneTheme.typography.xs,
+                                        )
+                                        Spacer(modifier = Modifier.width(spacing.space2))
+                                        ToneText(
+                                            text = entry.value,
+                                            color = colors.inkSecondary,
+                                            style = ToneTheme.typography.code,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }

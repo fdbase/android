@@ -192,6 +192,7 @@ class FdbHttpHardeningTest {
                 assertTrue(api.revokeAuthSession(endpoint, bad) is AppResult.Failure)
                 assertTrue(api.fetchSpaceTree(endpoint, bad) is AppResult.Failure)
                 assertTrue(api.fetchSpaceFile(endpoint, bad, "readme.md") is AppResult.Failure)
+                assertTrue(api.fetchSpaceFileBytes(endpoint, bad, "diagram.png") is AppResult.Failure)
                 assertTrue(api.fetchApproval(endpoint, bad) is AppResult.Failure)
                 assertTrue(api.fetchApprovalTimeline(endpoint, bad) is AppResult.Failure)
                 assertTrue(
@@ -205,6 +206,57 @@ class FdbHttpHardeningTest {
             }
 
             assertFalse(server.requestCount > 0, "Hostile path segments MUST NOT emit any HTTP request")
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `fetchSpaceFileBytes streams binary payloads within budget and returns 413 when exceeding cap`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val endpoint = ServerEndpoint(serverId = "srv-bin", baseUrl = baseUrl)
+            val vault = InMemoryCredentialVault().apply {
+                saveBearerToken("srv-bin", "fdb_bin_tok")
+            }
+            val api = OkHttpFdbaseApiClient(
+                httpClient = FdbHttpClientFactory.createBaseClient(),
+                credentialVault = vault,
+                errorLocale = ErrorLocale.ZH,
+            )
+
+            // 1. Valid PNG bytes within limit
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+            server.enqueue(
+                MockResponse.Builder()
+                    .code(200)
+                    .headers(headersOf("Content-Type", "image/png", "ETag", "\"png-1\""))
+                    .body(Buffer().write(pngBytes))
+                    .build(),
+            )
+            val okRes = api.fetchSpaceFileBytes(endpoint, "design", "assets/logo.png", maxBytes = 1024)
+            assertTrue(okRes is AppResult.Success)
+            val binary = (okRes as AppResult.Success).value
+            assertEquals("assets/logo.png", binary.path)
+            assertEquals("logo.png", binary.name)
+            assertEquals("image/png", binary.mimeType)
+            assertEquals(pngBytes.size.toLong(), binary.sizeBytes)
+            assertTrue(pngBytes.contentEquals(binary.bytes))
+
+            // 2. Oversized PDF (> maxBytes) returns 413 HumanError
+            val oversizedPdf = ByteArray(2048) { 0x25 }
+            server.enqueue(
+                MockResponse.Builder()
+                    .code(200)
+                    .headers(headersOf("Content-Type", "application/pdf"))
+                    .body(Buffer().write(oversizedPdf))
+                    .build(),
+            )
+            val tooLargeRes = api.fetchSpaceFileBytes(endpoint, "docs", "big.pdf", maxBytes = 512)
+            assertTrue(tooLargeRes is AppResult.Failure)
+            assertTrue((tooLargeRes as AppResult.Failure).error.diagnostic.orEmpty().contains("413"))
         } finally {
             server.close()
         }

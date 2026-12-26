@@ -47,6 +47,7 @@ import com.fdbase.mobile.core.network.SendMessageRequest
 import com.fdbase.mobile.core.network.SendMessageResult
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.ServerHealthResponse
+import com.fdbase.mobile.core.network.SpaceFileBinary
 import com.fdbase.mobile.core.network.SpaceFileContent
 import com.fdbase.mobile.core.network.StartAgentRunResult
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
@@ -54,7 +55,9 @@ import com.fdbase.mobile.core.network.TriggerConversationRunResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -231,6 +234,135 @@ class SpacesViewModelTest {
         advanceUntilIdle()
         assertEquals(searchBefore + 1, api.searchCalls)
     }
+
+    @Test
+    fun `markdown preview detects extensions and mime, toggles raw mode, and filters unsafe links`() = runTest(testDispatcher) {
+        assertTrue(SpaceFilePreviewSupport.isMarkdownFile("README.MD"))
+        assertTrue(SpaceFilePreviewSupport.isMarkdownFile("notes/spec.markdown"))
+        assertTrue(SpaceFilePreviewSupport.isMarkdownFile("notes/doc", "text/markdown; charset=utf-8"))
+        assertFalse(SpaceFilePreviewSupport.isMarkdownFile("notes/code.kt", "text/plain"))
+
+        val safeHttps = "${endpoint.baseUrl}/guide"
+        val safeDeepLink = "fdb://spaces/engineering"
+        val jsScheme = "javascript:" + "void(0)"
+        val dataScheme = "data:" + "text/plain,abc"
+        val fileScheme = "file:" + "//tmp/sample"
+        val httpScheme = "http:" + "//example.invalid"
+
+        assertEquals(
+            SafeMarkdownLinkAction.OpenExternal(safeHttps),
+            SpaceFilePreviewSupport.classifyMarkdownLink(safeHttps),
+        )
+        assertEquals(
+            SafeMarkdownLinkAction.OpenDeepLink(safeDeepLink),
+            SpaceFilePreviewSupport.classifyMarkdownLink(safeDeepLink),
+        )
+        assertEquals(SafeMarkdownLinkAction.Blocked, SpaceFilePreviewSupport.classifyMarkdownLink(jsScheme))
+        assertEquals(SafeMarkdownLinkAction.Blocked, SpaceFilePreviewSupport.classifyMarkdownLink(dataScheme))
+        assertEquals(SafeMarkdownLinkAction.Blocked, SpaceFilePreviewSupport.classifyMarkdownLink(fileScheme))
+        assertEquals(SafeMarkdownLinkAction.Blocked, SpaceFilePreviewSupport.classifyMarkdownLink(httpScheme))
+
+        val space = SpaceSummary(id = "s1", slug = "docs", name = "文档")
+        val mdNode = FileTreeNode(path = "guide.markdown", name = "guide.markdown", kind = FileTreeNodeKind.FILE, sizeBytes = 128)
+        val api = FakeSpacesApiClient().apply {
+            spacesList = listOf(space)
+            treeByPath[""] = listOf(mdNode)
+            fileByPath["guide.markdown"] = SpaceFileContent(
+                path = "guide.markdown",
+                name = "guide.markdown",
+                content = "# Title\n[Docs]($safeHttps)",
+                mimeType = "text/markdown",
+                sizeBytes = 128,
+            )
+        }
+        val vm = SpacesViewModel(endpoint, api, FakeSpacesCacheStore())
+        vm.openSpace(space)
+        advanceUntilIdle()
+        vm.openTreeNode(mdNode)
+        advanceUntilIdle()
+
+        assertEquals(SpacePreviewMediaKind.MARKDOWN, vm.uiState.value.previewMediaKind)
+        assertEquals(MarkdownPreviewMode.RENDERED, vm.uiState.value.markdownPreviewMode)
+
+        vm.setMarkdownPreviewMode(MarkdownPreviewMode.RAW)
+        assertEquals(MarkdownPreviewMode.RAW, vm.uiState.value.markdownPreviewMode)
+
+        vm.setMarkdownPreviewMode(MarkdownPreviewMode.RENDERED)
+        assertEquals(MarkdownPreviewMode.RENDERED, vm.uiState.value.markdownPreviewMode)
+
+        val collectedEffects = mutableListOf<SpacesEffect>()
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.effects.collect { collectedEffects.add(it) }
+        }
+        vm.onMarkdownLinkClick(jsScheme)
+        vm.onMarkdownLinkClick(dataScheme)
+        vm.onMarkdownLinkClick(fileScheme)
+        vm.onMarkdownLinkClick(safeHttps)
+        vm.onMarkdownLinkClick("fdb://chat/conv_1")
+        advanceUntilIdle()
+        job.cancel()
+
+        assertEquals(
+            listOf(
+                SpacesEffect.OpenExternalUrl(safeHttps),
+                SpacesEffect.OpenDeepLink("fdb://chat/conv_1"),
+            ),
+            collectedEffects,
+        )
+    }
+
+    @Test
+    fun `image and pdf previews use binary download, propagate 413 errors, and release state on navigateUp`() = runTest {
+        assertEquals(SpacePreviewMediaKind.IMAGE, SpaceFilePreviewSupport.classifyMediaKind("photo.WEBP"))
+        assertEquals(SpacePreviewMediaKind.IMAGE, SpaceFilePreviewSupport.classifyMediaKind("blob", "image/jpeg"))
+        assertEquals(SpacePreviewMediaKind.PDF, SpaceFilePreviewSupport.classifyMediaKind("contract.PDF"))
+        assertEquals(SpacePreviewMediaKind.PDF, SpaceFilePreviewSupport.classifyMediaKind("doc", "application/pdf"))
+        assertEquals(1, SpaceFilePreviewSupport.computeInSampleSize(1024, 768, maxDimensionPx = 2048))
+        assertEquals(2, SpaceFilePreviewSupport.computeInSampleSize(4000, 3000, maxDimensionPx = 2048))
+        assertEquals(4, SpaceFilePreviewSupport.computeInSampleSize(8000, 6000, maxDimensionPx = 2048))
+
+        val space = SpaceSummary(id = "s2", slug = "design", name = "设计")
+        val imgNode = FileTreeNode(path = "assets/arch.png", name = "arch.png", kind = FileTreeNodeKind.FILE, sizeBytes = 4096)
+        val pdfNode = FileTreeNode(path = "specs/oversized.pdf", name = "oversized.pdf", kind = FileTreeNodeKind.FILE, sizeBytes = 15_000_000)
+        val api = FakeSpacesApiClient().apply {
+            spacesList = listOf(space)
+            treeByPath[""] = listOf(imgNode, pdfNode)
+            binaryByPath["assets/arch.png"] = AppResult.Success(
+                SpaceFileBinary(
+                    path = "assets/arch.png",
+                    name = "arch.png",
+                    bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47),
+                    mimeType = "image/png",
+                    sizeBytes = 4L,
+                ),
+            )
+            binaryByPath["specs/oversized.pdf"] = AppResult.Failure(
+                HumanErrorPresenter.present(ErrorCause.HttpStatus(413)),
+            )
+        }
+        val vm = SpacesViewModel(endpoint, api, FakeSpacesCacheStore())
+        vm.openSpace(space)
+        advanceUntilIdle()
+
+        vm.openTreeNode(imgNode)
+        advanceUntilIdle()
+        assertEquals(SpacesPane.FILE_PREVIEW, vm.uiState.value.pane)
+        assertEquals(SpacePreviewMediaKind.IMAGE, vm.uiState.value.previewMediaKind)
+        assertEquals(4L, vm.uiState.value.previewBinaryFile?.sizeBytes)
+        assertEquals(1, api.fetchBinaryCalls)
+        assertEquals(0, api.fetchFileCalls)
+
+        assertTrue(vm.navigateUp())
+        assertEquals(SpacesPane.TREE, vm.uiState.value.pane)
+        assertEquals(null, vm.uiState.value.previewBinaryFile)
+
+        vm.openTreeNode(pdfNode)
+        advanceUntilIdle()
+        assertEquals(SpacesPane.FILE_PREVIEW, vm.uiState.value.pane)
+        assertEquals(SpacePreviewMediaKind.PDF, vm.uiState.value.previewMediaKind)
+        assertEquals(null, vm.uiState.value.previewBinaryFile)
+        assertTrue(vm.uiState.value.error != null)
+    }
 }
 
 private class FakeSpacesCacheStore : OfflineCacheStore {
@@ -267,10 +399,12 @@ private class FakeSpacesApiClient : FdbaseApiClient {
     var manifest: UiManifest = UiManifest()
     val treeByPath = mutableMapOf<String, List<FileTreeNode>>()
     val fileByPath = mutableMapOf<String, SpaceFileContent>()
+    val binaryByPath = mutableMapOf<String, AppResult<SpaceFileBinary>>()
     var searchHits: List<SearchHit> = emptyList()
     var listSpacesCalls: Int = 0
     var fetchTreeCalls: Int = 0
     var fetchFileCalls: Int = 0
+    var fetchBinaryCalls: Int = 0
     var searchCalls: Int = 0
 
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
@@ -304,6 +438,11 @@ private class FakeSpacesApiClient : FdbaseApiClient {
     override suspend fun fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String): AppResult<SpaceFileContent> {
         fetchFileCalls++
         return fileByPath[path]?.let { AppResult.Success(it) }
+            ?: AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    }
+    override suspend fun fetchSpaceFileBytes(endpoint: ServerEndpoint, spaceSlug: String, path: String, maxBytes: Int): AppResult<SpaceFileBinary> {
+        fetchBinaryCalls++
+        return binaryByPath[path]
             ?: AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
     }
     override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> {

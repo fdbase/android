@@ -762,10 +762,12 @@ class ChatViewModel internal constructor(
                     ?: frame.data.takeIf { !it.trim().startsWith("{") && it.isNotEmpty() }
                     ?: return
                 val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
+                val senderName = extractSenderName(dataObj, payloadObj)
                 updateOrCreateStreamingAssistant(runId) { item ->
                     item.copy(
                         message = item.message.copy(
                             content = item.message.content + delta,
+                            senderName = senderName ?: item.message.senderName,
                             isStreaming = true,
                         ),
                     )
@@ -779,6 +781,7 @@ class ChatViewModel internal constructor(
                 if (senderType == "assistant" || senderType == "agent") {
                     val runId = extractString(msgObj, "run_id")
                     val serverMsgId = extractString(msgObj, "id")
+                    val senderName = extractSenderName(msgObj, payloadObj)
                     val msgStatus = extractString(msgObj, "status")?.lowercase()
                     val isComplete = msgStatus == "complete" || msgStatus == "completed"
                     updateOrCreateStreamingAssistant(runId) { item ->
@@ -786,6 +789,7 @@ class ChatViewModel internal constructor(
                             message = item.message.copy(
                                 id = serverMsgId ?: item.message.id,
                                 content = if (item.message.content.isBlank() || isComplete) content else item.message.content,
+                                senderName = senderName ?: item.message.senderName,
                                 isStreaming = !isComplete,
                             ),
                         )
@@ -935,14 +939,26 @@ class ChatViewModel internal constructor(
             "message_end",
             "completed" -> {
                 val finalContent = extractString(dataObj, "content_md", "content", "output")
+                val senderName = extractSenderName(dataObj, payloadObj)
+                val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
+                val serverMsgId = extractString(dataObj, "id")
                 if (!finalContent.isNullOrBlank()) {
-                    val runId = extractString(dataObj, "run_id") ?: extractString(payloadObj, "run_id")
-                    val serverMsgId = extractString(dataObj, "id")
                     updateOrCreateStreamingAssistant(runId) { item ->
                         item.copy(
                             message = item.message.copy(
                                 id = serverMsgId ?: item.message.id,
                                 content = finalContent,
+                                senderName = senderName ?: item.message.senderName,
+                                isStreaming = false,
+                            ),
+                        )
+                    }
+                } else if (senderName != null) {
+                    updateOrCreateStreamingAssistant(runId) { item ->
+                        item.copy(
+                            message = item.message.copy(
+                                id = serverMsgId ?: item.message.id,
+                                senderName = senderName,
                                 isStreaming = false,
                             ),
                         )
@@ -1215,6 +1231,28 @@ class ChatViewModel internal constructor(
         val trimmed = raw.trim()
         if (!trimmed.startsWith("{")) return null
         return runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+    }
+
+    private fun extractSenderName(primary: JsonObject?, fallback: JsonObject? = null): String? {
+        fun fromObject(obj: JsonObject?): String? {
+            if (obj == null) return null
+            val direct = extractString(obj, "sender_name", "senderName", "agent_name", "agentName")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (direct != null) return direct
+            val nestedSender = (obj["sender"] as? JsonObject)?.let { senderObj ->
+                extractString(senderObj, "display_name", "displayName", "name")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            }
+            if (nestedSender != null) return nestedSender
+            return (obj["agent"] as? JsonObject)?.let { agentObj ->
+                extractString(agentObj, "display_name", "displayName", "name")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            }
+        }
+        return fromObject(primary) ?: fromObject(fallback)
     }
 
     private fun extractString(obj: JsonObject?, vararg keys: String): String? {

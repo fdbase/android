@@ -8,6 +8,7 @@ import com.fdbase.mobile.core.model.SearchHit
 import com.fdbase.mobile.core.model.SpaceSummary
 import com.fdbase.mobile.core.model.ToneIrDocument
 import com.fdbase.mobile.core.model.UiManifestSlot
+import com.fdbase.mobile.core.network.SpaceFileBinary
 import com.fdbase.mobile.core.network.SpaceFileContent
 import com.fdbase.mobile.core.toneir.DynamicToneIrLoadState
 import com.fdbase.mobile.core.toneir.ToneIrActionStatus
@@ -55,6 +56,11 @@ data class SpacesUiState(
     val pathStack: ImmutableList<String> = persistentListOf(),
     val treeNodes: ImmutableList<FileTreeNode> = persistentListOf(),
     val previewFile: SpaceFileContent? = null,
+    val previewBinaryFile: SpaceFileBinary? = null,
+    val previewMediaKind: SpacePreviewMediaKind = SpacePreviewMediaKind.TEXT,
+    val markdownPreviewMode: MarkdownPreviewMode = MarkdownPreviewMode.RENDERED,
+    val previewFilePath: String? = null,
+    val previewFileName: String? = null,
     val searchQuery: String = "",
     val searchHits: ImmutableList<SearchHit> = persistentListOf(),
     val nativeWidgets: ImmutableList<SpaceNativeWidgetItem> = persistentListOf(),

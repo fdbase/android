@@ -19,6 +19,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -89,6 +92,7 @@ fun OnboardingRoute(
         onStartOidcLogin = viewModel::startOidcLogin,
         onPairCodeChanged = viewModel::onPairCodeChanged,
         onPreviewPairCode = { viewModel.previewPairCode() },
+        onPairQrScanned = viewModel::handlePairDeepLink,
         onConfirmPairRedeem = viewModel::confirmPairRedeem,
         onCancelPairConfirmation = viewModel::cancelPairConfirmation,
         onConfirmTrustCertificate = viewModel::confirmTrustCertificate,
@@ -120,12 +124,14 @@ fun OnboardingScreen(
     onDiagnosticsConsentChanged: (Boolean) -> Unit,
     onClearError: () -> Unit,
     modifier: Modifier = Modifier,
+    onPairQrScanned: (origin: String, code: String) -> Unit = { _, _ -> },
     canNavigateBack: Boolean = false,
     onNavigateBack: () -> Unit = {},
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
     val scrollState = rememberScrollState()
+    var showQrScanner by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -196,6 +202,16 @@ fun OnboardingScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .semantics { testTag = "onboarding_connect_btn" },
+                    )
+
+                    ToneButton(
+                        label = "扫码配对",
+                        onClick = { showQrScanner = true },
+                        variant = ToneButtonVariant.Secondary,
+                        enabled = !state.isProbing && !state.isPreviewingPair,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { testTag = "onboarding_scan_qr_btn" },
                     )
                 }
             }
@@ -350,6 +366,15 @@ fun OnboardingScreen(
                                 .fillMaxWidth()
                                 .semantics { testTag = "onboarding_pair_preview_btn" },
                         )
+                        ToneButton(
+                            label = "扫码配对",
+                            onClick = { showQrScanner = true },
+                            variant = ToneButtonVariant.Ghost,
+                            enabled = !state.isPreviewingPair,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { testTag = "onboarding_pair_card_scan_qr_btn" },
+                        )
                     }
                 }
             }
@@ -486,6 +511,15 @@ fun OnboardingScreen(
             }
         }
     }
+
+    PairQrScannerSheet(
+        visible = showQrScanner,
+        onDismiss = { showQrScanner = false },
+        onPairQrScanned = { origin, code ->
+            showQrScanner = false
+            onPairQrScanned(origin, code)
+        },
+    )
 }
 
 @Composable

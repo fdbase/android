@@ -18,12 +18,15 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 
 /**
- * Layer 6 Step 2 Control Plane synchronization client for cross-device meeting capture sessions
- * and explicit `personal-*` promotion gate.
+ * Stage 3B Control Plane & KB VFS synchronization client for cross-device meeting capture sessions,
+ * real WAV binary VFS uploads, and explicit `personal-*` promotion gate.
  */
 interface CaptureSessionSyncClient {
     suspend fun createCaptureSession(
@@ -55,10 +58,31 @@ interface CaptureSessionSyncClient {
         request: PromoteMeetingRequest,
         idempotencyKey: String? = null,
     ): AppResult<PromotedMeetingInfo>
+
+    /**
+     * Uploads a local WAV audio segment into the target Space VFS via the 3-step resumable
+     * protocol (`uploads/init` -> `PUT uploads/{upload_id}/parts/{1..N}` -> `uploads/{upload_id}/complete`)
+     * and returns the authoritative server `vfs_file_id`.
+     */
+    suspend fun uploadAudioSegmentFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        relPath: String,
+        audioFile: File,
+        mimeType: String = "audio/wav",
+    ): AppResult<UploadedAudioBlobInfo> = AppResult.Failure(
+        NetworkErrorMapper.toHumanError(
+            UnsupportedOperationException("Audio binary upload is not implemented by this sync client"),
+        ),
+    )
 }
 
 /**
  * Reflection-free OkHttp 5 + Kotlinx Serialization implementation of [CaptureSessionSyncClient].
+ *
+ * Routes meeting capture control-plane calls through the Stage 3B sidecar proxy
+ * (`/api/v1/ext/routes/workspace-meetings/...`) and audio binary blobs through the Space VFS
+ * chunked upload endpoints (`/api/v1/spaces/{slug}/uploads/...`).
  *
  * Reads Bearer token / Session Cookie solely from hardware-backed [CredentialVault] and translates
  * all HTTP/RFC 9457/network failures through [NetworkErrorMapper] into L0-safe `HumanError`.
@@ -91,7 +115,7 @@ class OkHttpCaptureSessionSyncClient(
     ): AppResult<CaptureSessionInfo> =
         executeAuthenticatedJson(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "meetings", "capture-sessions"),
+            pathSegments = meetingsExtPath("capture-sessions"),
             method = "POST",
             bodyJson = json.encodeToString(CreateCaptureSessionRequest.serializer(), request),
             responseSerializer = CaptureSessionInfo.serializer(),
@@ -103,14 +127,13 @@ class OkHttpCaptureSessionSyncClient(
         request: UploadCaptureSegmentRequest,
         idempotencyKey: String?,
     ): AppResult<CaptureAudioSegmentInfo> {
-        val cleanId = sessionId.trim()
-        require(cleanId.isNotEmpty()) { "sessionId must not be blank" }
+        val cleanId = sanitizePathSegment(sessionId, "sessionId")
         val headers = buildMap {
             idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Idempotency-Key", it) }
         }
         return executeAuthenticatedJson(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "meetings", "capture-sessions", cleanId, "segments"),
+            pathSegments = meetingsExtPath("capture-sessions", cleanId, "segments"),
             method = "POST",
             bodyJson = json.encodeToString(UploadCaptureSegmentRequest.serializer(), request),
             extraHeaders = headers,
@@ -123,11 +146,10 @@ class OkHttpCaptureSessionSyncClient(
         sessionId: String,
         request: FinalizeCaptureSessionRequest,
     ): AppResult<CaptureSessionInfo> {
-        val cleanId = sessionId.trim()
-        require(cleanId.isNotEmpty()) { "sessionId must not be blank" }
+        val cleanId = sanitizePathSegment(sessionId, "sessionId")
         return executeAuthenticatedJson(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "meetings", "capture-sessions", cleanId, "finalize"),
+            pathSegments = meetingsExtPath("capture-sessions", cleanId, "finalize"),
             method = "POST",
             bodyJson = json.encodeToString(FinalizeCaptureSessionRequest.serializer(), request),
             responseSerializer = CaptureSessionInfo.serializer(),
@@ -138,11 +160,10 @@ class OkHttpCaptureSessionSyncClient(
         endpoint: ServerEndpoint,
         sessionId: String,
     ): AppResult<CaptureSessionInfo> {
-        val cleanId = sessionId.trim()
-        require(cleanId.isNotEmpty()) { "sessionId must not be blank" }
+        val cleanId = sanitizePathSegment(sessionId, "sessionId")
         return executeAuthenticatedJson(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "meetings", "capture-sessions", cleanId),
+            pathSegments = meetingsExtPath("capture-sessions", cleanId),
             method = "GET",
             bodyJson = null,
             responseSerializer = CaptureSessionInfo.serializer(),
@@ -155,19 +176,196 @@ class OkHttpCaptureSessionSyncClient(
         request: PromoteMeetingRequest,
         idempotencyKey: String?,
     ): AppResult<PromotedMeetingInfo> {
-        val cleanId = meetingId.trim()
-        require(cleanId.isNotEmpty()) { "meetingId must not be blank" }
+        val cleanId = sanitizePathSegment(meetingId, "meetingId")
         val headers = buildMap {
             idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Idempotency-Key", it) }
         }
         return executeAuthenticatedJson(
             endpoint = endpoint,
-            pathSegments = listOf("api", "v1", "meetings", cleanId, "promote"),
+            pathSegments = meetingsExtPath("meetings", cleanId, "promote"),
             method = "POST",
             bodyJson = json.encodeToString(PromoteMeetingRequest.serializer(), request),
             extraHeaders = headers,
             responseSerializer = PromotedMeetingInfo.serializer(),
         )
+    }
+
+    override suspend fun uploadAudioSegmentFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        relPath: String,
+        audioFile: File,
+        mimeType: String,
+    ): AppResult<UploadedAudioBlobInfo> = withContext(ioDispatcher) {
+        try {
+            val cleanSlug = sanitizePathSegment(spaceSlug, "spaceSlug")
+            val cleanRelPath = relPath.trim().trimStart('/')
+            require(cleanRelPath.isNotEmpty() && !cleanRelPath.contains("..")) {
+                "relPath must be a valid relative VFS path"
+            }
+            if (!audioFile.isFile || !audioFile.canRead()) {
+                return@withContext AppResult.Failure(
+                    NetworkErrorMapper.toHumanError(
+                        IOException("Local audio segment file is missing or unreadable"),
+                        errorLocale,
+                    ),
+                )
+            }
+            val fileSize = audioFile.length()
+            if (fileSize <= 0L) {
+                return@withContext AppResult.Failure(
+                    NetworkErrorMapper.toHumanError(
+                        IOException("Local audio segment file is empty"),
+                        errorLocale,
+                    ),
+                )
+            }
+
+            // Step 1: POST /api/v1/spaces/{slug}/uploads/init
+            val initResult = executeAuthenticatedJson(
+                endpoint = endpoint,
+                pathSegments = listOf("api", "v1", "spaces", cleanSlug, "uploads", "init"),
+                method = "POST",
+                bodyJson = json.encodeToString(
+                    VfsUploadInitRequest.serializer(),
+                    VfsUploadInitRequest(
+                        path = cleanRelPath,
+                        sizeBytes = fileSize,
+                        mimeType = mimeType.ifBlank { "audio/wav" },
+                    ),
+                ),
+                responseSerializer = VfsUploadInitResponse.serializer(),
+            )
+            val initResp = when (initResult) {
+                is AppResult.Success -> initResult.value
+                is AppResult.Failure -> return@withContext initResult
+            }
+            val uploadId = initResp.uploadId.trim()
+            if (uploadId.isEmpty()) {
+                return@withContext AppResult.Failure(
+                    NetworkErrorMapper.toHumanError(
+                        IOException("Server returned empty upload_id from uploads/init"),
+                        errorLocale,
+                    ),
+                )
+            }
+
+            // Step 2: PUT /api/v1/spaces/{slug}/uploads/{upload_id}/parts/{1..totalParts}
+            val partSize = initResp.effectivePartSizeBytes().coerceAtLeast(1L)
+            val partSizeInt = partSize.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            var partNumber = 1
+            var totalRead = 0L
+
+            FileInputStream(audioFile).use { fis ->
+                while (totalRead < fileSize) {
+                    val remaining = fileSize - totalRead
+                    val chunkTarget = minOf(remaining, partSizeInt.toLong()).toInt()
+                    val chunk = readExactBytes(fis, chunkTarget)
+                    if (chunk.isEmpty()) break
+
+                    val partFailure = executeAuthenticatedBinaryPut(
+                        endpoint = endpoint,
+                        pathSegments = listOf(
+                            "api",
+                            "v1",
+                            "spaces",
+                            cleanSlug,
+                            "uploads",
+                            uploadId,
+                            "parts",
+                            partNumber.toString(),
+                        ),
+                        bytes = chunk,
+                        mediaType = OCTET_STREAM_MEDIA_TYPE,
+                    )
+                    if (partFailure != null) {
+                        return@withContext partFailure
+                    }
+                    totalRead += chunk.size.toLong()
+                    partNumber++
+                }
+            }
+
+            if (totalRead != fileSize) {
+                return@withContext AppResult.Failure(
+                    NetworkErrorMapper.toHumanError(
+                        IOException("Audio file size changed during upload ($totalRead != $fileSize)"),
+                        errorLocale,
+                    ),
+                )
+            }
+
+            // Step 3: POST /api/v1/spaces/{slug}/uploads/{upload_id}/complete
+            val completeResult = executeAuthenticatedJson(
+                endpoint = endpoint,
+                pathSegments = listOf("api", "v1", "spaces", cleanSlug, "uploads", uploadId, "complete"),
+                method = "POST",
+                bodyJson = "{}",
+                responseSerializer = VfsUploadCompleteResponse.serializer(),
+            )
+            when (completeResult) {
+                is AppResult.Failure -> completeResult
+                is AppResult.Success -> {
+                    val complete = completeResult.value
+                    val vfsFileId = complete.file?.id?.trim().orEmpty()
+                    if (vfsFileId.isEmpty()) {
+                        AppResult.Failure(
+                            NetworkErrorMapper.toHumanError(
+                                IOException("Server returned empty file.id from uploads/complete"),
+                                errorLocale,
+                            ),
+                        )
+                    } else {
+                        AppResult.Success(
+                            UploadedAudioBlobInfo(
+                                vfsFileId = vfsFileId,
+                                spaceSlug = complete.file?.spaceSlug?.takeIf { it.isNotBlank() } ?: cleanSlug,
+                                relPath = complete.relPath?.takeIf { it.isNotBlank() }
+                                    ?: complete.file?.relPath?.takeIf { it.isNotBlank() }
+                                    ?: cleanRelPath,
+                                sizeBytes = complete.sizeBytes.takeIf { it > 0L }
+                                    ?: complete.file?.sizeBytes?.takeIf { it > 0L }
+                                    ?: fileSize,
+                                sha256 = complete.sha256 ?: complete.file?.sha256,
+                            ),
+                        )
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppResult.Failure(NetworkErrorMapper.toHumanError(t, errorLocale))
+        }
+    }
+
+    private suspend fun executeAuthenticatedBinaryPut(
+        endpoint: ServerEndpoint,
+        pathSegments: List<String>,
+        bytes: ByteArray,
+        mediaType: okhttp3.MediaType,
+    ): AppResult.Failure? {
+        val url = buildUrl(endpoint.baseUrl, pathSegments)
+        val request = buildAuthenticatedRequest(
+            url = url,
+            method = "PUT",
+            requestBody = bytes.toRequestBody(mediaType),
+            endpoint = endpoint,
+            extraHeaders = emptyMap(),
+        )
+        httpClient.newCall(request).execute().use { response ->
+            val bodyText = response.body.string()
+            if (response.isSuccessful) {
+                return null
+            }
+            val failure = NetworkErrorMapper.parseHttpFailure(
+                status = response.code,
+                contentType = response.header("Content-Type"),
+                body = bodyText,
+                json = json,
+            )
+            return AppResult.Failure(NetworkErrorMapper.toHumanError(failure, errorLocale))
+        }
     }
 
     private suspend fun <T> executeAuthenticatedJson(
@@ -180,10 +378,11 @@ class OkHttpCaptureSessionSyncClient(
     ): AppResult<T> = withContext(ioDispatcher) {
         try {
             val url = buildUrl(endpoint.baseUrl, pathSegments)
+            val requestBody = bodyJson?.toRequestBody(JSON_MEDIA_TYPE)
             val request = buildAuthenticatedRequest(
                 url = url,
                 method = method,
-                bodyJson = bodyJson,
+                requestBody = requestBody,
                 endpoint = endpoint,
                 extraHeaders = extraHeaders,
             )
@@ -212,13 +411,13 @@ class OkHttpCaptureSessionSyncClient(
     private suspend fun buildAuthenticatedRequest(
         url: HttpUrl,
         method: String,
-        bodyJson: String?,
+        requestBody: RequestBody?,
         endpoint: ServerEndpoint,
         extraHeaders: Map<String, String>,
     ): Request {
         val builder = Request.Builder()
             .url(url)
-            .header("Accept", "application/json")
+            .header("Accept", "application/json, application/problem+json")
 
         val origin = buildOriginHeader(url)
         if (origin != null) {
@@ -230,21 +429,52 @@ class OkHttpCaptureSessionSyncClient(
         val cookie = creds?.sessionCookie?.trim()?.takeIf { it.isNotEmpty() }
         when {
             bearer != null -> builder.header("Authorization", "Bearer $bearer")
-            cookie != null -> builder.header("Cookie", cookie)
+            cookie != null -> builder.header("Cookie", formatSessionCookieHeader(cookie))
         }
 
         for ((k, v) in extraHeaders) {
             builder.header(k, v)
         }
 
-        val requestBody = bodyJson?.toRequestBody(JSON_MEDIA_TYPE)
         when (method.uppercase()) {
             "GET" -> builder.get()
             "POST" -> builder.post(requestBody ?: "{}".toRequestBody(JSON_MEDIA_TYPE))
+            "PUT" -> builder.put(requestBody ?: ByteArray(0).toRequestBody(OCTET_STREAM_MEDIA_TYPE))
             else -> builder.method(method.uppercase(), requestBody)
         }
         return builder.build()
     }
+
+    private fun readExactBytes(fis: FileInputStream, maxBytes: Int): ByteArray {
+        val buffer = ByteArray(maxBytes)
+        var offset = 0
+        while (offset < maxBytes) {
+            val read = fis.read(buffer, offset, maxBytes - offset)
+            if (read <= 0) break
+            offset += read
+        }
+        return if (offset == maxBytes) buffer else buffer.copyOf(offset)
+    }
+
+    private fun sanitizePathSegment(raw: String, fieldName: String): String {
+        val cleaned = raw.trim()
+        require(
+            cleaned.isNotEmpty() &&
+                !cleaned.contains('/') &&
+                !cleaned.contains('\\') &&
+                cleaned != "." &&
+                cleaned != "..",
+        ) {
+            "$fieldName must be a non-empty path segment"
+        }
+        return cleaned
+    }
+
+    private fun meetingsExtPath(vararg subSegments: String): List<String> =
+        listOf("api", "v1", "ext", "routes", WORKSPACE_MEETINGS_PLUGIN_SLUG) + subSegments.toList()
+
+    private fun formatSessionCookieHeader(raw: String): String =
+        if (raw.contains("=")) raw else "$SESSION_COOKIE_NAME=$raw"
 
     private fun buildUrl(baseUrl: String, pathSegments: List<String>): HttpUrl {
         val parsed = baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
@@ -267,6 +497,9 @@ class OkHttpCaptureSessionSyncClient(
     }
 
     companion object {
+        const val WORKSPACE_MEETINGS_PLUGIN_SLUG = "workspace-meetings"
+        private const val SESSION_COOKIE_NAME = "fdbase_session"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
     }
 }

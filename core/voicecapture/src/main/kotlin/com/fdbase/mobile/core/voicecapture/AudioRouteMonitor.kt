@@ -20,6 +20,7 @@ data class AudioInputDevice(
  */
 interface AudioRouteMonitor {
     fun currentInputDevice(): AudioInputDevice
+    fun availableInputDevices(): List<AudioInputDevice> = listOf(currentInputDevice())
     fun startMonitoring(onRouteChanged: (AudioInputDevice) -> Unit)
     fun stopMonitoring()
 }
@@ -27,7 +28,7 @@ interface AudioRouteMonitor {
 class AndroidAudioRouteMonitor(
     context: Context,
 ) : AudioRouteMonitor {
-    private val audioManager: AudioManager? =
+    internal val platformAudioManager: AudioManager? =
         context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
     @Volatile
@@ -36,25 +37,32 @@ class AndroidAudioRouteMonitor(
     @Volatile
     private var lastReported: AudioInputDevice? = null
 
-    override fun currentInputDevice(): AudioInputDevice {
-        val manager = audioManager ?: return DEFAULT_BUILTIN_DEVICE
+    override fun availableInputDevices(): List<AudioInputDevice> {
+        val manager = platformAudioManager ?: return listOf(DEFAULT_BUILTIN_DEVICE)
         val inputs = runCatching {
             manager.getDevices(AudioManager.GET_DEVICES_INPUTS).toList()
         }.getOrDefault(emptyList())
 
         val candidates = inputs.map { info ->
+            val kind = classifyDeviceType(info.type)
             AudioInputDevice(
                 id = info.id,
-                kind = classifyDeviceType(info.type),
+                kind = kind,
                 label = info.productName?.toString()?.trim().takeUnless { it.isNullOrEmpty() }
-                    ?: defaultLabelForKind(classifyDeviceType(info.type)),
+                    ?: defaultLabelForKind(kind),
             )
-        }
-        return selectPreferredInput(candidates)
+        }.filter { it.kind != AudioRouteKind.UNKNOWN }
+            .distinctBy { it.id }
+            .sortedByDescending { priorityOf(it.kind) }
+
+        return candidates.ifEmpty { listOf(DEFAULT_BUILTIN_DEVICE) }
     }
 
+    override fun currentInputDevice(): AudioInputDevice =
+        selectPreferredInput(availableInputDevices())
+
     override fun startMonitoring(onRouteChanged: (AudioInputDevice) -> Unit) {
-        val manager = audioManager ?: return
+        val manager = platformAudioManager ?: return
         stopMonitoring()
         lastReported = currentInputDevice()
 
@@ -72,7 +80,7 @@ class AndroidAudioRouteMonitor(
     }
 
     override fun stopMonitoring() {
-        val manager = audioManager ?: return
+        val manager = platformAudioManager ?: return
         val active = callback ?: return
         callback = null
         runCatching { manager.unregisterAudioDeviceCallback(active) }
@@ -94,7 +102,7 @@ class AndroidAudioRouteMonitor(
         val DEFAULT_BUILTIN_DEVICE = AudioInputDevice(
             id = 0,
             kind = AudioRouteKind.BUILTIN_MIC,
-            label = "Built-in Mic",
+            label = "本机麦克风",
         )
 
         fun classifyDeviceType(deviceType: Int): AudioRouteKind {
@@ -131,12 +139,12 @@ class AndroidAudioRouteMonitor(
         }
 
         fun defaultLabelForKind(kind: AudioRouteKind): String = when (kind) {
-            AudioRouteKind.BUILTIN_MIC -> "Built-in Mic"
-            AudioRouteKind.BLUETOOTH_SCO -> "Bluetooth SCO"
-            AudioRouteKind.BLUETOOTH_BLE -> "Bluetooth BLE"
-            AudioRouteKind.WIRED_HEADSET -> "Wired Headset"
-            AudioRouteKind.USB_AUDIO -> "USB Microphone"
-            AudioRouteKind.UNKNOWN -> "External Input"
+            AudioRouteKind.BUILTIN_MIC -> "本机麦克风"
+            AudioRouteKind.BLUETOOTH_SCO -> "蓝牙通话麦"
+            AudioRouteKind.BLUETOOTH_BLE -> "蓝牙 LE 音频"
+            AudioRouteKind.WIRED_HEADSET -> "有线耳机麦"
+            AudioRouteKind.USB_AUDIO -> "USB 麦克风"
+            AudioRouteKind.UNKNOWN -> "外接音频源"
         }
     }
 }

@@ -50,6 +50,21 @@ data class SegmentWriterConfig(
         get() = sampleRateHz.toLong() * channels.toLong() * 2L
 }
 
+/**
+ * In-memory snapshot of a rolled PCM segment ready to be encoded, hashed, fsynced,
+ * and atomically renamed on a dedicated single-threaded IO dispatcher off the real-time
+ * 20ms audio capture thread.
+ */
+data class PendingRawSegment(
+    val sessionId: String,
+    val seqNo: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val durationMs: Long,
+    val rawPcm: ByteArray,
+    val speechRatio: Double,
+)
+
 data class SealedAudioSegment(
     val sessionId: String,
     val seqNo: Int,
@@ -67,12 +82,13 @@ data class SealedAudioSegment(
  * Layer 5 atomic rolling segment writer (30s–60s WAV segments).
  *
  * Guarantees:
- * - Checks free storage via [StorageSpaceProvider] before accepting/sealing frames (`LowStorageException`).
+ * - Separates hot-path in-memory PCM buffering ([takeRollCandidate] / [takeCurrentSegment])
+ *   from disk encoding, `fd.sync()`, and atomic rename ([writeSealedSegmentToDisk]) so real-time
+ *   20ms `AudioRecord` callbacks never block on flash I/O.
+ * - Checks free storage via [StorageSpaceProvider] before persisting (`LowStorageException`).
  * - Writes complete RIFF/WAVE PCM16 LE file into a hidden `.tmp` sibling, calls `fd.sync()`,
  *   computes lowercase 64-hex `SHA-256` and canonical `env32:v1` fingerprint, then atomically
  *   renames `.tmp` -> `seg_<seqNo>.wav` so crash recovery never observes half-written WAV files.
- * - Rolls automatically on silence boundaries after `minSegmentDurationMs` (30s) and hard-rolls
- *   at `maxSegmentDurationMs` (60s), or immediately on interruption/finalize.
  */
 class RollingSegmentWriter(
     private val segmentsDir: File,
@@ -80,7 +96,8 @@ class RollingSegmentWriter(
     private val config: SegmentWriterConfig = SegmentWriterConfig(),
     private val storageSpaceProvider: StorageSpaceProvider = SystemStorageSpaceProvider,
 ) {
-    private val lock = Any()
+    private val bufferLock = Any()
+    private val fingerprintLock = Any()
     private val pcmBuffer = ByteArrayOutputStream()
     private val sessionBucketEnergies = mutableListOf<Float>()
 
@@ -91,91 +108,79 @@ class RollingSegmentWriter(
     private var segmentTotalFrames: Long = 0L
 
     val currentSeqNo: Int
-        get() = synchronized(lock) { nextSeqNo }
+        get() = synchronized(bufferLock) { nextSeqNo }
 
     val totalElapsedMs: Long
-        get() = synchronized(lock) { totalCapturedMs }
+        get() = synchronized(bufferLock) { totalCapturedMs }
 
     val bufferedDurationMs: Long
-        get() = synchronized(lock) { bytesToDurationMs(pcmBuffer.size().toLong()) }
+        get() = synchronized(bufferLock) { bytesToDurationMs(pcmBuffer.size().toLong()) }
 
     /**
-     * Appends raw PCM16 LE frame bytes. Returns a [SealedAudioSegment] if the rolling
-     * 30s–60s threshold triggered an atomic segment seal; otherwise returns `null`.
+     * Real-time audio-thread safe PCM append (pure in-memory, zero disk I/O or `fd.sync()`).
+     * Returns a [PendingRawSegment] when the 30s–60s threshold triggers a roll so the caller
+     * can hand off encoding and disk persistence to a dedicated single-threaded IO dispatcher.
      */
-    fun appendPcm16Le(pcmBytes: ByteArray, isSpeechFrame: Boolean): SealedAudioSegment? = synchronized(lock) {
-        if (pcmBytes.isEmpty()) return null
-        ensureStorageHeadroom()
+    fun takeRollCandidate(pcmBytes: ByteArray, isSpeechFrame: Boolean): PendingRawSegment? =
+        synchronized(bufferLock) {
+            if (pcmBytes.isEmpty()) return null
 
-        pcmBuffer.write(pcmBytes)
-        segmentTotalFrames++
-        if (isSpeechFrame) segmentSpeechFrames++
+            pcmBuffer.write(pcmBytes)
+            segmentTotalFrames++
+            if (isSpeechFrame) segmentSpeechFrames++
 
-        val frameDurationMs = bytesToDurationMs(pcmBytes.size.toLong())
-        totalCapturedMs += frameDurationMs
+            val frameDurationMs = bytesToDurationMs(pcmBytes.size.toLong())
+            totalCapturedMs += frameDurationMs
 
-        val bufferedMs = bytesToDurationMs(pcmBuffer.size().toLong())
-        val shouldRoll = bufferedMs >= config.maxSegmentDurationMs ||
-            (bufferedMs >= config.minSegmentDurationMs && !isSpeechFrame)
+            val bufferedMs = bytesToDurationMs(pcmBuffer.size().toLong())
+            val shouldRoll = bufferedMs >= config.maxSegmentDurationMs ||
+                (bufferedMs >= config.minSegmentDurationMs && !isSpeechFrame)
 
-        if (shouldRoll) {
-            sealLocked()
-        } else {
-            null
+            if (shouldRoll) {
+                extractPendingSegmentLocked()
+            } else {
+                null
+            }
         }
-    }
 
     /**
-     * Immediately seals any buffered PCM audio (used on Layer 2 interruption and Layer 6 finalize).
+     * Extracts any buffered PCM audio in-memory for immediate off-thread or synchronous sealing.
      * Returns `null` if no audio bytes are buffered.
      */
-    fun sealCurrentSegment(): SealedAudioSegment? = synchronized(lock) {
+    fun takeCurrentSegment(): PendingRawSegment? = synchronized(bufferLock) {
         if (pcmBuffer.size() == 0) return null
-        ensureStorageHeadroom()
-        sealLocked()
+        extractPendingSegmentLocked()
     }
 
     /**
-     * Computes a session-wide `env32:v1` fingerprint from accumulated per-segment RMS envelopes
-     * for submission on `POST /api/v1/meetings/capture-sessions/{id}/finalize`.
+     * Encodes WAV bytes, computes `env32:v1` fingerprint and SHA-256, checks free storage headroom,
+     * writes to a hidden `.tmp` file, calls `fd.sync()`, and atomically renames to `seg_<seqNo>.wav`.
+     * Designed to run on a dedicated single-threaded `Dispatchers.IO` pipeline.
      */
-    fun computeSessionFingerprint(): String = synchronized(lock) {
-        if (sessionBucketEnergies.isEmpty()) return AudioFingerprint.ALL_ZERO_ENV32_V1
-        AudioFingerprint.computeEnv32V1(sessionBucketEnergies.toFloatArray())
-    }
-
-    private fun sealLocked(): SealedAudioSegment {
+    fun writeSealedSegmentToDisk(candidate: PendingRawSegment): SealedAudioSegment {
+        ensureStorageHeadroom()
         if (!segmentsDir.exists()) {
             segmentsDir.mkdirs()
         }
 
-        val rawPcm = pcmBuffer.toByteArray()
-        val durationMs = maxOf(1L, bytesToDurationMs(rawPcm.size.toLong()))
-        val startMs = currentSegmentStartMs
-        val endMs = startMs + durationMs
-        val seqNo = nextSeqNo
-        val speechRatio = if (segmentTotalFrames == 0L) {
-            0.0
-        } else {
-            segmentSpeechFrames.toDouble() / segmentTotalFrames.toDouble()
-        }
-
-        val fingerprint = AudioFingerprint.computeEnv32V1FromPcm16Le(rawPcm, config.channels)
+        val fingerprint = AudioFingerprint.computeEnv32V1FromPcm16Le(candidate.rawPcm, config.channels)
         AudioFingerprint.parseEnv32V1(fingerprint)?.let { bins ->
-            for (b in bins) {
-                sessionBucketEnergies.add(b.toFloat() / 255.0f)
+            synchronized(fingerprintLock) {
+                for (b in bins) {
+                    sessionBucketEnergies.add(b.toFloat() / 255.0f)
+                }
             }
         }
 
         val wavBytes = buildWavBytes(
-            pcm16Le = rawPcm,
+            pcm16Le = candidate.rawPcm,
             sampleRateHz = config.sampleRateHz,
             channels = config.channels,
         )
         val sha256 = sha256Hex(wavBytes)
 
-        val finalFile = File(segmentsDir, "seg_${seqNo.toString().padStart(5, '0')}.wav")
-        val tmpFile = File(segmentsDir, ".seg_${seqNo}_${UUID.randomUUID().toString().take(8)}.tmp")
+        val finalFile = File(segmentsDir, "seg_${candidate.seqNo.toString().padStart(5, '0')}.wav")
+        val tmpFile = File(segmentsDir, ".seg_${candidate.seqNo}_${UUID.randomUUID().toString().take(8)}.tmp")
         try {
             FileOutputStream(tmpFile).use { fos ->
                 fos.write(wavBytes)
@@ -188,22 +193,75 @@ class RollingSegmentWriter(
             throw ex
         }
 
+        return SealedAudioSegment(
+            sessionId = candidate.sessionId,
+            seqNo = candidate.seqNo,
+            startMs = candidate.startMs,
+            endMs = candidate.endMs,
+            durationMs = candidate.durationMs,
+            sizeBytes = wavBytes.size.toLong(),
+            sha256 = sha256,
+            audioFingerprint = fingerprint,
+            filePath = finalFile.absolutePath,
+            speechRatio = candidate.speechRatio,
+        )
+    }
+
+    /**
+     * Synchronous convenience method combining storage check, buffering, and disk seal.
+     * Retained for direct callers and unit tests; [VoiceCaptureEngine] uses [takeRollCandidate]
+     * + off-thread [writeSealedSegmentToDisk] so real-time audio capture never blocks on I/O.
+     */
+    fun appendPcm16Le(pcmBytes: ByteArray, isSpeechFrame: Boolean): SealedAudioSegment? {
+        if (pcmBytes.isEmpty()) return null
+        ensureStorageHeadroom()
+        val candidate = takeRollCandidate(pcmBytes, isSpeechFrame) ?: return null
+        return writeSealedSegmentToDisk(candidate)
+    }
+
+    /**
+     * Immediately seals any buffered PCM audio synchronously.
+     * Returns `null` if no audio bytes are buffered.
+     */
+    fun sealCurrentSegment(): SealedAudioSegment? {
+        val candidate = takeCurrentSegment() ?: return null
+        return writeSealedSegmentToDisk(candidate)
+    }
+
+    /**
+     * Computes a session-wide `env32:v1` fingerprint from accumulated per-segment RMS envelopes
+     * for submission on `POST /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/finalize`.
+     */
+    fun computeSessionFingerprint(): String = synchronized(fingerprintLock) {
+        if (sessionBucketEnergies.isEmpty()) return AudioFingerprint.ALL_ZERO_ENV32_V1
+        AudioFingerprint.computeEnv32V1(sessionBucketEnergies.toFloatArray())
+    }
+
+    private fun extractPendingSegmentLocked(): PendingRawSegment {
+        val rawPcm = pcmBuffer.toByteArray()
+        val durationMs = maxOf(1L, bytesToDurationMs(rawPcm.size.toLong()))
+        val startMs = currentSegmentStartMs
+        val endMs = startMs + durationMs
+        val seqNo = nextSeqNo
+        val speechRatio = if (segmentTotalFrames == 0L) {
+            0.0
+        } else {
+            segmentSpeechFrames.toDouble() / segmentTotalFrames.toDouble()
+        }
+
         pcmBuffer.reset()
         segmentSpeechFrames = 0L
         segmentTotalFrames = 0L
         currentSegmentStartMs = endMs
         nextSeqNo++
 
-        return SealedAudioSegment(
+        return PendingRawSegment(
             sessionId = sessionId,
             seqNo = seqNo,
             startMs = startMs,
             endMs = endMs,
             durationMs = durationMs,
-            sizeBytes = wavBytes.size.toLong(),
-            sha256 = sha256,
-            audioFingerprint = fingerprint,
-            filePath = finalFile.absolutePath,
+            rawPcm = rawPcm,
             speechRatio = speechRatio,
         )
     }

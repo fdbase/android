@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -18,12 +19,18 @@ import com.fdbase.mobile.core.tone.ToneTheme
 @Composable
 fun VoiceCaptureRoute(
     viewModel: VoiceCaptureViewModel,
-    availableTargetSpaces: List<SpaceSummary>,
-    hasMicrophonePermission: Boolean,
+    availableTargetSpaces: List<SpaceSummary> = emptyList(),
+    hasAudioPermission: Boolean = true,
+    onRequestAudioPermission: () -> Unit = {},
+    isMeetingsPluginInstalled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val spacing = ToneTheme.spacing
+
+    LaunchedEffect(isMeetingsPluginInstalled) {
+        viewModel.setMeetingsPluginInstalled(isMeetingsPluginInstalled)
+    }
 
     Column(
         modifier = modifier
@@ -34,12 +41,20 @@ fun VoiceCaptureRoute(
         VoiceCaptureStatusBar(uiState = uiState)
         VoiceCaptureControlPanel(
             uiState = uiState,
+            hasAudioPermission = hasAudioPermission,
+            onRequestAudioPermission = onRequestAudioPermission,
             onStartRecording = {
-                viewModel.startRecording(hasMicrophonePermission = hasMicrophonePermission)
+                if (hasAudioPermission) {
+                    viewModel.startRecording(hasMicrophonePermission = true)
+                } else {
+                    onRequestAudioPermission()
+                }
             },
             onResumeRecording = viewModel::resumeRecording,
             onFinalizeRecording = { viewModel.finalizeRecording() },
             onFlushOfflineQueue = viewModel::flushOfflineQueue,
+            onRetryPermanentFailedUploads = viewModel::retryPermanentFailedUploads,
+            onSelectInputDevice = viewModel::selectInputDevice,
             onOpenPromotion = {
                 val meetingId = uiState.activeMeetingId
                 if (!meetingId.isNullOrBlank()) {

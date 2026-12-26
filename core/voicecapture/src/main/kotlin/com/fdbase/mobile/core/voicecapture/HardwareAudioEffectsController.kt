@@ -17,12 +17,16 @@ interface HardwareAudioEffectsController {
 /**
  * Safely probes and attaches Android built-in DSP effects (`AcousticEchoCanceler`,
  * `NoiseSuppressor`, `AutomaticGainControl`) without pulling in any ONNX / heavy ML runtime.
+ *
+ * All lifecycle methods are `@Synchronized` to prevent concurrent attach/release races
+ * across audio route hot-swaps, interruption recovery, and teardown.
  */
 class AndroidHardwareAudioEffectsController : HardwareAudioEffectsController {
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var agc: AutomaticGainControl? = null
 
+    @Synchronized
     override fun attach(audioSessionId: Int): HardwareEffectsStatus {
         release()
         if (audioSessionId <= 0) {
@@ -87,6 +91,7 @@ class AndroidHardwareAudioEffectsController : HardwareAudioEffectsController {
         )
     }
 
+    @Synchronized
     override fun release() {
         runCatching { aec?.release() }
         runCatching { ns?.release() }

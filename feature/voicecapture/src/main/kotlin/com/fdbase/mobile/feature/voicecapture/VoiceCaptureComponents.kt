@@ -40,6 +40,7 @@ import com.fdbase.mobile.core.tone.ToneTextField
 import com.fdbase.mobile.core.tone.ToneTheme
 import com.fdbase.mobile.core.tone.tabularNums
 import com.fdbase.mobile.core.toneir.ToneHumanErrorView
+import com.fdbase.mobile.core.voicecapture.AudioInputDevice
 
 /**
  * Pure-native Tone UI v1.3 compact recording status bar.
@@ -84,7 +85,13 @@ fun VoiceCaptureStatusBar(
                 style = ToneTheme.typography.xs,
                 modifier = Modifier.weight(1f),
             )
-            if (uiState.pendingUploadCount > 0) {
+            if (uiState.permanentFailedUploadCount > 0) {
+                ToneBadge(
+                    label = "失败 ${uiState.permanentFailedUploadCount}",
+                    tone = ToneSemanticTone.Danger,
+                    tabular = true,
+                )
+            } else if (uiState.pendingUploadCount > 0) {
                 ToneBadge(
                     label = "待同步 ${uiState.pendingUploadCount}",
                     tone = ToneSemanticTone.Warning,
@@ -97,12 +104,16 @@ fun VoiceCaptureStatusBar(
 
 /**
  * Pure-native Tone UI v1.3 voice capture control panel displaying:
+ * - Runtime `RECORD_AUDIO` permission status banner & guided authorization action
+ * - L0 degradation notice when the workspace meetings plugin is not installed
  * - Recording lifecycle status & primary CTA (single primary CTA per card)
+ * - Audio input device switcher chips (built-in mic / Bluetooth / wired / USB)
  * - Interruption / reconnecting recovery banner
  * - Lightweight VAD level meter drawn on Canvas with `ToneTheme.colors` tokens
- * - Offline segment sync counter and manual retry
+ * - Offline segment sync counter & permanent upload failure recovery banner
  * - Collapsible L2 technical disclosure (hardware AEC/NS/AGC, route history, fingerprint)
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceCaptureControlPanel(
     uiState: VoiceCaptureUiState,
@@ -112,6 +123,10 @@ fun VoiceCaptureControlPanel(
     onFlushOfflineQueue: () -> Unit,
     onOpenPromotion: () -> Unit,
     onDismissError: () -> Unit,
+    hasAudioPermission: Boolean = true,
+    onRequestAudioPermission: () -> Unit = {},
+    onRetryPermanentFailedUploads: () -> Unit = onFlushOfflineQueue,
+    onSelectInputDevice: (AudioInputDevice) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ToneTheme.colors
@@ -141,11 +156,57 @@ fun VoiceCaptureControlPanel(
 
         Spacer(modifier = Modifier.height(spacing.space3))
 
+        if (!hasAudioPermission) {
+            ToneInlineBanner(
+                title = "需要麦克风权限",
+                message = "授予麦克风权限后即可开始防中断会议收音与本地分段保存。",
+                tone = ToneSemanticTone.Warning,
+                actionLabel = "授予权限",
+                onAction = onRequestAudioPermission,
+            )
+            Spacer(modifier = Modifier.height(spacing.space3))
+        }
+
+        if (!uiState.isMeetingsPluginInstalled) {
+            ToneInlineBanner(
+                title = "会议记录插件尚未启用",
+                message = "当前工作区未安装会议插件，录音仅安全保存于本机。插件启用后可同步至云端并生成会议纪要。",
+                tone = ToneSemanticTone.Info,
+            )
+            Spacer(modifier = Modifier.height(spacing.space3))
+        }
+
         VoiceActivityMeterBar(
             level = uiState.vadLevel,
             isSpeechActive = uiState.isSpeechActive,
             modifier = Modifier.fillMaxWidth(),
         )
+
+        if (uiState.availableInputDevices.size > 1) {
+            Spacer(modifier = Modifier.height(spacing.space3))
+            Column(verticalArrangement = Arrangement.spacedBy(spacing.space2)) {
+                ToneText(
+                    text = "收音设备",
+                    color = colors.inkSecondary,
+                    style = ToneTheme.typography.xs,
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                    verticalArrangement = Arrangement.spacedBy(spacing.space2),
+                ) {
+                    uiState.availableInputDevices.forEach { device ->
+                        val selected = device.kind == uiState.activeRoute &&
+                            device.label == uiState.activeDeviceLabel
+                        ToneChip(
+                            label = device.label.ifBlank { routeLabel(device.kind) },
+                            selected = selected,
+                            onClick = { onSelectInputDevice(device) },
+                        )
+                    }
+                }
+            }
+        }
 
         Spacer(modifier = Modifier.height(spacing.space3))
 
@@ -172,8 +233,12 @@ fun VoiceCaptureControlPanel(
                 title = "收音遇到问题",
                 message = captureErrorMessage(code),
                 tone = ToneSemanticTone.Danger,
-                actionLabel = "知道了",
-                onAction = onDismissError,
+                actionLabel = if (code == VoiceCaptureErrorCode.PERMISSION_DENIED) "授予权限" else "知道了",
+                onAction = if (code == VoiceCaptureErrorCode.PERMISSION_DENIED) {
+                    onRequestAudioPermission
+                } else {
+                    onDismissError
+                },
             )
             Spacer(modifier = Modifier.height(spacing.space3))
         }
@@ -193,12 +258,13 @@ fun VoiceCaptureControlPanel(
             when (uiState.captureState) {
                 CaptureSessionState.IDLE, CaptureSessionState.ERROR -> {
                     ToneButton(
-                        label = "开始录音",
-                        onClick = onStartRecording,
+                        label = if (hasAudioPermission) "开始录音" else "授权并开始录音",
+                        onClick = if (hasAudioPermission) onStartRecording else onRequestAudioPermission,
                         variant = ToneButtonVariant.Primary,
                         modifier = Modifier.weight(1f),
                     )
                 }
+
                 CaptureSessionState.RECORDING, CaptureSessionState.RECONNECTING -> {
                     ToneButton(
                         label = "结束并保存",
@@ -207,6 +273,7 @@ fun VoiceCaptureControlPanel(
                         modifier = Modifier.weight(1f),
                     )
                 }
+
                 CaptureSessionState.INTERRUPTED -> {
                     ToneButton(
                         label = "继续录制",
@@ -221,6 +288,7 @@ fun VoiceCaptureControlPanel(
                         modifier = Modifier.weight(1f),
                     )
                 }
+
                 CaptureSessionState.FINALIZING -> {
                     ToneButton(
                         label = "正在封存片段",
@@ -234,14 +302,49 @@ fun VoiceCaptureControlPanel(
             }
         }
 
+        if (uiState.permanentFailedUploadCount > 0) {
+            Spacer(modifier = Modifier.height(spacing.space3))
+            ToneInlineBanner(
+                title = "有 ${uiState.permanentFailedUploadCount} 段录音上传失败",
+                message = "本地原始音频已完整保留，未做删除。请确认空间写入权限或网络状态后重试。",
+                tone = ToneSemanticTone.Danger,
+                actionLabel = if (!uiState.isMeetingsPluginInstalled) {
+                    null
+                } else if (uiState.isSyncingQueue) {
+                    "重试中"
+                } else {
+                    "重新上传"
+                },
+                onAction = if (!uiState.isMeetingsPluginInstalled || uiState.isSyncingQueue) {
+                    null
+                } else {
+                    onRetryPermanentFailedUploads
+                },
+            )
+        }
+
         if (uiState.pendingUploadCount > 0) {
             Spacer(modifier = Modifier.height(spacing.space3))
             ToneInlineBanner(
                 title = "离线待同步片段：${uiState.pendingUploadCount} 段",
-                message = "已原子落盘保存，联网后可随时同步至服务端。",
+                message = if (uiState.isMeetingsPluginInstalled) {
+                    "已原子落盘保存，联网后可随时同步至服务端。"
+                } else {
+                    "已原子落盘保存在本机，待会议插件启用后即可同步。"
+                },
                 tone = ToneSemanticTone.Neutral,
-                actionLabel = if (uiState.isSyncingQueue) "同步中" else "立即同步",
-                onAction = if (uiState.isSyncingQueue) null else onFlushOfflineQueue,
+                actionLabel = if (!uiState.isMeetingsPluginInstalled) {
+                    null
+                } else if (uiState.isSyncingQueue) {
+                    "同步中"
+                } else {
+                    "立即同步"
+                },
+                onAction = if (!uiState.isMeetingsPluginInstalled || uiState.isSyncingQueue) {
+                    null
+                } else {
+                    onFlushOfflineQueue
+                },
             )
         }
 

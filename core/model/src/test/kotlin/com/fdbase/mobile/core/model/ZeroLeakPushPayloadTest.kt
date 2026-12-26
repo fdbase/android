@@ -98,4 +98,39 @@ class ZeroLeakPushPayloadTest {
         )
         assertEquals("evt_1", clean.eventId)
     }
+
+    @Test
+    fun `sanitize rejects path traversal, javascript scheme, pair or auth deep links, and dual-key smuggling`() {
+        val maliciousRoutes = listOf(
+            "fdb://approvals/../../settings",
+            "fdb://kb/%2e%2e/secret",
+            "fdb://chat/javascript:alert(1)",
+            "fdb://pair/?origin=https://evil.example&code=1",
+            "fdb://auth/callback?code=1",
+        )
+        for (route in maliciousRoutes) {
+            assertNull(
+                PushPayloadSanitizer.sanitize(
+                    mapOf(
+                        "eventId" to "evt_redteam",
+                        "kind" to "wakeup",
+                        "serverId" to "srv_1",
+                        "targetRoute" to route,
+                    ),
+                ),
+                "Expected malicious route to be rejected: $route",
+            )
+        }
+
+        val dualKeyConflict = PushPayloadSanitizer.sanitize(
+            mapOf(
+                "eventId" to "evt_dual",
+                "kind" to "wakeup",
+                "serverId" to "srv_1",
+                "targetRoute" to "fdb://approvals/apr_1",
+                "target_route" to "fdb://pair/?origin=https://evil.example&code=1",
+            ),
+        )
+        assertNull(dualKeyConflict)
+    }
 }

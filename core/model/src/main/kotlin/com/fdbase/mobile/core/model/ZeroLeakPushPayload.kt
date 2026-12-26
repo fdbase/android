@@ -72,15 +72,53 @@ object PushPayloadSanitizer {
         "data",
     )
 
-    private val ALLOWED_ROUTE_PREFIX = Regex("""^fdb://[a-z0-9_-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$""")
     private val SAFE_ID_REGEX = Regex("""^[A-Za-z0-9._:-]{1,128}$""")
+
+    /**
+     * Strict wake-up route guard for incoming push payloads.
+     *
+     * Rejects queries (`?`), fragments (`#`), backslashes (`\`), control/whitespace characters
+     * (`<= 0x20` or `0x7F`), repeated slashes (`//` outside `fdb://`), and extra colons (`:`
+     * outside `fdb://`), then delegates to [FdbDeepLinkParser.parse] (with multi-round percent
+     * decoding traversal protection) and allows ONLY authenticated internal workspace routes.
+     */
+    fun isSafePushWakeupRoute(raw: String): Boolean {
+        if (!raw.startsWith("fdb://")) return false
+        if (raw.any { it.code <= 0x20 || it.code == 0x7F }) return false
+        if ('?' in raw || '#' in raw || '\\' in raw) return false
+        val remainder = raw.removePrefix("fdb://")
+        if (remainder.isEmpty()) return false
+        if ("//" in remainder || ':' in remainder) return false
+
+        return when (FdbDeepLinkParser.parse(raw)) {
+            is FdbRoute.Hub,
+            is FdbRoute.Chat,
+            is FdbRoute.Approvals,
+            is FdbRoute.ApprovalDetail,
+            is FdbRoute.Spaces,
+            is FdbRoute.SpaceDetail,
+            is FdbRoute.Settings,
+            is FdbRoute.VoiceCapture,
+            is FdbRoute.ExtensionView,
+            is FdbRoute.KnowledgeBase,
+            is FdbRoute.Tables,
+            is FdbRoute.Calendar,
+            is FdbRoute.Ontology -> true
+
+            null,
+            is FdbRoute.PairConfirm,
+            is FdbRoute.AuthCallback,
+            is FdbRoute.Onboarding -> false
+        }
+    }
 
     /**
      * Sanitizes [rawData] by keeping only allowlisted wake-up fields and stripping every
      * non-allowlisted key (including business content and credential fields).
      *
-     * Returns `null` if any required allowlisted field is missing, blank, or fails structural
-     * validation (e.g., `targetRoute` is not a valid `fdb://` deep link).
+     * Returns `null` if any required allowlisted field is missing, blank, duplicated across
+     * camelCase and snake_case keys, or fails structural validation (e.g., `targetRoute` is
+     * not an allowed internal workspace `fdb://` deep link).
      */
     fun sanitize(rawData: Map<String, String?>): PushSanitizationResult? {
         val stripped = linkedSetOf<String>()
@@ -90,15 +128,15 @@ object PushPayloadSanitizer {
             }
         }
 
-        val eventId = firstNonBlank(rawData["eventId"], rawData["event_id"]) ?: return null
+        val eventId = resolveUniqueField(rawData, "eventId", "event_id") ?: return null
         val kind = rawData["kind"]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val serverId = firstNonBlank(rawData["serverId"], rawData["server_id"]) ?: return null
-        val targetRoute = firstNonBlank(rawData["targetRoute"], rawData["target_route"]) ?: return null
+        val serverId = resolveUniqueField(rawData, "serverId", "server_id") ?: return null
+        val targetRoute = resolveUniqueField(rawData, "targetRoute", "target_route") ?: return null
 
         if (!SAFE_ID_REGEX.matches(eventId)) return null
         if (!SAFE_ID_REGEX.matches(kind)) return null
         if (!SAFE_ID_REGEX.matches(serverId)) return null
-        if (!ALLOWED_ROUTE_PREFIX.matches(targetRoute)) return null
+        if (!isSafePushWakeupRoute(targetRoute)) return null
 
         return PushSanitizationResult(
             payload = ZeroLeakPushPayload(
@@ -117,7 +155,7 @@ object PushPayloadSanitizer {
      */
     fun requireZeroLeak(rawData: Map<String, String?>): ZeroLeakPushPayload {
         val offending = rawData.keys.filter { key ->
-            val lower = key.lowercase()
+            val lower = key.lowercase(java.util.Locale.ROOT)
             lower in FORBIDDEN_CONTENT_KEYS || key !in ALLOWED_KEYS
         }
         require(offending.isEmpty()) {
@@ -129,7 +167,15 @@ object PushPayloadSanitizer {
         }.payload
     }
 
-    private fun firstNonBlank(primary: String?, fallback: String?): String? =
-        primary?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fallback?.trim()?.takeIf { it.isNotEmpty() }
+    private fun resolveUniqueField(
+        rawData: Map<String, String?>,
+        camelKey: String,
+        snakeKey: String,
+    ): String? {
+        val hasCamel = camelKey in rawData
+        val hasSnake = snakeKey in rawData
+        if (hasCamel && hasSnake) return null
+        val raw = if (hasCamel) rawData[camelKey] else rawData[snakeKey]
+        return raw?.trim()?.takeIf { it.isNotEmpty() }
+    }
 }

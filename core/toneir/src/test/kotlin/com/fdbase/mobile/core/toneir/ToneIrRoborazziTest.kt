@@ -42,7 +42,7 @@ import org.robolectric.annotation.GraphicsMode
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], qualifiers = "w412dp-h2200dp-xxhdpi")
+@Config(sdk = [34], qualifiers = "w412dp-h2600dp-xxhdpi")
 class ToneIrRoborazziTest {
 
     @get:Rule

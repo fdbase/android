@@ -47,6 +47,10 @@ android {
         releaseStorePassword != null &&
         releaseKeyAlias != null &&
         releaseKeyPassword != null
+    val requireReleaseSigning = providers.gradleProperty("fdbase.requireReleaseSigning").orNull == "true"
+    if (requireReleaseSigning && !hasReleaseSigning) {
+        error("Release signing is required but FDBASE_KEYSTORE_* is incomplete")
+    }
 
     signingConfigs {
         create("release") {
@@ -64,6 +68,12 @@ android {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+        create("benchmark") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            isDebuggable = false
         }
     }
 

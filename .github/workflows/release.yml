@@ -12,7 +12,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -25,6 +25,25 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag & align checkout ref
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Invalid release tag '${RELEASE_TAG}'. Expected semantic version tag like v0.1.0."
+            exit 1
+          fi
+          git fetch --tags --force
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            echo "Tag ${RELEASE_TAG} already exists; checking out refs/tags/${RELEASE_TAG} for reproducible build."
+            git checkout --detach "refs/tags/${RELEASE_TAG}"
+          else
+            echo "Tag ${RELEASE_TAG} does not exist yet; will build and target HEAD $(git rev-parse HEAD)."
+          fi
 
       - name: Run repository hygiene & constitution pre-release gates
         run: |
@@ -56,7 +75,11 @@ jobs:
             exit 1
           fi
           KEYSTORE_FILE="${RUNNER_TEMP}/fdbase-release.keystore"
-          printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${KEYSTORE_FILE}"
+          printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
+          if [[ ! -s "${KEYSTORE_FILE}" ]]; then
+            echo "::error::Decoded release keystore file is empty."
+            exit 1
+          fi
           chmod 600 "${KEYSTORE_FILE}"
           echo "FDBASE_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
 
@@ -67,9 +90,10 @@ jobs:
           FDBASE_KEY_PASSWORD: ${{ secrets.FDBASE_KEY_PASSWORD }}
         run: >-
           ./gradlew :app:assemblePlayRelease :app:assembleFossRelease
+          -Pfdbase.requireReleaseSigning=true
           --build-cache --parallel --configuration-cache --stacktrace
 
-      - name: Verify 18 MiB APK budget & package release artifacts + SHA256SUMS.txt
+      - name: Verify APK signatures, 18 MiB budget & package release artifacts + SHA256SUMS.txt
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -78,13 +102,20 @@ jobs:
           DIST_DIR="${RUNNER_TEMP}/release-dist"
           mkdir -p "${DIST_DIR}"
 
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -type f -name 'apksigner' | sort -V | tail -n 1 || true)"
+          if [[ -z "${APKSIGNER}" || ! -x "${APKSIGNER}" ]]; then
+            echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+
           for flavor in play foss; do
             APK_DIR="app/build/outputs/apk/${flavor}/release"
-            APK_SRC="$(find "${APK_DIR}" -maxdepth 2 -type f -name '*.apk' | head -n 1 || true)"
+            APK_SRC="$(find "${APK_DIR}" -maxdepth 2 -type f -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1 || true)"
             if [[ -z "${APK_SRC}" || ! -f "${APK_SRC}" ]]; then
-              echo "::error::Missing ${flavor} release APK under ${APK_DIR}"
+              echo "::error::Missing signed ${flavor} release APK under ${APK_DIR}"
               exit 1
             fi
+            "${APKSIGNER}" verify --verbose "${APK_SRC}"
             ACTUAL_BYTES="$(wc -c < "${APK_SRC}" | tr -d '[:space:]')"
             echo "Release APK [${flavor}]: ${APK_SRC} (${ACTUAL_BYTES} bytes / budget ${MAX_BYTES} bytes)"
             if (( ACTUAL_BYTES > MAX_BYTES )); then
@@ -107,6 +138,7 @@ jobs:
         run: |
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/release-dist"
+          TARGET_COMMIT="$(git rev-parse HEAD)"
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" \
               "${DIST_DIR}/fdbase-android-${RELEASE_TAG}-play-release.apk" \
@@ -118,6 +150,7 @@ jobs:
               "${DIST_DIR}/fdbase-android-${RELEASE_TAG}-play-release.apk" \
               "${DIST_DIR}/fdbase-android-${RELEASE_TAG}-foss-release.apk" \
               "${DIST_DIR}/SHA256SUMS.txt" \
+              --target "${TARGET_COMMIT}" \
               --title "FDBase Android ${RELEASE_TAG}" \
               --generate-notes
           fi

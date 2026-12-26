@@ -224,4 +224,38 @@ class ToneComponentsRobolectricTest {
         val topOnlyFastPath = toneTopSquircleShape(ToneTokens.Radii.sm).createOutline(box, LayoutDirection.Ltr, density)
         assertTrue(topOnlyFastPath is Outline.Rounded)
     }
+
+    @Test
+    fun toneNavigationRailRendersVerticalDestinationsBadgesAndSelectedSemantics() {
+        var selectedIdx by mutableStateOf(0)
+        val items = listOf(
+            ToneBottomBarItem(id = "hub", label = "指挥中心"),
+            ToneBottomBarItem(id = "approvals", label = "审批", badgeCount = 3),
+            ToneBottomBarItem(id = "settings", label = "设置"),
+        )
+
+        composeRule.setContent {
+            ToneTheme(themeMode = ThemeMode.LIGHT, reducedMotion = true) {
+                ToneNavigationRail(
+                    items = items,
+                    selectedIndex = selectedIdx,
+                    onSelect = { selectedIdx = it },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("指挥中心")
+            .assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Selected, true))
+        composeRule.onNodeWithText("审批")
+            .assertIsDisplayed()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Selected, false))
+        composeRule.onNodeWithText("3").assertIsDisplayed()
+
+        composeRule.onNodeWithText("审批").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, selectedIdx)
+        composeRule.onNodeWithText("审批")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Selected, true))
+    }
 }

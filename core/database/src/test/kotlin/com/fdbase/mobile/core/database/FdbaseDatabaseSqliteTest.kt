@@ -271,8 +271,8 @@ class FdbaseDatabaseSqliteTest {
             ),
         )
         val afterUpsert = store.readMessages("srv-v1", "conv-1")
-        assertEquals(listOf("legacy-msg-1", "msg-2"), afterUpsert.map { it.id })
-        assertEquals(2L, afterUpsert[1].seq)
+        assertEquals(listOf("msg-2", "legacy-msg-1"), afterUpsert.map { it.id })
+        assertEquals(2L, afterUpsert[0].seq)
     }
 
     @Test
@@ -295,6 +295,43 @@ class FdbaseDatabaseSqliteTest {
         val ordered = store.readMessages("srv-ord", "conv-ord")
         assertEquals(listOf("1", "2", "9", "10"), ordered.map { it.id })
         assertEquals(listOf(1L, 2L, 9L, 10L), ordered.map { it.seq })
+    }
+
+    @Test
+    fun messageCacheAppendsZeroSeqMessagesAfterPositiveSeqMessagesByCachedAtOrder() = runBlocking(Dispatchers.IO) {
+        val db = FdbaseDatabase.create(context, dbName).also { openedDb = it }
+        var fakeNow = 10_000L
+        val store = RoomOfflineCacheStore.fromDatabase(db, clockEpochMs = { fakeNow })
+
+        store.cacheMessages(
+            serverId = "srv-seq0",
+            conversationId = "conv-seq0",
+            messages = listOf(
+                ChatMessage(id = "m1", conversationId = "conv-seq0", role = ChatMessageRole.USER, content = "first", seq = 1L),
+                ChatMessage(id = "m2", conversationId = "conv-seq0", role = ChatMessageRole.ASSISTANT, content = "second", seq = 2L),
+            ),
+        )
+
+        fakeNow = 11_000L
+        store.upsertMessages(
+            serverId = "srv-seq0",
+            conversationId = "conv-seq0",
+            messages = listOf(
+                ChatMessage(id = "local_a", conversationId = "conv-seq0", role = ChatMessageRole.USER, content = "unsequenced A", seq = 0L),
+            ),
+        )
+
+        fakeNow = 12_000L
+        store.upsertMessages(
+            serverId = "srv-seq0",
+            conversationId = "conv-seq0",
+            messages = listOf(
+                ChatMessage(id = "local_b", conversationId = "conv-seq0", role = ChatMessageRole.ASSISTANT, content = "unsequenced B", seq = null),
+            ),
+        )
+
+        val ordered = store.readMessages("srv-seq0", "conv-seq0")
+        assertEquals(listOf("m1", "m2", "local_a", "local_b"), ordered.map { it.id })
     }
 
     @Test

@@ -262,25 +262,44 @@ private class FakeBrandCacheDao : BrandCacheDao {
 }
 
 private class FakeOutboxMutationDao : OutboxMutationDao {
-    private val map = linkedMapOf<String, OutboxMutationEntity>()
+    private val state = MutableStateFlow<Map<String, OutboxMutationEntity>>(linkedMapOf())
+
     override suspend fun upsert(entity: OutboxMutationEntity) {
-        map[entity.idempotencyKey] = entity
+        val next = LinkedHashMap(state.value)
+        next[entity.idempotencyKey] = entity
+        state.value = next
     }
+    override suspend fun listAll(): List<OutboxMutationEntity> =
+        state.value.values.sortedBy { it.createdAtEpochMs }
     override suspend fun listByServer(serverId: String): List<OutboxMutationEntity> =
-        map.values.filter { it.serverId == serverId }.sortedBy { it.createdAtEpochMs }
-    override suspend fun findByKey(idempotencyKey: String): OutboxMutationEntity? = map[idempotencyKey]
+        state.value.values.filter { it.serverId == serverId }.sortedBy { it.createdAtEpochMs }
+    override fun observeByServer(serverId: String): Flow<List<OutboxMutationEntity>> =
+        state.map { map -> map.values.filter { it.serverId == serverId }.sortedBy { it.createdAtEpochMs } }
+    override suspend fun findByKey(idempotencyKey: String): OutboxMutationEntity? = state.value[idempotencyKey]
+    override suspend fun updatePayload(idempotencyKey: String, payloadJson: String) {
+        val current = state.value[idempotencyKey] ?: return
+        val next = LinkedHashMap(state.value)
+        next[idempotencyKey] = current.copy(payloadJson = payloadJson)
+        state.value = next
+    }
     override suspend fun recordFailure(idempotencyKey: String, lastError: String?) {
-        val current = map[idempotencyKey] ?: return
-        map[idempotencyKey] = current.copy(
+        val current = state.value[idempotencyKey] ?: return
+        val next = LinkedHashMap(state.value)
+        next[idempotencyKey] = current.copy(
             attemptCount = current.attemptCount + 1,
             lastError = lastError,
         )
+        state.value = next
     }
     override suspend fun deleteByKey(idempotencyKey: String) {
-        map.remove(idempotencyKey)
+        val next = LinkedHashMap(state.value)
+        next.remove(idempotencyKey)
+        state.value = next
     }
     override suspend fun deleteByServer(serverId: String) {
-        val keys = map.values.filter { it.serverId == serverId }.map { it.idempotencyKey }
-        for (k in keys) map.remove(k)
+        val next = LinkedHashMap(state.value)
+        val keys = next.values.filter { it.serverId == serverId }.map { it.idempotencyKey }
+        for (k in keys) next.remove(k)
+        state.value = next
     }
 }

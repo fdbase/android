@@ -136,11 +136,25 @@ interface FdbaseApiClient : CapabilitiesApi {
         request: SendMessageRequest,
     ): AppResult<SendMessageResult>
 
+    suspend fun sendMessage(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: SendMessageRequest,
+        idempotencyKey: String?,
+    ): AppResult<SendMessageResult> = sendMessage(endpoint, conversationId, request)
+
     suspend fun triggerConversationRun(
         endpoint: ServerEndpoint,
         conversationId: String,
         request: TriggerConversationRunRequest,
     ): AppResult<TriggerConversationRunResult>
+
+    suspend fun triggerConversationRun(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: TriggerConversationRunRequest,
+        idempotencyKey: String?,
+    ): AppResult<TriggerConversationRunResult> = triggerConversationRun(endpoint, conversationId, request)
 
     suspend fun stopConversation(
         endpoint: ServerEndpoint,

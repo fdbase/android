@@ -62,10 +62,16 @@ interface MessageCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(entities: List<MessageCacheEntity>)
 
-    @Query("SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId ORDER BY seq ASC, created_at ASC, id ASC")
+    @Query(
+        "SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId " +
+            "ORDER BY CASE WHEN seq > 0 THEN 0 ELSE 1 END ASC, seq ASC, cached_at_epoch_ms ASC, created_at ASC, id ASC",
+    )
     suspend fun listByConversation(serverId: String, conversationId: String): List<MessageCacheEntity>
 
-    @Query("SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId ORDER BY seq ASC, created_at ASC, id ASC")
+    @Query(
+        "SELECT * FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId " +
+            "ORDER BY CASE WHEN seq > 0 THEN 0 ELSE 1 END ASC, seq ASC, cached_at_epoch_ms ASC, created_at ASC, id ASC",
+    )
     fun observeByConversation(serverId: String, conversationId: String): Flow<List<MessageCacheEntity>>
 
     @Query("DELETE FROM message_cache WHERE server_id = :serverId AND conversation_id = :conversationId")
@@ -107,11 +113,20 @@ interface OutboxMutationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: OutboxMutationEntity)
 
+    @Query("SELECT * FROM outbox_mutations ORDER BY created_at_epoch_ms ASC")
+    suspend fun listAll(): List<OutboxMutationEntity>
+
     @Query("SELECT * FROM outbox_mutations WHERE server_id = :serverId ORDER BY created_at_epoch_ms ASC")
     suspend fun listByServer(serverId: String): List<OutboxMutationEntity>
 
+    @Query("SELECT * FROM outbox_mutations WHERE server_id = :serverId ORDER BY created_at_epoch_ms ASC")
+    fun observeByServer(serverId: String): Flow<List<OutboxMutationEntity>>
+
     @Query("SELECT * FROM outbox_mutations WHERE idempotency_key = :idempotencyKey LIMIT 1")
     suspend fun findByKey(idempotencyKey: String): OutboxMutationEntity?
+
+    @Query("UPDATE outbox_mutations SET payload_json = :payloadJson WHERE idempotency_key = :idempotencyKey")
+    suspend fun updatePayload(idempotencyKey: String, payloadJson: String)
 
     @Query(
         "UPDATE outbox_mutations SET attempt_count = attempt_count + 1, last_error = :lastError " +

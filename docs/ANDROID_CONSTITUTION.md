@@ -5,6 +5,7 @@
 > **关联真源（按需加载）**：
 > - 全仓总控与红线 → [AGENTS.md](../AGENTS.md)
 > - 共享架构与 FDBase L2 服务端契约 → [MOBILE_ARCHITECTURE.md](MOBILE_ARCHITECTURE.md)
+> - 重大架构决策记录（ADR-001..003）→ [DECISIONS.md](DECISIONS.md)
 > - Tone UI v1.3（`TN-BRAND-111`）移动端设计规范与 14+9 Tone IR → [TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md)
 > - iOS 兄弟纯原生仓库 → [`github.com/fdbase/ios`](https://github.com/fdbase/ios)
 > - 单源 Design Token 与黄金契约 → [tone-tokens.json](../contracts/tone-tokens.json)、[ToneTokens.kt](../contracts/generated/ToneTokens.kt)、[tone-ir-golden.json](../contracts/tone-ir-golden.json)、[upstream-lock.json](../contracts/upstream-lock.json)
@@ -116,45 +117,43 @@ spotless = "8.0.0"
 
 ---
 
-## 3. 多模块分层架构（AI-Native 零撞车 DAG）
+## 3. 多模块分层架构（AI-Native 零撞车 17-Module DAG）
 
-为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，本仓库根目录严格实行「1 个薄 App 壳 + 8 个核心基座 + 垂直 Feature + 性能测试模块」的分层拓扑。
+为了让多位工程师与多个 AI Agent 可以**并行开发不同 Feature 而零 Git 冲突、零循环依赖**，本仓库根目录严格实行 **17-module Gradle DAG**（「1 个薄 App 壳 + 9 个 `:core:*` 基座 + 7 个 `:feature:*` 垂直功能模块」）的分层拓扑。
 
-### 3.1 精确模块目录树
+### 3.1 精确模块目录树（当前 17 模块）
 
 ```text
 fdbase-android/
-├── app/                         # 极薄应用壳：FDBaseApplication、Single-Activity MainActivity、
-│                                # NavDisplay 顶层路由聚合、fdb:// Intent 入口、DI 根图
-├── core/
-│   ├── model/                   # [纯 Kotlin JVM，零 Android 依赖] 不可变领域模型、NavKey 契约、
+├── app/                         # 极薄应用壳：FDBaseApplication（Hilt + WorkManager Configuration）、
+│                                # MainActivity、Nav3 NavDisplay、SessionScopedViewModelStoreHost、
+│                                # >=600dp ToneNavigationRail 自适应、OutboxSyncWorker、宪法架构测试
+├── core/                        # 9 个核心基座模块
+│   ├── model/                   # [纯 Kotlin JVM，零 Android 依赖] 不可变领域模型、FdbRoute 契约、
 │   │                            # RFC 9457 ProblemError/ErrorCode、Capabilities、Tone IR AST
 │   ├── common/                  # HumanError（含 Huma 422 字段级翻译）、HumanFormat、
-│   │                            # i18n StringResource 映射、AppDispatchers、AppResult
-│   ├── tone/                    # Tone UI v1.3 原生 Compose 设计系统：引入生成的 ToneTokens.kt、
+│   │                            # AppDispatchers、AppResult、FdbLogger 脱敏日志
+│   ├── tone/                    # Tone UI v1.3 纯 Foundation Compose 设计系统：ToneTokens.kt、
 │   │                            # ToneTheme、ToneShapes(G²)、ToneTypography、ToneMotion、
-│   │                            # 基础原语（ToneButton/ToneCard/ToneSheet/ToneInput/ToneL2Disclosure）
+│   │                            # ToneMarkdownText（可选中复制+代码块复制）、ToneNavigationRail 与全部基础原语
 │   ├── toneir/                  # L1 Tone IR (tone.blocks/v1) 校验器 + 14 积木 + 9 图表原生渲染器
 │   │                            # + ui-manifest `platforms` 移动端降级适配器
 │   ├── security/                # Android Keystore + Tink Aead + DataStore 加密凭据仓、
-│   │                            # OIDC PKCE Custom Tabs 协调器、SPKI Pinning、BiometricPrompt、日志脱敏
-│   ├── network/                 # OpenAPI 3.1 强类型 DTO/API 客户端、OkHttp + Kotlinx Serialization、
-│   │                            # 生命周期感知 SSE 客户端（Last-Event-ID）、多服务器路由拦截器
-│   └── database/                # Room (KSP) + SQLite WAL 离线只读缓存（按 server_id 隔离）
-│                                # + Outbox 幂等写队列 + WorkManager 后台同步调度
-├── feature/
-│   ├── onboarding/              # 多服务器接入、/api/v1/capabilities 探活、fdb://pair 扫码/确认、OIDC 登录
-│   ├── hub/                     # AI 指挥中心会话列表、工作台入口、动态 ui-manifest 导航
-│   ├── chat/                    # 流式 SSE 对话、工具调用人话时间线（L0 摘要 / L2 轨迹）、附件发送
-│   ├── approvals/               # 审批待办队列、ApprovalActionCard、可选生物识别确认拍板
-│   ├── spaces/                  # 空间总览、L1 Tone IR 空间看板、模板视图浏览
-│   ├── kb/                      # 资料库文件树、文档解析内容与只读预览、全文检索
-│   ├── tables/                  # 多维表移动端卡片/网格视图、FilterBar、只读/轻量编辑
-│   ├── calendar/                # [可选插件消费] 经 ui-manifest + /api/v1/ext/routes/workspace-calendar/* 与 Tone IR 渲染日程与待办
-│   ├── ontology/                # 企业本体对象图谱浏览与 Action 触发卡片
-│   └── settings/                # 日常设置（服务器切换/外观皮肤/隐私锁）与可折叠 L2 工程诊断
-├── benchmark/                   # Macrobenchmark（冷启 TTID + 帧率回归）
-└── baselineprofile/             # Baseline Profile 生成模块（编译进 Release AAB/APK）
+│   │                            # OIDC PKCE Custom Tabs 协调器、SPKI Pinning、BiometricPrompt
+│   ├── network/                 # OpenAPI 3.1 强类型 DTO/API 客户端、OkHttp 5 + Kotlinx Serialization、
+│   │                            # 生命周期感知 SSE 客户端（Last-Event-ID）、多服务器路由与 401 单飞刷新
+│   ├── database/                # Room (KSP) + SQLite WAL 离线只读缓存（按 server_id 隔离）
+│   │                            # + OutboxSync 幂等写队列契约
+│   ├── diagnostics/             # 3B 默认关闭双通道诊断与崩溃捕获（FDBCrashHandler + 确定性脱敏）
+│   └── voicecapture/            # 1B Stage 3B 端侧语音采集引擎、PhoneCallStateObserver 与本地持久化
+└── feature/                     # 7 个垂直 Feature 模块（零互引）
+    ├── onboarding/              # 多服务器接入、/api/v1/capabilities 探活、fdb://pair 扫码/确认、OIDC PKCE
+    ├── hub/                     # AI 指挥中心会话列表、工作台入口、动态 ui-manifest 导航
+    ├── chat/                    # 流式 SSE 对话、ToneMarkdownText、离线乐观草稿入队、L0/L2 工具轨迹
+    ├── approvals/               # 审批待办队列、ApprovalActionCard、可选生物识别确认拍板
+    ├── spaces/                  # 空间总览、文件树预览、全局检索、L1 Tone IR 空间看板
+    ├── settings/                # 服务器切换、外观皮肤、隐私锁、3B 双通道诊断开关与 L2 工程诊断
+    └── voicecapture/            # 1B Stage 3B 语音录制 UI、workspace-meetings 代理与 VFS 二进制上传
 ```
 
 ### 3.2 严格单向依赖 DAG 铁律
@@ -465,10 +464,13 @@ FDBase 原生支持用户同时连接多个私有化/团队/个人服务端实�
      - 全部 GitHub Actions 必须锁定 **40 位完整 Commit SHA**（由 `scripts/check-android-repo.py` 强制校验）；
      - Workflow 默认声明最小权限 `permissions: { contents: read }` 与 `concurrency: { group: ..., cancel-in-progress: true }`；
      - 使用 `gradle/actions/setup-gradle` 开启只读/受控依赖缓存与校验。
-   - **标准 PR 门禁命令**（自 M0 脚手架落地起即在 `ubuntu-latest` 全绿运行）：
+   - **标准 5 项本地与 CI 门禁命令**（在 `ubuntu-latest` 与本机全绿运行）：
      ```bash
+     python3 scripts/generate-tone-tokens.py --check
+     python3 -m unittest scripts/test_generate_tone_tokens.py -v
      python3 scripts/check-android-repo.py
-     ./gradlew check :app:assembleDebug --stacktrace
+     python3 scripts/check-android-constitution.py
+     ./gradlew check :app:assembleDebug :app:assembleRelease --stacktrace
      ```
 2. **三轨分发与签名规范**：
    - **Google Play 轨道**：CI 构建 R8 Full Mode + Baseline Profile 签名 **AAB（Android App Bundle）**，按 Tag 自动推送至 Internal Testing → Production；

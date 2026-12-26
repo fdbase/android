@@ -474,6 +474,14 @@ class OkHttpFdbaseApiClient(
         endpoint: ServerEndpoint,
         conversationId: String,
         request: SendMessageRequest,
+    ): AppResult<SendMessageResult> =
+        sendMessage(endpoint, conversationId, request, idempotencyKey = null)
+
+    override suspend fun sendMessage(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: SendMessageRequest,
+        idempotencyKey: String?,
     ): AppResult<SendMessageResult> {
         val cleanId = try {
             sanitizePathSegment(conversationId, "conversation_id")
@@ -488,11 +496,15 @@ class OkHttpFdbaseApiClient(
             broadcastToChannel = request.broadcastToChannel,
             mentions = request.mentions.takeIf { it.isNotEmpty() },
         )
+        val headers = buildMap {
+            idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Idempotency-Key", it) }
+        }
         return executeAuthenticated(
             endpoint = endpoint,
             pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/$cleanId/messages"),
             method = "POST",
             bodyJson = json.encodeToString(HubChatPostMessagePayload.serializer(), wirePayload),
+            extraHeaders = headers,
             parser = { body, _ -> decodeSendMessageResult(body, cleanId) },
         )
     }
@@ -501,17 +513,29 @@ class OkHttpFdbaseApiClient(
         endpoint: ServerEndpoint,
         conversationId: String,
         request: TriggerConversationRunRequest,
+    ): AppResult<TriggerConversationRunResult> =
+        triggerConversationRun(endpoint, conversationId, request, idempotencyKey = null)
+
+    override suspend fun triggerConversationRun(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: TriggerConversationRunRequest,
+        idempotencyKey: String?,
     ): AppResult<TriggerConversationRunResult> {
         val cleanId = try {
             sanitizePathSegment(conversationId, "conversation_id")
         } catch (ex: IllegalArgumentException) {
             return validationFailure("Invalid conversation_id", ex.message)
         }
+        val headers = buildMap {
+            idempotencyKey?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Idempotency-Key", it) }
+        }
         return executeAuthenticated(
             endpoint = endpoint,
             pathSegments = resolveExtensionRouteSegments(HUB_CHAT_PLUGIN_SLUG, "conversations/$cleanId/trigger-run"),
             method = "POST",
             bodyJson = json.encodeToString(TriggerConversationRunRequest.serializer(), request),
+            extraHeaders = headers,
             parser = { body, _ -> decodeTriggerConversationRunResult(body, cleanId) },
         )
     }

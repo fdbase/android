@@ -8,6 +8,7 @@ import com.fdbase.mobile.core.model.ConversationSummary
 import com.fdbase.mobile.core.model.ServerProfile
 import com.fdbase.mobile.core.model.SpaceSummary
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 
 /**
@@ -34,6 +35,8 @@ interface OfflineCacheStore {
     // --- Server Profiles ---
     suspend fun upsertServerProfile(profile: ServerProfile)
     suspend fun listServerProfiles(): List<ServerProfile>
+    suspend fun readServerProfile(serverId: String): ServerProfile? =
+        listServerProfiles().firstOrNull { it.id == serverId }
     suspend fun getActiveServerProfile(): ServerProfile?
     suspend fun setActiveServer(serverId: String)
     suspend fun removeServerProfile(serverId: String)
@@ -84,6 +87,17 @@ interface OfflineCacheStore {
     // --- Guarded Outbox ---
     suspend fun enqueueOutboxMutation(mutation: OutboxMutation)
     suspend fun listPendingOutboxMutations(serverId: String): List<OutboxMutation>
+    fun observePendingOutboxMutations(serverId: String): Flow<List<OutboxMutation>> = emptyFlow()
+    suspend fun listAllPendingOutboxMutations(): List<OutboxMutation> =
+        listServerProfiles()
+            .flatMap { profile -> listPendingOutboxMutations(profile.id) }
+            .sortedBy { it.createdAtEpochMs }
+    suspend fun findOutboxMutation(idempotencyKey: String): OutboxMutation? =
+        listAllPendingOutboxMutations().firstOrNull { it.idempotencyKey == idempotencyKey }
+    suspend fun updateOutboxPayload(idempotencyKey: String, payloadJson: String) {
+        val existing = findOutboxMutation(idempotencyKey) ?: return
+        enqueueOutboxMutation(existing.copy(payloadJson = payloadJson))
+    }
     suspend fun recordOutboxFailure(idempotencyKey: String, lastError: String?)
     suspend fun removeOutboxMutation(idempotencyKey: String)
 }
@@ -130,6 +144,11 @@ class RoomOfflineCacheStore(
     override suspend fun listServerProfiles(): List<ServerProfile> =
         with(CacheEntityMappers) {
             serverProfileDao.listAll().map { it.toDomain() }
+        }
+
+    override suspend fun readServerProfile(serverId: String): ServerProfile? =
+        with(CacheEntityMappers) {
+            serverProfileDao.findById(requireServerId(serverId))?.toDomain()
         }
 
     override suspend fun getActiveServerProfile(): ServerProfile? =
@@ -323,19 +342,36 @@ class RoomOfflineCacheStore(
     }
 
     override suspend fun listPendingOutboxMutations(serverId: String): List<OutboxMutation> =
-        outboxMutationDao.listByServer(requireServerId(serverId)).mapNotNull { entity ->
-            val type = runCatching { OfflineOutboxGuard.requireAllowed(entity.mutationType) }.getOrNull()
-                ?: return@mapNotNull null
-            OutboxMutation(
-                idempotencyKey = entity.idempotencyKey,
-                serverId = entity.serverId,
-                mutationType = type,
-                payloadJson = entity.payloadJson,
-                createdAtEpochMs = entity.createdAtEpochMs,
-                attemptCount = entity.attemptCount,
-                lastError = entity.lastError,
-            )
+        outboxMutationDao.listByServer(requireServerId(serverId)).mapNotNull(::entityToOutboxMutation)
+
+    override fun observePendingOutboxMutations(serverId: String): Flow<List<OutboxMutation>> =
+        outboxMutationDao.observeByServer(requireServerId(serverId)).map { list ->
+            list.mapNotNull(::entityToOutboxMutation)
         }
+
+    override suspend fun listAllPendingOutboxMutations(): List<OutboxMutation> =
+        outboxMutationDao.listAll().mapNotNull(::entityToOutboxMutation)
+
+    override suspend fun findOutboxMutation(idempotencyKey: String): OutboxMutation? =
+        outboxMutationDao.findByKey(idempotencyKey.trim())?.let(::entityToOutboxMutation)
+
+    override suspend fun updateOutboxPayload(idempotencyKey: String, payloadJson: String) {
+        outboxMutationDao.updatePayload(idempotencyKey.trim(), payloadJson)
+    }
+
+    private fun entityToOutboxMutation(entity: OutboxMutationEntity): OutboxMutation? {
+        val type = runCatching { OfflineOutboxGuard.requireAllowed(entity.mutationType) }.getOrNull()
+            ?: return null
+        return OutboxMutation(
+            idempotencyKey = entity.idempotencyKey,
+            serverId = entity.serverId,
+            mutationType = type,
+            payloadJson = entity.payloadJson,
+            createdAtEpochMs = entity.createdAtEpochMs,
+            attemptCount = entity.attemptCount,
+            lastError = entity.lastError,
+        )
+    }
 
     override suspend fun recordOutboxFailure(idempotencyKey: String, lastError: String?) {
         outboxMutationDao.recordFailure(idempotencyKey, lastError)

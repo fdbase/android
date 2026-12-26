@@ -10,6 +10,13 @@ import com.fdbase.mobile.core.common.FdbLogger
 import com.fdbase.mobile.core.common.HumanError
 import com.fdbase.mobile.core.common.HumanErrorPresenter
 import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.database.OutboxChatDraftPayload
+import com.fdbase.mobile.core.database.OutboxErrorClassifier
+import com.fdbase.mobile.core.database.OutboxFailureDisposition
+import com.fdbase.mobile.core.database.OutboxMarkReadPayload
+import com.fdbase.mobile.core.database.OutboxMutation
+import com.fdbase.mobile.core.database.OutboxMutationType
+import com.fdbase.mobile.core.database.OutboxSyncScheduler
 import com.fdbase.mobile.core.model.ChatMessage
 import com.fdbase.mobile.core.model.ChatMessageRole
 import com.fdbase.mobile.core.model.ChatToolStep
@@ -40,6 +47,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -60,9 +68,11 @@ class ChatViewModel internal constructor(
     private val apiClient: FdbaseApiClient,
     private val eventStreamSource: ChatEventStreamSource,
     private val offlineCacheStore: OfflineCacheStore,
+    private val outboxSyncScheduler: OutboxSyncScheduler,
     private val initialTitle: String,
     private val json: Json,
     private val actionExecutor: ToneIrActionExecutor,
+    private val clockEpochMs: () -> Long = { System.currentTimeMillis() },
 ) : ViewModel() {
 
     @Inject
@@ -72,18 +82,20 @@ class ChatViewModel internal constructor(
         apiClient: FdbaseApiClient,
         sseClientProvider: FdbSseClientProvider,
         offlineCacheStore: OfflineCacheStore,
+        outboxSyncScheduler: OutboxSyncScheduler,
     ) : this(
-        savedStateHandle,
-        resolveEndpoint(savedStateHandle, activeServerProvider),
-        savedStateHandle.get<String>(KEY_CONVERSATION_ID).orEmpty(),
-        apiClient,
-        ChatEventStreamSource.from(
+        savedStateHandle = savedStateHandle,
+        endpoint = resolveEndpoint(savedStateHandle, activeServerProvider),
+        initialConversationId = savedStateHandle.get<String>(KEY_CONVERSATION_ID).orEmpty(),
+        apiClient = apiClient,
+        eventStreamSource = ChatEventStreamSource.from(
             sseClientProvider.sseClientFor(resolveEndpoint(savedStateHandle, activeServerProvider).baseUrl),
         ),
-        offlineCacheStore,
-        "对话",
-        FdbNetworkJson.instance,
-        ToneIrActionExecutor(apiClient, FdbNetworkJson.instance),
+        offlineCacheStore = offlineCacheStore,
+        outboxSyncScheduler = outboxSyncScheduler,
+        initialTitle = "对话",
+        json = FdbNetworkJson.instance,
+        actionExecutor = ToneIrActionExecutor(apiClient, FdbNetworkJson.instance),
     )
 
     constructor(
@@ -96,16 +108,20 @@ class ChatViewModel internal constructor(
         json: Json = FdbNetworkJson.instance,
         actionExecutor: ToneIrActionExecutor = ToneIrActionExecutor(apiClient, json),
         savedStateHandle: SavedStateHandle = SavedStateHandle(),
+        outboxSyncScheduler: OutboxSyncScheduler = OutboxSyncScheduler.NoOp,
+        clockEpochMs: () -> Long = { System.currentTimeMillis() },
     ) : this(
-        savedStateHandle,
-        endpoint,
-        conversationId,
-        apiClient,
-        eventStreamSource,
-        offlineCacheStore,
-        initialTitle,
-        json,
-        actionExecutor,
+        savedStateHandle = savedStateHandle,
+        endpoint = endpoint,
+        initialConversationId = conversationId,
+        apiClient = apiClient,
+        eventStreamSource = eventStreamSource,
+        offlineCacheStore = offlineCacheStore,
+        outboxSyncScheduler = outboxSyncScheduler,
+        initialTitle = initialTitle,
+        json = json,
+        actionExecutor = actionExecutor,
+        clockEpochMs = clockEpochMs,
     )
 
     private var conversationId: String = initialConversationId
@@ -122,8 +138,16 @@ class ChatViewModel internal constructor(
     val effects: Flow<ChatEffect> = _effects.receiveAsFlow()
 
     private var sseJob: Job? = null
+    private var cacheObserveJob: Job? = null
+    private var observedConversationId: String? = null
     private var lastSeq: Long? = null
     private var lastMarkedReadSeq: Long = 0L
+
+    init {
+        if (initialConversationId.isNotBlank()) {
+            startObservingConversationCache(initialConversationId)
+        }
+    }
 
     fun bindConversation(targetConversationId: String) {
         val clean = targetConversationId.trim()
@@ -145,6 +169,7 @@ class ChatViewModel internal constructor(
                 )
             }
         }
+        startObservingConversationCache(clean)
         loadMessages()
     }
 
@@ -162,6 +187,7 @@ class ChatViewModel internal constructor(
                     )
                 }
             }
+            startObservingConversationCache(conversationId)
             val cachedTitle = if (_uiState.value.title == "对话") {
                 offlineCacheStore.readConversations(endpoint.serverId)
                     .firstOrNull { it.id == conversationId }
@@ -183,14 +209,19 @@ class ChatViewModel internal constructor(
                     val messages = result.value
                     lastSeq = messages.mapNotNull { it.seq }.maxOrNull() ?: lastSeq
                     offlineCacheStore.cacheMessages(endpoint.serverId, conversationId, messages)
+                    val pendingDrafts = readPendingDraftItemsForConversation(conversationId)
+                    val combinedItems = mergeMessagesWithPendingDrafts(messages, pendingDrafts)
                     _uiState.update {
                         it.copy(
-                            messages = messages.map { msg -> ChatMessageUiItem(message = msg) }.toImmutableList(),
+                            messages = combinedItems.toImmutableList(),
                             isLoading = false,
                             isOffline = false,
                             isChatUnavailable = false,
                             error = null,
                         )
+                    }
+                    if (pendingDrafts.isNotEmpty()) {
+                        outboxSyncScheduler.scheduleReplay(endpoint.serverId)
                     }
                     markLatestReadIfNeeded(lastSeq)
                 }
@@ -214,12 +245,14 @@ class ChatViewModel internal constructor(
                         return@launch
                     }
                     val cached = offlineCacheStore.readMessages(endpoint.serverId, conversationId)
+                    val pendingDrafts = readPendingDraftItemsForConversation(conversationId)
+                    val combinedItems = mergeMessagesWithPendingDrafts(cached, pendingDrafts)
                     _uiState.update {
                         it.copy(
-                            messages = cached.map { msg -> ChatMessageUiItem(message = msg) }.toImmutableList(),
+                            messages = combinedItems.toImmutableList(),
                             isLoading = false,
                             isOffline = true,
-                            error = if (cached.isNotEmpty()) null else err,
+                            error = if (combinedItems.isNotEmpty()) null else err,
                         )
                     }
                 }
@@ -232,12 +265,17 @@ class ChatViewModel internal constructor(
     }
 
     fun sendMessage() {
-        val trimmed = _uiState.value.composerInput.trim()
-        if (trimmed.isEmpty() || _uiState.value.isSending || _uiState.value.sessionRevoked || _uiState.value.isChatUnavailable) {
+        val currentState = _uiState.value
+        val trimmed = currentState.composerInput.trim()
+        if (trimmed.isEmpty() || currentState.isSending || currentState.sessionRevoked || currentState.isChatUnavailable) {
+            return
+        }
+        if (currentState.isOffline && conversationId.isBlank()) {
             return
         }
 
-        val optimisticId = "local_user_${UUID.randomUUID()}"
+        val idempotencyKey = "chat_draft_${UUID.randomUUID()}"
+        val optimisticId = "outbox_$idempotencyKey"
         val optimisticMessage = ChatMessage(
             id = optimisticId,
             conversationId = conversationId,
@@ -256,7 +294,7 @@ class ChatViewModel internal constructor(
             }
 
             val request = SendMessageRequest(content = trimmed, contentMd = trimmed, message = trimmed)
-            when (val result = apiClient.sendMessage(endpoint, conversationId, request)) {
+            when (val result = apiClient.sendMessage(endpoint, conversationId, request, idempotencyKey = idempotencyKey)) {
                 is AppResult.Success -> {
                     val response = result.value
                     val serverUserMsg = response.userMessage
@@ -271,7 +309,11 @@ class ChatViewModel internal constructor(
                         val replaced = if (serverUserMsg != null) {
                             state.messages.map { item ->
                                 if (item.message.id == optimisticId) {
-                                    item.copy(message = serverUserMsg)
+                                    item.copy(
+                                        message = serverUserMsg,
+                                        isPendingOutbox = false,
+                                        outboxIdempotencyKey = null,
+                                    )
                                 } else {
                                     item
                                 }
@@ -283,15 +325,20 @@ class ChatViewModel internal constructor(
                             title = updatedTitle ?: state.title,
                             messages = replaced.toImmutableList(),
                             isSending = false,
+                            isOffline = false,
                             isStreaming = inlineRunId != null,
                             activeRunId = inlineRunId,
                         )
                     }
 
+                    if (serverUserMsg != null && conversationId.isNotBlank() && endpoint.serverId.isNotBlank()) {
+                        offlineCacheStore.upsertMessages(endpoint.serverId, conversationId, listOf(serverUserMsg))
+                    }
+
                     if (inlineRunId != null) {
                         startSseStream(runId = inlineRunId)
                     } else {
-                        triggerRunAfterMessage(prompt = trimmed)
+                        triggerRunAfterMessage(prompt = trimmed, idempotencyKey = "$idempotencyKey:run")
                     }
                 }
 
@@ -310,6 +357,13 @@ class ChatViewModel internal constructor(
                                 error = null,
                             )
                         }
+                    } else if (conversationId.isNotBlank() && OutboxErrorClassifier.isOfflineFallbackCandidate(err)) {
+                        enqueueOfflineChatDraft(
+                            idempotencyKey = idempotencyKey,
+                            optimisticMessage = optimisticMessage,
+                            content = trimmed,
+                            alreadyAppended = true,
+                        )
                     } else {
                         _uiState.update { state ->
                             state.copy(
@@ -325,12 +379,195 @@ class ChatViewModel internal constructor(
         }
     }
 
-    private suspend fun triggerRunAfterMessage(prompt: String) {
+    private suspend fun enqueueOfflineChatDraft(
+        idempotencyKey: String,
+        optimisticMessage: ChatMessage,
+        content: String,
+        alreadyAppended: Boolean,
+    ) {
+        val payloadJson = json.encodeToString(
+            OutboxChatDraftPayload.serializer(),
+            OutboxChatDraftPayload(
+                conversationId = conversationId,
+                content = content,
+                triggerRun = true,
+            ),
+        )
+        offlineCacheStore.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey = idempotencyKey,
+                serverId = endpoint.serverId,
+                mutationType = OutboxMutationType.SEND_CHAT_DRAFT,
+                payloadJson = payloadJson,
+                createdAtEpochMs = clockEpochMs(),
+            ),
+        )
+        val pendingItem = ChatMessageUiItem(
+            message = optimisticMessage,
+            isPendingOutbox = true,
+            outboxIdempotencyKey = idempotencyKey,
+        )
+        _uiState.update { state ->
+            val nextMessages = if (alreadyAppended) {
+                state.messages.map { item ->
+                    if (item.message.id == optimisticMessage.id) pendingItem else item
+                }
+            } else {
+                state.messages + pendingItem
+            }
+            state.copy(
+                composerInput = "",
+                isSending = false,
+                isOffline = true,
+                error = null,
+                messages = nextMessages.toImmutableList(),
+            )
+        }
+        outboxSyncScheduler.scheduleReplay(endpoint.serverId)
+    }
+
+    private data class PendingDraftEntry(
+        val uiItem: ChatMessageUiItem,
+        val deliveredUserMessageId: String?,
+    )
+
+    private fun startObservingConversationCache(targetConversationId: String) {
+        if (endpoint.serverId.isBlank() || targetConversationId.isBlank()) return
+        if (observedConversationId == targetConversationId && cacheObserveJob?.isActive == true) return
+        cacheObserveJob?.cancel()
+        observedConversationId = targetConversationId
+        var hasReceivedInitialSnapshot = false
+        var hadPendingDrafts = false
+        var lastCachedIds: Set<String> = emptySet()
+        cacheObserveJob = viewModelScope.launch {
+            combine(
+                offlineCacheStore.observeMessages(endpoint.serverId, targetConversationId),
+                offlineCacheStore.observePendingOutboxMutations(endpoint.serverId),
+            ) { cachedMessages, pendingMutations ->
+                cachedMessages to extractPendingDrafts(targetConversationId, pendingMutations)
+            }.collect { (cachedMessages, pendingDrafts) ->
+                if (targetConversationId != conversationId) return@collect
+                val cachedMaxSeq = cachedMessages.mapNotNull { it.seq }.maxOrNull()
+                if (cachedMaxSeq != null && (lastSeq == null || cachedMaxSeq > (lastSeq ?: Long.MIN_VALUE))) {
+                    lastSeq = cachedMaxSeq
+                }
+                val cachedIds = cachedMessages.mapTo(HashSet()) { it.id }
+                val hasNewCachedMessages = hasReceivedInitialSnapshot &&
+                    cachedIds.isNotEmpty() &&
+                    cachedIds != lastCachedIds
+                val outboxDrained = hadPendingDrafts && pendingDrafts.isEmpty()
+                hasReceivedInitialSnapshot = true
+                hadPendingDrafts = pendingDrafts.isNotEmpty()
+                lastCachedIds = cachedIds
+
+                _uiState.update { state ->
+                    if (state.conversationId != targetConversationId) return@update state
+                    val existingInlineToneIrById = state.messages
+                        .mapNotNull { item -> item.inlineToneIr?.let { item.message.id to it } }
+                        .toMap()
+                    val mergedFromCache = mergeMessagesWithPendingDrafts(cachedMessages, pendingDrafts)
+                        .map { item ->
+                            val preservedIr = existingInlineToneIrById[item.message.id]
+                            if (preservedIr != null && item.inlineToneIr == null) {
+                                item.copy(inlineToneIr = preservedIr)
+                            } else {
+                                item
+                            }
+                        }
+                    val mergedIds = mergedFromCache.mapTo(HashSet()) { it.message.id }
+                    val preservedEphemeral = if (state.isStreaming || state.isSending) {
+                        state.messages.filter { item ->
+                            item.message.id !in mergedIds && (
+                                item.message.isStreaming ||
+                                    (state.isSending && !item.isPendingOutbox && item.message.id.startsWith("outbox_"))
+                                )
+                        }
+                    } else {
+                        emptyList()
+                    }
+
+                    val nextMessages = if (
+                        mergedFromCache.isEmpty() &&
+                        pendingDrafts.isEmpty() &&
+                        !hasNewCachedMessages &&
+                        !outboxDrained &&
+                        state.messages.isNotEmpty()
+                    ) {
+                        state.messages
+                    } else {
+                        mergedFromCache + preservedEphemeral
+                    }
+
+                    val clearStaleOfflineBanner =
+                        state.isOffline && pendingDrafts.isEmpty() && (outboxDrained || hasNewCachedMessages)
+                    state.copy(
+                        messages = nextMessages.toImmutableList(),
+                        isOffline = if (clearStaleOfflineBanner) false else state.isOffline,
+                        error = if (clearStaleOfflineBanner) null else state.error,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun readPendingDraftItemsForConversation(convId: String): List<PendingDraftEntry> {
+        if (endpoint.serverId.isBlank() || convId.isBlank()) return emptyList()
+        return extractPendingDrafts(convId, offlineCacheStore.listPendingOutboxMutations(endpoint.serverId))
+    }
+
+    private fun extractPendingDrafts(
+        convId: String,
+        mutations: List<OutboxMutation>,
+    ): List<PendingDraftEntry> = mutations
+        .filter { it.mutationType == OutboxMutationType.SEND_CHAT_DRAFT }
+        .mapNotNull { mutation ->
+            val payload = runCatching {
+                json.decodeFromString(OutboxChatDraftPayload.serializer(), mutation.payloadJson)
+            }.getOrNull() ?: return@mapNotNull null
+            if (payload.conversationId != convId || payload.content.isBlank()) {
+                return@mapNotNull null
+            }
+            PendingDraftEntry(
+                uiItem = ChatMessageUiItem(
+                    message = ChatMessage(
+                        id = "outbox_${mutation.idempotencyKey}",
+                        conversationId = convId,
+                        role = ChatMessageRole.USER,
+                        content = payload.content,
+                    ),
+                    isPendingOutbox = true,
+                    outboxIdempotencyKey = mutation.idempotencyKey,
+                ),
+                deliveredUserMessageId = payload.deliveredUserMessageId?.takeIf { it.isNotBlank() },
+            )
+        }
+
+    private fun mergeMessagesWithPendingDrafts(
+        baseMessages: List<ChatMessage>,
+        pendingDrafts: List<PendingDraftEntry>,
+    ): List<ChatMessageUiItem> {
+        val baseItems = baseMessages.map { msg -> ChatMessageUiItem(message = msg) }
+        if (pendingDrafts.isEmpty()) return baseItems
+        val existingIds = baseItems.mapTo(HashSet()) { it.message.id }
+        val nonDuplicateDrafts = pendingDrafts
+            .filterNot { draft ->
+                draft.uiItem.message.id in existingIds ||
+                    (draft.deliveredUserMessageId != null && draft.deliveredUserMessageId in existingIds)
+            }
+            .map { it.uiItem }
+        return baseItems + nonDuplicateDrafts
+    }
+
+    private suspend fun triggerRunAfterMessage(
+        prompt: String,
+        idempotencyKey: String? = null,
+    ) {
         when (
             val triggerRes = apiClient.triggerConversationRun(
                 endpoint = endpoint,
                 conversationId = conversationId,
                 request = TriggerConversationRunRequest(prompt = prompt),
+                idempotencyKey = idempotencyKey,
             )
         ) {
             is AppResult.Success -> {
@@ -341,6 +578,7 @@ class ChatViewModel internal constructor(
                     (assistantMsg != null && !assistantMsg.isStreaming && assistantMsg.content.isNotBlank())
 
                 if (isCompleted) {
+                    val fallbackSeq = lastSeq?.takeIf { it > 0L }?.plus(1L) ?: 0L
                     val resolvedAssistant = assistantMsg?.copy(isStreaming = false)
                         ?: triggered.run?.output?.takeIf { it.isNotBlank() }?.let { out ->
                             ChatMessage(
@@ -348,11 +586,16 @@ class ChatViewModel internal constructor(
                                 conversationId = conversationId,
                                 role = ChatMessageRole.ASSISTANT,
                                 content = out,
+                                seq = fallbackSeq,
                                 runId = runId,
                                 isStreaming = false,
                             )
                         }
                     if (resolvedAssistant != null) {
+                        val resolvedSeq = resolvedAssistant.seq
+                        if (resolvedSeq != null && resolvedSeq > 0L && (lastSeq == null || resolvedSeq > (lastSeq ?: Long.MIN_VALUE))) {
+                            lastSeq = resolvedSeq
+                        }
                         _uiState.update { state ->
                             state.copy(
                                 messages = (state.messages + ChatMessageUiItem(resolvedAssistant)).toImmutableList(),
@@ -363,7 +606,7 @@ class ChatViewModel internal constructor(
                         offlineCacheStore.cacheMessages(
                             endpoint.serverId,
                             conversationId,
-                            _uiState.value.messages.map { it.message },
+                            _uiState.value.messages.filterNot { it.isPendingOutbox }.map { it.message },
                         )
                     }
                 } else {
@@ -450,6 +693,8 @@ class ChatViewModel internal constructor(
     }
 
     override fun onCleared() {
+        cacheObserveJob?.cancel()
+        cacheObserveJob = null
         disconnectStream()
         super.onCleared()
     }
@@ -552,7 +797,7 @@ class ChatViewModel internal constructor(
                         offlineCacheStore.cacheMessages(
                             endpoint.serverId,
                             conversationId,
-                            _uiState.value.messages.map { it.message },
+                            _uiState.value.messages.filterNot { it.isPendingOutbox }.map { it.message },
                         )
                         markLatestReadIfNeeded(lastSeq)
                     }
@@ -709,7 +954,7 @@ class ChatViewModel internal constructor(
                 offlineCacheStore.cacheMessages(
                     endpoint.serverId,
                     conversationId,
-                    _uiState.value.messages.map { it.message },
+                    _uiState.value.messages.filterNot { it.isPendingOutbox }.map { it.message },
                 )
                 markLatestReadIfNeeded(lastSeq)
             }
@@ -1008,7 +1253,11 @@ class ChatViewModel internal constructor(
                     _uiState.update { it.copy(isLoading = false, isChatUnavailable = true, error = null) }
                     return null
                 }
-                _uiState.update { it.copy(isLoading = false, error = err) }
+                val cachedConv = offlineCacheStore.readConversations(endpoint.serverId).firstOrNull()
+                if (cachedConv != null) {
+                    return cachedConv
+                }
+                _uiState.update { it.copy(isLoading = false, isOffline = true, error = err) }
                 return null
             }
         }
@@ -1032,9 +1281,34 @@ class ChatViewModel internal constructor(
     private suspend fun markLatestReadIfNeeded(seq: Long?) {
         val target = seq ?: return
         if (conversationId.isBlank() || target <= 0L || target <= lastMarkedReadSeq) return
-        when (apiClient.markConversationRead(endpoint, conversationId, target)) {
+        when (val res = apiClient.markConversationRead(endpoint, conversationId, target)) {
             is AppResult.Success -> lastMarkedReadSeq = target
-            is AppResult.Failure -> Unit
+            is AppResult.Failure -> {
+                val err = res.error
+                val shouldQueue = !isPluginUnavailableError(err) &&
+                    err.recoveryAction != ErrorRecoveryAction.SIGN_IN_AGAIN &&
+                    OutboxErrorClassifier.classifyReplayFailure(err) == OutboxFailureDisposition.RETRY
+                if (shouldQueue && endpoint.serverId.isNotBlank()) {
+                    val payloadJson = json.encodeToString(
+                        OutboxMarkReadPayload.serializer(),
+                        OutboxMarkReadPayload(
+                            conversationId = conversationId,
+                            lastReadSeq = target,
+                        ),
+                    )
+                    offlineCacheStore.enqueueOutboxMutation(
+                        OutboxMutation(
+                            idempotencyKey = "mark_read:${endpoint.serverId}:$conversationId",
+                            serverId = endpoint.serverId,
+                            mutationType = OutboxMutationType.MARK_READ,
+                            payloadJson = payloadJson,
+                            createdAtEpochMs = clockEpochMs(),
+                        ),
+                    )
+                    lastMarkedReadSeq = target
+                    outboxSyncScheduler.scheduleReplay(endpoint.serverId)
+                }
+            }
         }
     }
 

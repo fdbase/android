@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.input.ImeAction
@@ -43,6 +44,7 @@ import com.fdbase.mobile.core.tone.ToneEmptyState
 import com.fdbase.mobile.core.tone.ToneIconButton
 import com.fdbase.mobile.core.tone.ToneInlineBanner
 import com.fdbase.mobile.core.tone.ToneL2Disclosure
+import com.fdbase.mobile.core.tone.ToneMarkdownText
 import com.fdbase.mobile.core.tone.ToneSemanticTone
 import com.fdbase.mobile.core.tone.ToneSpinner
 import com.fdbase.mobile.core.tone.ToneSurface
@@ -189,7 +191,7 @@ fun ChatScreen(
         } else if (state.isOffline) {
             ToneInlineBanner(
                 title = "当前处于离线模式",
-                message = "可浏览已缓存的历史消息，恢复联网后可继续发送对话。",
+                message = "可浏览已缓存的历史消息；发送的新消息将暂存至待发队列，恢复联网后自动同步。",
                 tone = ToneSemanticTone.Neutral,
                 actionLabel = "重试",
                 onAction = onRetry,
@@ -260,10 +262,10 @@ fun ChatScreen(
             ToneTextField(
                 value = state.composerInput,
                 onValueChange = onComposerChanged,
-                placeholder = "输入消息…",
+                placeholder = if (state.isOffline) "离线输入消息，联网后自动发送…" else "输入消息…",
                 singleLine = false,
                 maxLines = 4,
-                enabled = !state.isOffline && !state.sessionRevoked && !state.isChatUnavailable,
+                enabled = (!state.isOffline || state.conversationId.isNotBlank()) && !state.sessionRevoked && !state.isChatUnavailable,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 onSubmit = {
                     if (state.canSend) onSendMessage()
@@ -306,6 +308,23 @@ private fun ChatMessageItemView(
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
+    val uriHandler = LocalUriHandler.current
+    val handleMarkdownLink: (String) -> Unit = remember(onOpenDeepLink, uriHandler) {
+        { url ->
+            val trimmed = url.trim()
+            if (trimmed.startsWith("fdb://", ignoreCase = true) ||
+                trimmed.startsWith("ontology://", ignoreCase = true) ||
+                trimmed.startsWith("action://", ignoreCase = true)
+            ) {
+                onOpenDeepLink(trimmed)
+            } else if (trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("mailto:", ignoreCase = true)
+            ) {
+                runCatching { uriHandler.openUri(trimmed) }
+            }
+        }
+    }
     val msg = item.message
     val isUser = msg.role == ChatMessageRole.USER
 
@@ -315,19 +334,33 @@ private fun ChatMessageItemView(
         verticalArrangement = Arrangement.spacedBy(spacing.space2),
     ) {
         if (isUser) {
-            ToneSurface(
-                color = colors.bgRecessed,
-                contentColor = colors.ink,
-                shape = ToneTheme.shapes.lg,
-                border = BorderStroke(1.dp, colors.border),
-                modifier = Modifier.fillMaxWidth(0.86f),
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(spacing.space1),
             ) {
-                ToneText(
-                    text = msg.content,
-                    color = colors.ink,
-                    style = ToneTheme.typography.base,
-                    modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space3),
-                )
+                ToneSurface(
+                    color = colors.bgRecessed,
+                    contentColor = colors.ink,
+                    shape = ToneTheme.shapes.lg,
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier.fillMaxWidth(0.86f),
+                ) {
+                    ToneMarkdownText(
+                        markdown = msg.content,
+                        color = colors.ink,
+                        baseStyle = ToneTheme.typography.base,
+                        onLinkClick = handleMarkdownLink,
+                        modifier = Modifier.padding(horizontal = spacing.space4, vertical = spacing.space3),
+                    )
+                }
+                if (item.isPendingOutbox) {
+                    ToneBadge(
+                        label = "待联网发送",
+                        tone = ToneSemanticTone.Neutral,
+                        modifier = Modifier.semantics { testTag = "chat_pending_outbox_badge" },
+                    )
+                }
             }
         } else {
             Column(
@@ -415,10 +448,11 @@ private fun ChatMessageItemView(
                             verticalArrangement = Arrangement.spacedBy(spacing.space2),
                         ) {
                             if (msg.content.isNotEmpty()) {
-                                ToneText(
-                                    text = msg.content,
+                                ToneMarkdownText(
+                                    markdown = msg.content,
                                     color = colors.ink,
-                                    style = ToneTheme.typography.base,
+                                    baseStyle = ToneTheme.typography.base,
+                                    onLinkClick = handleMarkdownLink,
                                 )
                             }
                             if (msg.isStreaming) {

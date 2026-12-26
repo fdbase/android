@@ -434,12 +434,28 @@ private class OriginRoutingFdbaseApiClient(
     ): AppResult<SendMessageResult> =
         clientFor(endpoint.baseUrl).sendMessage(endpoint, conversationId, request)
 
+    override suspend fun sendMessage(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: SendMessageRequest,
+        idempotencyKey: String?,
+    ): AppResult<SendMessageResult> =
+        clientFor(endpoint.baseUrl).sendMessage(endpoint, conversationId, request, idempotencyKey)
+
     override suspend fun triggerConversationRun(
         endpoint: ServerEndpoint,
         conversationId: String,
         request: TriggerConversationRunRequest,
     ): AppResult<TriggerConversationRunResult> =
         clientFor(endpoint.baseUrl).triggerConversationRun(endpoint, conversationId, request)
+
+    override suspend fun triggerConversationRun(
+        endpoint: ServerEndpoint,
+        conversationId: String,
+        request: TriggerConversationRunRequest,
+        idempotencyKey: String?,
+    ): AppResult<TriggerConversationRunResult> =
+        clientFor(endpoint.baseUrl).triggerConversationRun(endpoint, conversationId, request, idempotencyKey)
 
     override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> =
         clientFor(endpoint.baseUrl).stopConversation(endpoint, conversationId)

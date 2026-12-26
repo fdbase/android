@@ -7,7 +7,7 @@
 > - 共享移动契约 SSOT：`fdbase/fdbase:docs/contracts/mobile/`（经 [upstream-lock.json](../contracts/upstream-lock.json) 锁定 SHA 与 SHA-256）
 > - 架构总纲：`fdbase/fdbase:docs/ARCHITECTURE.md`、`docs/DECISIONS.md`、`docs/adr/ADR-0005-four-species-extensibility-and-repo-topology.md`
 > - 人机交互宪法：`fdbase/fdbase:docs/FRONTEND_DESIGN_PRINCIPLES.md`（v2.0）
-> - 视觉与交互设计真源：[TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md) · [tone-tokens.json](../contracts/tone-tokens.json) · [tone-ir-golden.json](../contracts/tone-ir-golden.json)
+> - 视觉与交互设计真源：[TONE_UI_MOBILE_SPEC.md](TONE_UI_MOBILE_SPEC.md) · [DECISIONS.md](DECISIONS.md) · [tone-tokens.json](../contracts/tone-tokens.json) · [tone-ir-golden.json](../contracts/tone-ir-golden.json)
 
 ---
 
@@ -31,19 +31,19 @@ FDBase 官方移动端采用 **Android（`github.com/fdbase/android`）与 iOS�
 
 ```text
 github.com/fdbase/android
-├── app/                                      # 薄 Android 应用壳与宪法架构测试
+├── app/                                      # 薄 Android 应用壳（Hilt KSP、Nav3、SessionScopedViewModelStoreHost、WorkManager Outbox、>=600dp ToneNavigationRail）与宪法测试
 ├── build-logic/                              # Gradle Convention Plugins
-├── core/                                     # 8 个核心模块（model/common/tone/toneir/security/network/database/diagnostics）
-├── feature/                                  # 6 个垂直 Feature（onboarding/hub/chat/approvals/spaces/settings）
-├── gradle/                                   # Gradle Wrapper + libs.versions.toml
+├── core/                                     # 9 个核心模块（model/common/tone/toneir/security/network/database/diagnostics/voicecapture）
+├── feature/                                  # 7 个垂直 Feature（onboarding/hub/chat/approvals/spaces/settings/voicecapture）
+├── gradle/                                   # Gradle Wrapper + libs.versions.toml（17-module Gradle DAG）
 ├── contracts/
 │   ├── tone-tokens.json                      # Tone UI v1.3 (TN-BRAND-111) SSOT -> ToneTokens.kt
 │   ├── tone-ir-golden.json                   # L1 Tone IR (14 blocks + 9 charts) + ui-manifest 黄金向量
 │   ├── diagnostics-redaction-golden.json     # ADR-0009 诊断脱敏黄金向量
 │   ├── upstream-lock.json                    # 锁定 fdbase/fdbase Commit SHA 与 SHA-256
 │   └── generated/ToneTokens.kt               # 确定性生成的 Compose Token 文件（禁止手改）
-├── docs/                                     # 架构总纲、Tone UI 移动规范、Android 原生宪法
-└── scripts/                                  # Kotlin Token Codegen、单测与仓内架构/契约锁 CI 门禁
+├── docs/                                     # 架构总纲、ADR（DECISIONS.md）、Tone UI 移动规范、Android 原生宪法
+└── scripts/                                  # Kotlin Token Codegen、单测、仓内契约锁门禁（check-android-repo.py）与静态宪法门禁（check-android-constitution.py）
 ```
 
 ---
@@ -184,7 +184,7 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
      - 全部 9 类安全负样本（XSS / 非 `fld_*` / 非法 `ontology://` / 非法 `action://` / 非法 `chart_type` / 非法 `paper_size`）100% 拒绝；
      - 全部 `ui-manifest` 移动端 `platforms` 降级用例行为完全一致。
 3. **Tone UI v1.3 Token Codegen & 静态设计门禁（`TONE-ANDROID-001..012`）**：
-   - 从 `contracts/tone-tokens.json` 生成 `contracts/generated/ToneTokens.kt` 并执行 `python3 scripts/generate-tone-tokens.py --check` 漂移检查（禁止手改生成文件）；
-   - 运行静态规则扫描（详见 [TONE_UI_MOBILE_SPEC.md §6](TONE_UI_MOBILE_SPEC.md)）：拦截硬编码颜色、`< 12sp` 字号、静息无限动画、非媒体玻璃效果、L0 黑话与原始报错直透。
+   - 从 `contracts/tone-tokens.json` 生成 `contracts/generated/ToneTokens.kt` 并执行 `python3 scripts/generate-tone-tokens.py --check` 与 `python3 -m unittest scripts/test_generate_tone_tokens.py -v` 漂移与单测检查（禁止手改生成文件）；
+   - 运行 `python3 scripts/check-android-constitution.py` 静态规则扫描（详见 [TONE_UI_MOBILE_SPEC.md §6](TONE_UI_MOBILE_SPEC.md)）：拦截硬编码颜色、Material 3 渗漏、`< 12sp` 字号、静息无限动画、跨 Feature 互引、L0 黑话与原始报错直透。
 4. **纯 `ubuntu-latest` Android 独立构建与分发**：
-   - Gradle 9 + OpenJDK 21 执行 `./gradlew check :app:assembleDebug`、Release R8 Full Mode + ShrinkResources → 签名 `.aab` / `.apk`（GitHub Releases + Google Play Internal）。
+   - Gradle 9 + OpenJDK 21 执行 `./gradlew check :app:assembleDebug :app:assembleRelease --stacktrace`（17-module DAG 全量 JVM/Robolectric/宪法单测 + Release R8 Full Mode + ShrinkResources），并覆盖纯原生 `ToneMarkdownText`、平板 `>= 600.dp` `ToneNavigationRail`、WorkManager Outbox、1B 语音 Stage 3B 闭环与 3B 双通道默认关闭诊断。

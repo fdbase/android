@@ -7,8 +7,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
@@ -70,6 +72,7 @@ import com.fdbase.mobile.core.tone.LocalToneContentColor
 import com.fdbase.mobile.core.tone.ToneBottomBar
 import com.fdbase.mobile.core.tone.ToneBottomBarItem
 import com.fdbase.mobile.core.tone.ToneBottomSheet
+import com.fdbase.mobile.core.tone.ToneNavigationRail
 import com.fdbase.mobile.core.tone.ToneBrandOverride
 import com.fdbase.mobile.core.tone.ToneButton
 import com.fdbase.mobile.core.tone.ToneButtonVariant
@@ -677,13 +680,8 @@ private fun AuthenticatedShell(
 
     val selectedBottomIndex = visibleTabs.indexOf(selectedTab).coerceAtLeast(0)
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ToneTheme.colors.bg),
-    ) {
-        Box(modifier = Modifier.weight(1f)) {
-            NavDisplay(
+    val navContent: @Composable () -> Unit = {
+        NavDisplay(
                 backStack = backStack,
                 onBack = popBack,
                 entryDecorators = listOf(
@@ -845,19 +843,54 @@ private fun AuthenticatedShell(
                         )
                     }
                 },
-            )
-        }
+        )
+    }
 
-        if (showBottomBar) {
-            ToneBottomBar(
-                items = bottomItems,
-                selectedIndex = selectedBottomIndex,
-                onSelect = { index ->
-                    visibleTabs.getOrNull(index)?.let { tab ->
-                        selectTopTab(backStack, tab)
-                    }
-                },
-            )
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ToneTheme.colors.bg),
+    ) {
+        val useNavigationRail = maxWidth >= 600.dp
+        if (useNavigationRail) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                if (showBottomBar) {
+                    ToneNavigationRail(
+                        items = bottomItems,
+                        selectedIndex = selectedBottomIndex,
+                        onSelect = { index ->
+                            visibleTabs.getOrNull(index)?.let { tab ->
+                                selectTopTab(backStack, tab)
+                            }
+                        },
+                        modifier = Modifier.semantics { testTag = "shell_navigation_rail" },
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    navContent()
+                }
+            }
+        } else {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.weight(1f)) {
+                    navContent()
+                }
+                if (showBottomBar) {
+                    ToneBottomBar(
+                        items = bottomItems,
+                        selectedIndex = selectedBottomIndex,
+                        onSelect = { index ->
+                            visibleTabs.getOrNull(index)?.let { tab ->
+                                selectTopTab(backStack, tab)
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 }

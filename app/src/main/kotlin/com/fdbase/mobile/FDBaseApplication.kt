@@ -1,9 +1,11 @@
 package com.fdbase.mobile
 
 import android.app.Application
+import androidx.hilt.work.HiltWorkerFactory
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.work.Configuration
 import com.fdbase.mobile.core.common.AppRuntimeConfig
 import com.fdbase.mobile.core.common.FdbLogLevel
 import com.fdbase.mobile.core.common.FdbLogger
@@ -14,7 +16,10 @@ import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
 
 @HiltAndroidApp
-class FDBaseApplication : Application() {
+class FDBaseApplication : Application(), Configuration.Provider {
+
+    @Inject
+    lateinit var workerFactory: HiltWorkerFactory
 
     @Inject
     lateinit var crashHandler: FDBCrashHandler
@@ -27,6 +32,11 @@ class FDBaseApplication : Application() {
 
     @Inject
     lateinit var runtimeConfig: AppRuntimeConfig
+
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder()
+            .setWorkerFactory(workerFactory)
+            .build()
 
     override fun onCreate() {
         super.onCreate()

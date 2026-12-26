@@ -9,6 +9,7 @@ import com.fdbase.mobile.core.common.DefaultAppDispatchers
 import com.fdbase.mobile.core.common.RingBufferLogSink
 import com.fdbase.mobile.core.database.FdbaseDatabase
 import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.database.OutboxSyncScheduler
 import com.fdbase.mobile.core.database.RoomOfflineCacheStore
 import com.fdbase.mobile.core.diagnostics.DiagnosticsClient
 import com.fdbase.mobile.core.diagnostics.DiagnosticsPreferences
@@ -79,6 +80,12 @@ object AppModule {
     fun provideOfflineCacheStore(
         @ApplicationContext context: Context,
     ): OfflineCacheStore = RoomOfflineCacheStore.fromDatabase(FdbaseDatabase.create(context))
+
+    @Provides
+    @Singleton
+    fun provideOutboxSyncScheduler(
+        @ApplicationContext context: Context,
+    ): OutboxSyncScheduler = com.fdbase.mobile.sync.WorkManagerOutboxSyncScheduler(context)
 
     @Provides
     @Singleton

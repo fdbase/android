@@ -107,6 +107,9 @@ interface OutboxMutationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: OutboxMutationEntity)
 
+    @Query("SELECT * FROM outbox_mutations ORDER BY created_at_epoch_ms ASC")
+    suspend fun listAll(): List<OutboxMutationEntity>
+
     @Query("SELECT * FROM outbox_mutations WHERE server_id = :serverId ORDER BY created_at_epoch_ms ASC")
     suspend fun listByServer(serverId: String): List<OutboxMutationEntity>
 

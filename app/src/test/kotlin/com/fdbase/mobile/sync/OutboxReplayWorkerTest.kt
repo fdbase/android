@@ -1,0 +1,468 @@
+package com.fdbase.mobile.sync
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.ListenableWorker
+import androidx.work.NetworkType
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
+import com.fdbase.mobile.FDBaseApplication
+import com.fdbase.mobile.core.common.AppResult
+import com.fdbase.mobile.core.common.DefaultAppDispatchers
+import com.fdbase.mobile.core.common.ErrorCause
+import com.fdbase.mobile.core.common.HumanErrorPresenter
+import com.fdbase.mobile.core.database.FdbaseDatabase
+import com.fdbase.mobile.core.database.OfflineCacheStore
+import com.fdbase.mobile.core.database.OutboxChatDraftPayload
+import com.fdbase.mobile.core.database.OutboxMarkReadPayload
+import com.fdbase.mobile.core.database.OutboxMutation
+import com.fdbase.mobile.core.database.OutboxMutationType
+import com.fdbase.mobile.core.database.RoomOfflineCacheStore
+import com.fdbase.mobile.core.model.ApprovalDecision
+import com.fdbase.mobile.core.model.ApprovalItem
+import com.fdbase.mobile.core.model.ApprovalTimelineEntry
+import com.fdbase.mobile.core.model.BrandConfig
+import com.fdbase.mobile.core.model.ChatMessage
+import com.fdbase.mobile.core.model.ChatMessageRole
+import com.fdbase.mobile.core.model.ConversationSummary
+import com.fdbase.mobile.core.model.DashboardOverview
+import com.fdbase.mobile.core.model.FileTreeNode
+import com.fdbase.mobile.core.model.OidcProvider
+import com.fdbase.mobile.core.model.PairCodePreview
+import com.fdbase.mobile.core.model.SearchHit
+import com.fdbase.mobile.core.model.ServerCapabilities
+import com.fdbase.mobile.core.model.ServerProfile
+import com.fdbase.mobile.core.model.ShellAuthMe
+import com.fdbase.mobile.core.model.ShellBootstrap
+import com.fdbase.mobile.core.model.SpaceSummary
+import com.fdbase.mobile.core.model.UiManifest
+import com.fdbase.mobile.core.network.ActiveAuthSession
+import com.fdbase.mobile.core.network.AgentRunSummary
+import com.fdbase.mobile.core.network.ApprovalCountSummary
+import com.fdbase.mobile.core.network.CachedResponse
+import com.fdbase.mobile.core.network.CancelAgentRunResult
+import com.fdbase.mobile.core.network.ConversationUnreadSummary
+import com.fdbase.mobile.core.network.CreateAgentRunRequest
+import com.fdbase.mobile.core.network.CreateConversationRequest
+import com.fdbase.mobile.core.network.DecideApprovalResponse
+import com.fdbase.mobile.core.network.DesktopExchangeRequest
+import com.fdbase.mobile.core.network.FdbNetworkJson
+import com.fdbase.mobile.core.network.FdbaseApiClient
+import com.fdbase.mobile.core.network.GetAgentRunResult
+import com.fdbase.mobile.core.network.HeadlessAgentRun
+import com.fdbase.mobile.core.network.LoginRequest
+import com.fdbase.mobile.core.network.LoginResponse
+import com.fdbase.mobile.core.network.MutableActiveServerSessionProvider
+import com.fdbase.mobile.core.network.MutableAppForegroundState
+import com.fdbase.mobile.core.network.PairCodeRedeemRequest
+import com.fdbase.mobile.core.network.PairCodeRedeemResponse
+import com.fdbase.mobile.core.network.SendMessageRequest
+import com.fdbase.mobile.core.network.SendMessageResult
+import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.network.ServerHealthResponse
+import com.fdbase.mobile.core.network.SpaceFileContent
+import com.fdbase.mobile.core.network.StartAgentRunResult
+import com.fdbase.mobile.core.network.TriggerConversationRunRequest
+import com.fdbase.mobile.core.network.TriggerConversationRunResult
+import com.fdbase.mobile.core.security.CredentialVault
+import com.fdbase.mobile.core.security.OidcPkceSession
+import com.fdbase.mobile.core.security.ServerCredentials
+import com.fdbase.mobile.di.FdbServerRegistry
+import kotlinx.coroutines.runBlocking
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.Headers.Companion.headersOf
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.util.UUID
+
+@RunWith(RobolectricTestRunner::class)
+class OutboxReplayWorkerTest {
+
+    private lateinit var context: Context
+    private lateinit var dbName: String
+    private var db: FdbaseDatabase? = null
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        dbName = "outbox_worker_test_${UUID.randomUUID()}.db"
+        val config = Configuration.Builder()
+            .setMinimumLoggingLevel(android.util.Log.DEBUG)
+            .setExecutor(SynchronousExecutor())
+            .build()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, config)
+    }
+
+    @After
+    fun tearDown() {
+        db?.close()
+        db = null
+        context.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun applicationImplementsWorkManagerConfigurationProviderAndSchedulerEnqueuesConnectedUniqueWork() = runBlocking {
+        assertTrue(Configuration.Provider::class.java.isAssignableFrom(FDBaseApplication::class.java))
+
+        val scheduler = WorkManagerOutboxSyncScheduler(context)
+        scheduler.scheduleReplay(serverId = "srv-alpha")
+
+        val infos = WorkManager.getInstance(context)
+            .getWorkInfosForUniqueWorkFlow(WorkManagerOutboxSyncScheduler.UNIQUE_WORK_NAME)
+            .let { flow ->
+                var captured: List<WorkInfo> = emptyList()
+                try {
+                    flow.collect { list ->
+                        captured = list
+                        throw kotlinx.coroutines.CancellationException("collected")
+                    }
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                }
+                captured
+            }
+        assertFalse(infos.isEmpty())
+        val info = infos.single()
+        assertEquals(NetworkType.CONNECTED, info.constraints.requiredNetworkType)
+        assertTrue(info.state == WorkInfo.State.ENQUEUED || info.state == WorkInfo.State.RUNNING)
+    }
+
+    @Test
+    fun outboxReplayWorkerReplaysChatDraftWithIdempotencyHeaderTriggerRunAndMarkReadAgainstLiveMockServer() = runBlocking {
+        val mockServer = MockWebServer()
+        mockServer.start()
+        try {
+            val database = FdbaseDatabase.create(context, dbName).also { db = it }
+            val store = RoomOfflineCacheStore.fromDatabase(database)
+            val baseUrl = mockServer.url("/").toString().trimEnd('/')
+
+            store.upsertServerProfile(
+                ServerProfile(
+                    id = "srv-live",
+                    name = "Live Workspace",
+                    baseUrl = baseUrl,
+                    isActive = true,
+                ),
+            )
+
+            // Queue 1: SEND_CHAT_DRAFT
+            store.enqueueOutboxMutation(
+                OutboxMutation(
+                    idempotencyKey = "idem-chat-001",
+                    serverId = "srv-live",
+                    mutationType = OutboxMutationType.SEND_CHAT_DRAFT,
+                    payloadJson = FdbNetworkJson.instance.encodeToString(
+                        OutboxChatDraftPayload.serializer(),
+                        OutboxChatDraftPayload(
+                            conversationId = "conv-99",
+                            content = "离线编写的周报总结",
+                            triggerRun = true,
+                        ),
+                    ),
+                    createdAtEpochMs = 1_000L,
+                ),
+            )
+            // Queue 2: MARK_READ
+            store.enqueueOutboxMutation(
+                OutboxMutation(
+                    idempotencyKey = "mark_read:srv-live:conv-99",
+                    serverId = "srv-live",
+                    mutationType = OutboxMutationType.MARK_READ,
+                    payloadJson = FdbNetworkJson.instance.encodeToString(
+                        OutboxMarkReadPayload.serializer(),
+                        OutboxMarkReadPayload(
+                            conversationId = "conv-99",
+                            lastReadSeq = 18L,
+                        ),
+                    ),
+                    createdAtEpochMs = 2_000L,
+                ),
+            )
+
+            // 1. POST /messages -> 200 OK (no inline run -> worker triggers /trigger-run)
+            mockServer.enqueue(
+                MockResponse(
+                    code = 200,
+                    headers = headersOf("Content-Type", "application/json"),
+                    body = """{"user_message":{"id":"msg_101","conversation_id":"conv-99","role":"user","content":"离线编写的周报总结","seq":19}}""",
+                ),
+            )
+            // 2. POST /trigger-run -> 200 OK
+            mockServer.enqueue(
+                MockResponse(
+                    code = 200,
+                    headers = headersOf("Content-Type", "application/json"),
+                    body = """{"run":{"id":"run_55","status":"completed","output":"已收到周报并归档。"}}""",
+                ),
+            )
+            // 3. POST /read -> 200 OK
+            mockServer.enqueue(
+                MockResponse(
+                    code = 200,
+                    headers = headersOf("Content-Type", "application/json"),
+                    body = """{"ok":true}""",
+                ),
+            )
+
+            val vault = InMemoryWorkerVault().apply {
+                saveCredentials("srv-live", ServerCredentials(bearerToken = "tok-worker-1"))
+            }
+            val registry = FdbServerRegistry(
+                appContext = context,
+                credentialVault = vault,
+                dispatchers = DefaultAppDispatchers(),
+                foregroundState = MutableAppForegroundState(initialForeground = false),
+                activeServerSessionProvider = MutableActiveServerSessionProvider(),
+            )
+
+            val worker = buildOutboxWorker(store, registry)
+            val result = worker.doWork()
+
+            assertEquals(ListenableWorker.Result.success(), result)
+            assertTrue(store.listAllPendingOutboxMutations().isEmpty())
+
+            val req1 = mockServer.takeRequest()
+            assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-99/messages", req1.target)
+            assertEquals("idem-chat-001", req1.headers["Idempotency-Key"])
+            assertEquals("Bearer tok-worker-1", req1.headers["Authorization"])
+
+            val req2 = mockServer.takeRequest()
+            assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-99/trigger-run", req2.target)
+            assertEquals("idem-chat-001:run", req2.headers["Idempotency-Key"])
+
+            val req3 = mockServer.takeRequest()
+            assertEquals("/api/v1/ext/routes/workspace-hub-chat/conversations/conv-99/read", req3.target)
+
+            // Verify delivered user + completed assistant reply were cached locally
+            val cachedMsgs = store.readMessages("srv-live", "conv-99")
+            assertEquals(2, cachedMsgs.size)
+            assertEquals("离线编写的周报总结", cachedMsgs[0].content)
+            assertEquals("已收到周报并归档。", cachedMsgs[1].content)
+        } finally {
+            mockServer.close()
+        }
+    }
+
+    @Test
+    fun permanent4xxDropsMutationWithoutInfiniteRetryWhile429And5xxRecordAttemptAndReturnRetry() = runBlocking {
+        val closedServer = MockWebServer()
+        closedServer.start()
+        val closedUrl = closedServer.url("/").toString().trimEnd('/')
+        closedServer.close()
+
+        val database = FdbaseDatabase.create(context, dbName).also { db = it }
+        val store = RoomOfflineCacheStore.fromDatabase(database)
+        store.upsertServerProfile(
+            ServerProfile(id = "srv-err", name = "Err Server", baseUrl = closedUrl, isActive = true),
+        )
+
+        // 1. Permanent 422 validation failure -> dropped immediately, returns Success (not Retry!)
+        store.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey = "idem-422",
+                serverId = "srv-err",
+                mutationType = OutboxMutationType.SEND_CHAT_DRAFT,
+                payloadJson = """{"conversation_id":"c1","content":"bad draft"}""",
+                createdAtEpochMs = 100L,
+            ),
+        )
+        val api422 = StubReplayApiClient(
+            sendOutcome = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(422))),
+        )
+        val outcome422 = OutboxMutationReplayer(store, api422).replayPending()
+        assertFalse(outcome422.shouldRetry)
+        assertEquals(1, outcome422.droppedPermanentCount)
+        assertTrue(store.listAllPendingOutboxMutations().isEmpty())
+
+        // 2. HTTP 429 rate limit + HTTP 503 server error -> retained, attempt_count incremented, shouldRetry = true
+        store.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey = "idem-429",
+                serverId = "srv-err",
+                mutationType = OutboxMutationType.MARK_READ,
+                payloadJson = """{"conversation_id":"c1","last_read_seq":7}""",
+                createdAtEpochMs = 200L,
+            ),
+        )
+        store.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey = "idem-503",
+                serverId = "srv-err",
+                mutationType = OutboxMutationType.SEND_CHAT_DRAFT,
+                payloadJson = """{"conversation_id":"c2","content":"retry me"}""",
+                createdAtEpochMs = 300L,
+            ),
+        )
+        val apiRetry = StubReplayApiClient(
+            sendOutcome = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(503))),
+            markReadOutcome = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(429))),
+        )
+        val outcomeRetry = OutboxMutationReplayer(store, apiRetry).replayPending()
+        assertTrue(outcomeRetry.shouldRetry)
+        assertEquals(2, outcomeRetry.retryableFailureCount)
+
+        val remaining = store.listAllPendingOutboxMutations()
+        assertEquals(2, remaining.size)
+        assertTrue(remaining.all { it.attemptCount == 1 })
+
+        // Verify actual Worker returns Result.retry() when network endpoint is unreachable
+        val workerRegistry = FdbServerRegistry(
+            appContext = context,
+            credentialVault = InMemoryWorkerVault(),
+            dispatchers = DefaultAppDispatchers(),
+            foregroundState = MutableAppForegroundState(initialForeground = false),
+            activeServerSessionProvider = MutableActiveServerSessionProvider(),
+        )
+        val retryResult = buildOutboxWorker(store, workerRegistry).doWork()
+        assertEquals(ListenableWorker.Result.retry(), retryResult)
+    }
+
+    private fun buildOutboxWorker(
+        store: OfflineCacheStore,
+        registry: FdbServerRegistry,
+    ): OutboxReplayWorker {
+        val factory = object : WorkerFactory() {
+            override fun createWorker(
+                appContext: Context,
+                workerClassName: String,
+                workerParameters: WorkerParameters,
+            ): ListenableWorker = OutboxReplayWorker(
+                appContext = appContext,
+                workerParams = workerParameters,
+                offlineCacheStore = store,
+                serverRegistry = registry,
+            )
+        }
+        return TestListenableWorkerBuilder<OutboxReplayWorker>(context)
+            .setWorkerFactory(factory)
+            .build()
+    }
+}
+
+private class InMemoryWorkerVault : CredentialVault {
+    private val creds = HashMap<String, ServerCredentials>()
+    private var oidc: OidcPkceSession? = null
+
+    override suspend fun saveCredentials(serverId: String, credentials: ServerCredentials) {
+        creds[serverId] = credentials
+    }
+    override suspend fun readCredentials(serverId: String): ServerCredentials? = creds[serverId]
+    override suspend fun saveBearerToken(serverId: String, token: String) {
+        val cur = creds[serverId] ?: ServerCredentials()
+        creds[serverId] = cur.copy(bearerToken = token)
+    }
+    override suspend fun readBearerToken(serverId: String): String? = creds[serverId]?.bearerToken
+    override suspend fun saveSessionCookie(serverId: String, cookie: String) {
+        val cur = creds[serverId] ?: ServerCredentials()
+        creds[serverId] = cur.copy(sessionCookie = cookie)
+    }
+    override suspend fun readSessionCookie(serverId: String): String? = creds[serverId]?.sessionCookie
+    override suspend fun saveSpkiPins(serverId: String, pins: Set<String>) {
+        val cur = creds[serverId] ?: ServerCredentials()
+        creds[serverId] = cur.copy(spkiPins = pins)
+    }
+    override suspend fun readSpkiPins(serverId: String): Set<String> = creds[serverId]?.spkiPins.orEmpty()
+    override suspend fun clearServer(serverId: String) {
+        creds.remove(serverId)
+    }
+    override suspend fun savePendingOidcSession(session: OidcPkceSession) {
+        oidc = session
+    }
+    override suspend fun readPendingOidcSession(): OidcPkceSession? = oidc
+    override suspend fun clearPendingOidcSession() {
+        oidc = null
+    }
+}
+
+private class StubReplayApiClient(
+    private val sendOutcome: AppResult<SendMessageResult> = AppResult.Success(
+        SendMessageResult(run = AgentRunSummary(id = "r1", status = "running")),
+    ),
+    private val triggerOutcome: AppResult<TriggerConversationRunResult> = AppResult.Success(
+        TriggerConversationRunResult(run = AgentRunSummary(id = "r1", status = "running")),
+    ),
+    private val markReadOutcome: AppResult<Boolean> = AppResult.Success(true),
+) : FdbaseApiClient {
+    override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
+    override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
+    override suspend fun fetchCapabilitiesWithEtag(baseUrl: String, ifNoneMatch: String?): AppResult<CachedResponse<ServerCapabilities>> =
+        AppResult.Success(CachedResponse(ServerCapabilities(), null, false))
+    override suspend fun fetchShellBootstrap(endpoint: ServerEndpoint, ifNoneMatch: String?): AppResult<CachedResponse<ShellBootstrap>> =
+        AppResult.Success(CachedResponse(ShellBootstrap(), null, false))
+    override suspend fun fetchBrand(endpoint: ServerEndpoint): AppResult<BrandConfig> = AppResult.Success(BrandConfig())
+    override suspend fun login(endpoint: ServerEndpoint, request: LoginRequest): AppResult<LoginResponse> = AppResult.Success(LoginResponse())
+    override suspend fun fetchAuthMe(endpoint: ServerEndpoint): AppResult<ShellAuthMe> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun listAuthSessions(endpoint: ServerEndpoint): AppResult<List<ActiveAuthSession>> = AppResult.Success(emptyList())
+    override suspend fun revokeAuthSession(endpoint: ServerEndpoint, sessionId: String): AppResult<Boolean> = AppResult.Success(true)
+    override suspend fun logout(endpoint: ServerEndpoint): AppResult<Boolean> = AppResult.Success(true)
+    override suspend fun previewPairCode(baseUrl: String, code: String): AppResult<PairCodePreview> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun redeemPairCode(baseUrl: String, request: PairCodeRedeemRequest): AppResult<PairCodeRedeemResponse> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun listOidcProviders(baseUrl: String): AppResult<List<OidcProvider>> = AppResult.Success(emptyList())
+    override suspend fun exchangeDesktopOidcCode(baseUrl: String, request: DesktopExchangeRequest): AppResult<LoginResponse> =
+        AppResult.Success(LoginResponse())
+    override suspend fun listSpaces(endpoint: ServerEndpoint): AppResult<List<SpaceSummary>> = AppResult.Success(emptyList())
+    override suspend fun fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?): AppResult<List<FileTreeNode>> =
+        AppResult.Success(emptyList())
+    override suspend fun fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String): AppResult<SpaceFileContent> =
+        AppResult.Success(SpaceFileContent())
+    override suspend fun search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?): AppResult<List<SearchHit>> =
+        AppResult.Success(emptyList())
+    override suspend fun listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ConversationSummary>> =
+        AppResult.Success(emptyList())
+    override suspend fun createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest): AppResult<ConversationSummary> =
+        AppResult.Success(ConversationSummary(id = "c1", title = "Chat"))
+    override suspend fun fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?): AppResult<ConversationUnreadSummary> =
+        AppResult.Success(ConversationUnreadSummary())
+    override suspend fun listMessages(endpoint: ServerEndpoint, conversationId: String, afterSeq: Long?, limit: Int?): AppResult<List<ChatMessage>> =
+        AppResult.Success(emptyList())
+    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest): AppResult<SendMessageResult> =
+        sendOutcome
+    override suspend fun sendMessage(endpoint: ServerEndpoint, conversationId: String, request: SendMessageRequest, idempotencyKey: String?): AppResult<SendMessageResult> =
+        sendOutcome
+    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest): AppResult<TriggerConversationRunResult> =
+        triggerOutcome
+    override suspend fun triggerConversationRun(endpoint: ServerEndpoint, conversationId: String, request: TriggerConversationRunRequest, idempotencyKey: String?): AppResult<TriggerConversationRunResult> =
+        triggerOutcome
+    override suspend fun stopConversation(endpoint: ServerEndpoint, conversationId: String): AppResult<Boolean> =
+        AppResult.Success(true)
+    override suspend fun markConversationRead(endpoint: ServerEndpoint, conversationId: String, lastReadSeq: Long): AppResult<Boolean> =
+        markReadOutcome
+    override suspend fun createAgentRun(endpoint: ServerEndpoint, request: CreateAgentRunRequest): AppResult<StartAgentRunResult> =
+        AppResult.Success(StartAgentRunResult(run = HeadlessAgentRun(id = "r1", status = "queued")))
+    override suspend fun listAgentRuns(endpoint: ServerEndpoint, spaceSlug: String?, conversationId: String?, status: String?, limit: Int?, offset: Int?): AppResult<List<HeadlessAgentRun>> =
+        AppResult.Success(emptyList())
+    override suspend fun getAgentRun(endpoint: ServerEndpoint, runId: String): AppResult<GetAgentRunResult> =
+        AppResult.Success(GetAgentRunResult(run = HeadlessAgentRun(id = runId, status = "completed")))
+    override suspend fun cancelAgentRun(endpoint: ServerEndpoint, runId: String, reason: String?): AppResult<CancelAgentRunResult> =
+        AppResult.Success(CancelAgentRunResult(canceled = true))
+    override suspend fun listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ApprovalItem>> =
+        AppResult.Success(emptyList())
+    override suspend fun fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?): AppResult<ApprovalCountSummary> =
+        AppResult.Success(ApprovalCountSummary())
+    override suspend fun fetchApproval(endpoint: ServerEndpoint, approvalId: String): AppResult<ApprovalItem> =
+        AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+    override suspend fun fetchApprovalTimeline(endpoint: ServerEndpoint, approvalId: String): AppResult<List<ApprovalTimelineEntry>> =
+        AppResult.Success(emptyList())
+    override suspend fun decideApproval(endpoint: ServerEndpoint, approvalId: String, decision: ApprovalDecision, idempotencyKey: String): AppResult<DecideApprovalResponse> =
+        AppResult.Success(DecideApprovalResponse())
+    override suspend fun fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?): AppResult<DashboardOverview> =
+        AppResult.Success(DashboardOverview())
+    override suspend fun fetchUiManifest(endpoint: ServerEndpoint): AppResult<UiManifest> = AppResult.Success(UiManifest())
+    override suspend fun invokeExtensionRoute(endpoint: ServerEndpoint, slug: String, path: String, method: String, queryParams: Map<String, String>, bodyJson: String?, idempotencyKey: String?, extraHeaders: Map<String, String>): AppResult<String> =
+        AppResult.Success("{}")
+}

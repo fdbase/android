@@ -9,10 +9,10 @@ Sibling native mobile client: **[`fdbase/ios`](https://github.com/fdbase/ios)** 
 ```text
 +--------------------------------------------------+
 |         Pure Native Android (fdbase/android)     |
-|  - Kotlin 2 + Jetpack Compose (JDK 21 / API 36)  |
-|  - ToneTheme (zero Material 3 color bleed)       |
+|  - Kotlin 2 + Jetpack Compose + Hilt KSP + Nav 3 |
+|  - ToneTheme + ToneMarkdown + ToneNavigationRail |
 |  - Android Keystore + Google Tink + Custom Tabs  |
-|  - Room SQLite WAL cache + Outbox + OkHttp SSE   |
+|  - Room WAL + WorkManager Outbox + OkHttp SSE    |
 +------------------------+-------------------------+
                          |
          contracts/ (pinned to fdbase/fdbase)
@@ -38,18 +38,19 @@ Sibling native mobile client: **[`fdbase/ios`](https://github.com/fdbase/ios)** 
 | Document | Purpose |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Concise AI-Native execution constitution & hard redlines |
-| [docs/ANDROID_CONSTITUTION.md](docs/ANDROID_CONSTITUTION.md) | Pure native Android engineering constitution (Kotlin 2, Compose, Gradle DAG, `TONE-ANDROID-001..012`) |
+| [docs/ANDROID_CONSTITUTION.md](docs/ANDROID_CONSTITUTION.md) | Pure native Android engineering constitution (Kotlin 2, Compose, 17-module Gradle DAG, `TONE-ANDROID-001..012`) |
 | [docs/MOBILE_ARCHITECTURE.md](docs/MOBILE_ARCHITECTURE.md) | Standalone Android architecture, FDBase L2 OpenAPI/SSE contract inventory, security & upstream parity model |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Architecture Decision Records (1B Voice Stage 3B, 2B Hilt KSP + Nav3 Session Isolation, 3B Dual-Route Diagnostics) |
 | [docs/TONE_UI_MOBILE_SPEC.md](docs/TONE_UI_MOBILE_SPEC.md) | Tone UI v1.3 (`TN-BRAND-111`) native Compose token mapping, 14+9 Tone IR spec & static rules |
 
 ## Repository Layout
 
 ```text
 .
-├── app/                                 # Thin Android application shell & architecture/constitution tests
+├── app/                                 # Thin Android shell (Hilt KSP, Nav3, SessionScopedViewModelStoreHost, WorkManager Outbox, >=600dp ToneNavigationRail)
 ├── build-logic/                         # Gradle Convention Plugins (fdbase.android.*, fdbase.kotlin.jvm)
-├── core/                                # 8 core modules: model, common, tone, toneir, security, network, database, diagnostics
-├── feature/                             # 6 vertical features: onboarding, hub, chat, approvals, spaces, settings
+├── core/                                # 9 core modules: model, common, tone, toneir, security, network, database, diagnostics, voicecapture
+├── feature/                             # 7 vertical features: onboarding, hub, chat, approvals, spaces, settings, voicecapture
 ├── gradle/                              # Gradle wrapper & libs.versions.toml version catalog
 ├── contracts/
 │   ├── tone-tokens.json                 # Tone UI v1.3 semantic token SSOT (synced from fdbase/fdbase)
@@ -57,11 +58,12 @@ Sibling native mobile client: **[`fdbase/ios`](https://github.com/fdbase/ios)** 
 │   ├── diagnostics-redaction-golden.json # ADR-0009 deterministic crash/feedback redaction vectors
 │   ├── upstream-lock.json               # Pins fdbase/fdbase commit SHA & SHA-256 checksums
 │   └── generated/ToneTokens.kt          # Deterministically generated Kotlin Compose tokens
-├── docs/                                # Android constitution, architecture & Tone UI specification
+├── docs/                                # Android constitution, architecture, ADRs (DECISIONS.md) & Tone UI specification
 ├── scripts/
 │   ├── generate-tone-tokens.py          # Stdlib-only Kotlin token generator (--check supported)
 │   ├── test_generate_tone_tokens.py     # Unit tests for deterministic token generation
-│   └── check-android-repo.py            # Repo hygiene, links, contract lock, token drift & SHA-pinned CI gate
+│   ├── check-android-repo.py            # Repo hygiene, links, contract lock, token drift & SHA-pinned CI gate
+│   └── check-android-constitution.py    # Static HCI v2.0 & TONE-ANDROID-001..012 constitution gate
 ├── settings.gradle.kts                  # Root Gradle project (fdbase-android)
 ├── build.gradle.kts
 ├── gradle.properties
@@ -83,8 +85,11 @@ python3 -m unittest scripts/test_generate_tone_tokens.py -v
 # Run full repository hygiene, Markdown link, contract lock, token drift & CI checks
 python3 scripts/check-android-repo.py
 
-# Run all Android JVM/constitution tests & assemble Debug APK
-./gradlew check :app:assembleDebug --stacktrace
+# Run static HCI v2.0 & TONE-ANDROID-001..012 constitution gate
+python3 scripts/check-android-constitution.py
+
+# Run all Android JVM/Robolectric/constitution tests & assemble Debug + Release APKs
+./gradlew check :app:assembleDebug :app:assembleRelease --stacktrace
 ```
 
 ## FDBase Open-Source Ecosystem

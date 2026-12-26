@@ -266,6 +266,8 @@ private class FakeOutboxMutationDao : OutboxMutationDao {
     override suspend fun upsert(entity: OutboxMutationEntity) {
         map[entity.idempotencyKey] = entity
     }
+    override suspend fun listAll(): List<OutboxMutationEntity> =
+        map.values.sortedBy { it.createdAtEpochMs }
     override suspend fun listByServer(serverId: String): List<OutboxMutationEntity> =
         map.values.filter { it.serverId == serverId }.sortedBy { it.createdAtEpochMs }
     override suspend fun findByKey(idempotencyKey: String): OutboxMutationEntity? = map[idempotencyKey]

@@ -41,6 +41,8 @@ fun interface ChatEventStreamSource {
 data class ChatMessageUiItem(
     val message: ChatMessage,
     val inlineToneIr: ToneIrDocument? = null,
+    val isPendingOutbox: Boolean = false,
+    val outboxIdempotencyKey: String? = null,
 ) {
     val l0ToolSummary: String?
         get() = summarizeToolStepsL0(message.toolSteps)
@@ -74,7 +76,11 @@ data class ChatUiState(
     val error: HumanError? = null,
 ) {
     val canSend: Boolean
-        get() = composerInput.isNotBlank() && !isSending && !isOffline && !sessionRevoked && !isChatUnavailable
+        get() = composerInput.isNotBlank() &&
+            !isSending &&
+            !sessionRevoked &&
+            !isChatUnavailable &&
+            (!isOffline || conversationId.isNotBlank())
 }
 
 sealed interface ChatEffect {

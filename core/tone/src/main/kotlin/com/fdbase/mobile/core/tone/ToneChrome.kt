@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -46,6 +47,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.fdbase.mobile.core.tone.tokens.ToneTokens
@@ -210,6 +212,99 @@ fun ToneBottomBar(
                 }
             }
         }
+    }
+}
+
+/**
+ * Pure Foundation vertical navigation rail for tablet & foldable viewports (`>= 600.dp`).
+ *
+ * Provides vertical destinations, unread count badges, `>= 48.dp` minimum touch targets,
+ * and accessibility `selected` semantics aligned with [ToneBottomBar].
+ */
+@Composable
+fun ToneNavigationRail(
+    items: List<ToneBottomBarItem>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+
+    Row(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(colors.bgSidebar),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(80.dp)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = spacing.space2, vertical = spacing.space3),
+            verticalArrangement = Arrangement.spacedBy(spacing.space2),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            items.forEachIndexed { index, item ->
+                val isSelected = index == selectedIndex
+                val interactionSource = remember(item.id) { MutableInteractionSource() }
+                val tint = if (isSelected) colors.ink else colors.inkMuted
+                val itemBg = if (isSelected) colors.bgSelected else colors.bgSidebar
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(
+                            minWidth = spacing.minTouchTarget,
+                            minHeight = spacing.minTouchTarget,
+                        )
+                        .clip(ToneTheme.shapes.md)
+                        .background(itemBg, ToneTheme.shapes.md)
+                        .semantics(mergeDescendants = true) {
+                            selected = isSelected
+                        }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = TonePressIndication,
+                            role = Role.Tab,
+                            onClick = { onSelect(index) },
+                        )
+                        .padding(horizontal = spacing.space1, vertical = spacing.space2),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CompositionLocalProvider(LocalToneContentColor provides tint) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(spacing.space1),
+                        ) {
+                            if (item.icon != null) {
+                                item.icon.invoke(isSelected)
+                            }
+                            ToneText(
+                                text = item.label,
+                                color = tint,
+                                style = ToneTheme.typography.xs,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (item.badgeCount > 0) {
+                                ToneBadge(
+                                    label = item.badgeCount.toString(),
+                                    tone = ToneSemanticTone.Neutral,
+                                    tabular = true,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(1.dp)
+                .background(colors.border),
+        )
     }
 }
 

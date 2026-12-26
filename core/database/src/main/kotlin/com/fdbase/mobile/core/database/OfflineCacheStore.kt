@@ -84,6 +84,10 @@ interface OfflineCacheStore {
     // --- Guarded Outbox ---
     suspend fun enqueueOutboxMutation(mutation: OutboxMutation)
     suspend fun listPendingOutboxMutations(serverId: String): List<OutboxMutation>
+    suspend fun listAllPendingOutboxMutations(): List<OutboxMutation> =
+        listServerProfiles()
+            .flatMap { profile -> listPendingOutboxMutations(profile.id) }
+            .sortedBy { it.createdAtEpochMs }
     suspend fun recordOutboxFailure(idempotencyKey: String, lastError: String?)
     suspend fun removeOutboxMutation(idempotencyKey: String)
 }
@@ -323,19 +327,24 @@ class RoomOfflineCacheStore(
     }
 
     override suspend fun listPendingOutboxMutations(serverId: String): List<OutboxMutation> =
-        outboxMutationDao.listByServer(requireServerId(serverId)).mapNotNull { entity ->
-            val type = runCatching { OfflineOutboxGuard.requireAllowed(entity.mutationType) }.getOrNull()
-                ?: return@mapNotNull null
-            OutboxMutation(
-                idempotencyKey = entity.idempotencyKey,
-                serverId = entity.serverId,
-                mutationType = type,
-                payloadJson = entity.payloadJson,
-                createdAtEpochMs = entity.createdAtEpochMs,
-                attemptCount = entity.attemptCount,
-                lastError = entity.lastError,
-            )
-        }
+        outboxMutationDao.listByServer(requireServerId(serverId)).mapNotNull(::entityToOutboxMutation)
+
+    override suspend fun listAllPendingOutboxMutations(): List<OutboxMutation> =
+        outboxMutationDao.listAll().mapNotNull(::entityToOutboxMutation)
+
+    private fun entityToOutboxMutation(entity: OutboxMutationEntity): OutboxMutation? {
+        val type = runCatching { OfflineOutboxGuard.requireAllowed(entity.mutationType) }.getOrNull()
+            ?: return null
+        return OutboxMutation(
+            idempotencyKey = entity.idempotencyKey,
+            serverId = entity.serverId,
+            mutationType = type,
+            payloadJson = entity.payloadJson,
+            createdAtEpochMs = entity.createdAtEpochMs,
+            attemptCount = entity.attemptCount,
+            lastError = entity.lastError,
+        )
+    }
 
     override suspend fun recordOutboxFailure(idempotencyKey: String, lastError: String?) {
         outboxMutationDao.recordFailure(idempotencyKey, lastError)

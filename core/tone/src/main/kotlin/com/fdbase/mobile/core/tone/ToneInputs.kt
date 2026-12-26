@@ -1,16 +1,22 @@
 package com.fdbase.mobile.core.tone
 
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -28,6 +34,10 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
@@ -39,6 +49,7 @@ import androidx.compose.ui.unit.dp
  * - Input text strictly `>= 16.sp` ([ToneTypography.input])
  * - Solid `bgInput` fill and `borderControl` (`>= 3:1` WCAG 1.4.11)
  * - Minimum `48.dp` touch target height
+ * - Accessibility `label` and `errorText` semantics wired directly to the editable node
  * - **IME composition-safe submit**: never fires [onSubmit] while CJK/IME `composition != null`
  */
 @Composable
@@ -111,6 +122,14 @@ fun ToneTextField(
             modifier = Modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = spacing.minTouchTarget)
+                .semantics {
+                    if (!label.isNullOrBlank()) {
+                        contentDescription = label
+                    }
+                    if (hasError) {
+                        error(errorText.orEmpty())
+                    }
+                }
                 .onPreviewKeyEvent { event ->
                     if (
                         singleLine &&
@@ -230,4 +249,184 @@ fun ToneTextField(
         visualTransformation = visualTransformation,
         onSubmit = onSubmit,
     )
+}
+
+/**
+ * Native accessible checkbox primitive backed by [Modifier.toggleable] (`ToggleableState` + `Role.Checkbox`)
+ * enforcing `>= 48.dp` touch target and WCAG 1.4.11 control contrast (`borderControl`).
+ */
+@Composable
+fun ToneCheckbox(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    enabled: Boolean = true,
+    errorText: String? = null,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+    val interactionSource = remember { MutableInteractionSource() }
+    val hasError = !errorText.isNullOrBlank()
+
+    val boxFill = when {
+        !enabled -> colors.bgDisabled
+        checked -> colors.primary
+        else -> colors.bgInput
+    }
+    val boxBorder = when {
+        !enabled -> colors.border
+        hasError -> colors.danger
+        checked -> colors.primary
+        else -> colors.borderControl
+    }
+    val checkColor = if (enabled) colors.inkOnPrimary else colors.inkDisabled
+    val labelColor = when {
+        !enabled -> colors.inkDisabled
+        hasError -> colors.dangerInk
+        else -> colors.ink
+    }
+
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .defaultMinSize(
+                    minWidth = spacing.minTouchTarget,
+                    minHeight = spacing.minTouchTarget,
+                )
+                .clip(ToneTheme.shapes.md)
+                .semantics(mergeDescendants = true) {
+                    if (hasError) {
+                        error(errorText.orEmpty())
+                    }
+                }
+                .toggleable(
+                    value = checked,
+                    enabled = enabled,
+                    role = Role.Checkbox,
+                    interactionSource = interactionSource,
+                    indication = TonePressIndication,
+                    onValueChange = onCheckedChange,
+                )
+                .padding(horizontal = spacing.space1, vertical = spacing.space2),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(ToneTheme.shapes.sm)
+                    .background(boxFill, ToneTheme.shapes.sm)
+                    .border(1.5.dp, boxBorder, ToneTheme.shapes.sm),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (checked) {
+                    ToneText(
+                        text = "✓",
+                        color = checkColor,
+                        style = ToneTheme.typography.xs,
+                    )
+                }
+            }
+            if (!label.isNullOrBlank()) {
+                ToneText(
+                    text = label,
+                    color = labelColor,
+                    style = ToneTheme.typography.base,
+                )
+            }
+        }
+        if (hasError) {
+            ToneText(
+                text = errorText.orEmpty(),
+                color = colors.dangerInk,
+                style = ToneTheme.typography.xs,
+            )
+        }
+    }
+}
+
+/**
+ * Native accessible switch primitive backed by [Modifier.toggleable] (`ToggleableState` + `Role.Switch`),
+ * `>= 48.dp` touch target, and Tone UI single-source `snappy` spring motion.
+ */
+@Composable
+fun ToneSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    enabled: Boolean = true,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+    val motion = ToneTheme.motion
+    val interactionSource = remember { MutableInteractionSource() }
+
+    val trackWidth = 48.dp
+    val trackHeight = 28.dp
+    val thumbSize = 22.dp
+    val thumbInset = 3.dp
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) trackWidth - thumbSize - thumbInset else thumbInset,
+        animationSpec = motion.snappySpec(),
+        label = "toneSwitchThumbOffset",
+    )
+
+    val trackColor = when {
+        !enabled -> colors.bgDisabled
+        checked -> colors.primary
+        else -> colors.switchTrack
+    }
+    val thumbColor = when {
+        !enabled -> colors.inkDisabled
+        checked -> colors.inkOnPrimary
+        else -> colors.bg
+    }
+    val labelColor = if (enabled) colors.ink else colors.inkDisabled
+
+    Row(
+        modifier = modifier
+            .defaultMinSize(
+                minWidth = spacing.minTouchTarget,
+                minHeight = spacing.minTouchTarget,
+            )
+            .clip(ToneTheme.shapes.md)
+            .semantics(mergeDescendants = true) {}
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                interactionSource = interactionSource,
+                indication = TonePressIndication,
+                onValueChange = onCheckedChange,
+            )
+            .padding(horizontal = spacing.space1, vertical = spacing.space2),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(spacing.space3),
+    ) {
+        if (!label.isNullOrBlank()) {
+            ToneText(
+                text = label,
+                color = labelColor,
+                style = ToneTheme.typography.base,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(width = trackWidth, height = trackHeight)
+                .clip(ToneTheme.shapes.pill)
+                .background(trackColor, ToneTheme.shapes.pill),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .size(thumbSize)
+                    .clip(ToneTheme.shapes.pill)
+                    .background(thumbColor, ToneTheme.shapes.pill),
+            )
+        }
+    }
 }

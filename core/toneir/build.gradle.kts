@@ -5,6 +5,12 @@ plugins {
 
 android {
     namespace = "com.fdbase.mobile.core.toneir"
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 dependencies {
@@ -12,4 +18,11 @@ dependencies {
     api(projects.core.model)
     implementation(projects.core.common)
     implementation(libs.kotlinx.serialization.json)
+
+    testImplementation(libs.junit4)
+    testImplementation(libs.robolectric)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+    testRuntimeOnly("org.junit.vintage:junit-vintage-engine")
 }

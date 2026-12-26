@@ -364,6 +364,34 @@ data class ToneBrandOverride(
                 ToneContrast.contrastRatio(it, resolvedSurface) >= ToneContrast.MIN_TEXT_CONTRAST
         } ?: base.accentInk
 
+        val resolvedAccentSoft = resolvedAccent?.copy(
+            alpha = if (darkTheme) 0.16f else 0.12f,
+        ) ?: base.accentSoft
+
+        val resolvedPrimaryHover = if (resolvedAccent != null && resolvedInkOnAccent != null) {
+            deriveSafeInteractiveStateColor(
+                accent = resolvedAccent,
+                inkOnAccent = resolvedInkOnAccent,
+                darkTheme = darkTheme,
+                step = 0.10f,
+                preferDarkenOnLight = ToneContrast.relativeLuminance(resolvedAccent) >= 0.25,
+            )
+        } else {
+            base.primaryHover
+        }
+
+        val resolvedPrimaryActive = if (resolvedAccent != null && resolvedInkOnAccent != null) {
+            deriveSafeInteractiveStateColor(
+                accent = resolvedAccent,
+                inkOnAccent = resolvedInkOnAccent,
+                darkTheme = darkTheme,
+                step = 0.16f,
+                preferDarkenOnLight = true,
+            )
+        } else {
+            base.primaryActive
+        }
+
         return base.copy(
             bg = resolvedBg,
             canvasBase = resolvedBg,
@@ -373,10 +401,52 @@ data class ToneBrandOverride(
             inkMuted = resolvedInkMuted,
             accent = resolvedAccent ?: base.accent,
             accentSolid = resolvedAccent ?: base.accentSolid,
+            accentSoft = resolvedAccentSoft,
+            accentHover = if (resolvedAccent != null) resolvedPrimaryHover else base.accentHover,
             accentInk = resolvedAccentInk,
             primary = resolvedAccent ?: base.primary,
+            primaryHover = resolvedPrimaryHover,
+            primaryActive = resolvedPrimaryActive,
             inkOnPrimary = resolvedInkOnAccent ?: base.inkOnPrimary,
             inkOnAccent = resolvedInkOnAccent ?: base.inkOnAccent,
+        )
+    }
+
+    private fun deriveSafeInteractiveStateColor(
+        accent: Color,
+        inkOnAccent: Color,
+        darkTheme: Boolean,
+        step: Float,
+        preferDarkenOnLight: Boolean,
+    ): Color {
+        val lightAnchor = ToneTokens.LightColors.bg
+        val darkAnchor = ToneTokens.LightColors.ink
+        val primaryTarget = if (darkTheme) {
+            if (ToneContrast.relativeLuminance(accent) > 0.6) darkAnchor else lightAnchor
+        } else {
+            if (preferDarkenOnLight) darkAnchor else lightAnchor
+        }
+        val secondaryTarget = if (primaryTarget == lightAnchor) darkAnchor else lightAnchor
+
+        val firstCandidate = blendColor(accent, primaryTarget, step)
+        if (ToneContrast.contrastRatio(inkOnAccent, firstCandidate) >= ToneContrast.MIN_TEXT_CONTRAST) {
+            return firstCandidate
+        }
+        val secondCandidate = blendColor(accent, secondaryTarget, step)
+        if (ToneContrast.contrastRatio(inkOnAccent, secondCandidate) >= ToneContrast.MIN_TEXT_CONTRAST) {
+            return secondCandidate
+        }
+        return accent
+    }
+
+    private fun blendColor(from: Color, to: Color, fraction: Float): Color {
+        val t = fraction.coerceIn(0f, 1f)
+        val inv = 1f - t
+        return Color(
+            red = (from.red * inv + to.red * t).coerceIn(0f, 1f),
+            green = (from.green * inv + to.green * t).coerceIn(0f, 1f),
+            blue = (from.blue * inv + to.blue * t).coerceIn(0f, 1f),
+            alpha = from.alpha,
         )
     }
 

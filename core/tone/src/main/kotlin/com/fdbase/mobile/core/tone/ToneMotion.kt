@@ -1,5 +1,9 @@
 package com.fdbase.mobile.core.tone
 
+import android.content.ContentResolver
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
@@ -9,9 +13,12 @@ import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
@@ -40,9 +47,9 @@ data class ToneMotion(
     val fluid: ToneSpringPreset = ToneTokens.Motion.fluid,
     val tactile: ToneSpringPreset = ToneTokens.Motion.tactile,
     val gentle: ToneSpringPreset = ToneTokens.Motion.gentle,
-    val pressScaleButton: Float = 0.98f,
-    val pressScaleIcon: Float = 0.95f,
-    val pressScaleCard: Float = 0.99f,
+    val pressScaleButton: Float = ToneTokens.Motion.PressScale.button,
+    val pressScaleIcon: Float = ToneTokens.Motion.PressScale.icon,
+    val pressScaleCard: Float = ToneTokens.Motion.PressScale.card,
 ) {
     fun <T> snappySpec(): FiniteAnimationSpec<T> =
         if (reducedMotion) snap() else snappy.toComposeSpring()
@@ -65,18 +72,52 @@ data class ToneMotion(
     }
 }
 
+internal fun readSystemReducedMotion(contentResolver: ContentResolver): Boolean =
+    runCatching {
+        Settings.Global.getFloat(
+            contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+    }.getOrDefault(false)
+
+/**
+ * Observes `Settings.Global.ANIMATOR_DURATION_SCALE` live via [ContentObserver] and
+ * unregisters automatically on [DisposableEffect.onDispose].
+ */
 @Composable
 fun rememberSystemReducedMotion(): Boolean {
     val context = LocalContext.current
-    return remember(context) {
-        runCatching {
-            Settings.Global.getFloat(
-                context.contentResolver,
-                Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f,
-            ) == 0f
-        }.getOrDefault(false)
+    val contentResolver = context.contentResolver
+    var reducedMotion by remember(contentResolver) {
+        mutableStateOf(readSystemReducedMotion(contentResolver))
     }
+
+    DisposableEffect(contentResolver) {
+        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reducedMotion = readSystemReducedMotion(contentResolver)
+            }
+        }
+        reducedMotion = readSystemReducedMotion(contentResolver)
+        val registered = runCatching {
+            if (uri != null) {
+                contentResolver.registerContentObserver(uri, false, observer)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        onDispose {
+            if (registered) {
+                runCatching { contentResolver.unregisterContentObserver(observer) }
+            }
+        }
+    }
+
+    return reducedMotion
 }
 
 /**
@@ -129,7 +170,7 @@ private class TonePressIndicationNode(
  */
 fun Modifier.tonePressScale(
     interactionSource: InteractionSource,
-    pressedScale: Float = 0.98f,
+    pressedScale: Float = ToneTokens.Motion.PressScale.button,
     enabled: Boolean = true,
 ): Modifier = composed {
     val pressed by interactionSource.collectIsPressedAsState()

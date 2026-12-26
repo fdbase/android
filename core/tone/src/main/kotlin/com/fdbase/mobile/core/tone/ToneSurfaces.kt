@@ -18,6 +18,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -27,6 +28,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.fdbase.mobile.core.tone.tokens.ToneTokens
 
 internal val LocalInsideToneCard = staticCompositionLocalOf { false }
 
@@ -62,7 +64,8 @@ fun ToneText(
 }
 
 /**
- * Solid-first surface container with optional 1dp border and optional dark-mode top highlight line.
+ * Solid-first surface container with optional 1dp border, restrained elevation shadow,
+ * and optional dark-mode top highlight line.
  */
 @Composable
 fun ToneSurface(
@@ -72,12 +75,38 @@ fun ToneSurface(
     shape: Shape = ToneTheme.shapes.none,
     border: BorderStroke? = null,
     topHighlightInDark: Boolean = false,
+    shadowElevation: Dp = 0.dp,
+    shadowColor: Color = Color.Unspecified,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val isDark = ToneTheme.isDark
-    val highlightColor = ToneTheme.colors.borderSubtle
+    val colors = ToneTheme.colors
+    val highlightColor = colors.borderSubtle
+    val resolvedShadowColor = if (shadowColor != Color.Unspecified) {
+        shadowColor
+    } else {
+        val alpha = if (isDark) {
+            ToneTokens.Elevation.card.darkShadowAlpha
+        } else {
+            ToneTokens.Elevation.card.lightShadowAlpha
+        }
+        colors.ink.copy(alpha = alpha)
+    }
 
     val surfaceModifier = modifier
+        .then(
+            if (shadowElevation > 0.dp) {
+                Modifier.shadow(
+                    elevation = shadowElevation,
+                    shape = shape,
+                    clip = false,
+                    ambientColor = resolvedShadowColor,
+                    spotColor = resolvedShadowColor,
+                )
+            } else {
+                Modifier
+            },
+        )
         .clip(shape)
         .background(color = color, shape = shape)
         .then(if (border != null) Modifier.border(border = border, shape = shape) else Modifier)
@@ -105,6 +134,9 @@ fun ToneSurface(
 /**
  * Solid-first Tone card (`bgCard` + `1.dp` `border` + subtle dark top highlight `borderSubtle`).
  *
+ * In Light mode, `elevated = true` applies restrained elevation ([ToneTokens.Elevation.sm]) and
+ * crisp `borderStrong` stroke so elevated cards are clearly distinguished from flat cards.
+ *
  * Enforces P0-04 (never nested cards): if accidentally composed inside an existing [ToneCard],
  * it automatically flattens to an unbordered subtle section so double-card chrome never renders.
  */
@@ -117,6 +149,7 @@ fun ToneCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = ToneTheme.colors
+    val isDark = ToneTheme.isDark
     val alreadyInsideCard = LocalInsideToneCard.current
 
     if (alreadyInsideCard) {
@@ -133,13 +166,23 @@ fun ToneCard(
     }
 
     val containerColor = if (elevated) colors.bgElevated else colors.bgCard
+    val borderColor = if (!isDark && elevated) colors.borderStrong else colors.border
+    val lightElevation = if (!isDark && elevated) ToneTokens.Elevation.sm.androidElevation else 0.dp
+    val lightShadowColor = if (!isDark && elevated) {
+        colors.ink.copy(alpha = ToneTokens.Elevation.sm.lightShadowAlpha)
+    } else {
+        Color.Unspecified
+    }
+
     ToneSurface(
         modifier = modifier,
         color = containerColor,
         contentColor = colors.ink,
         shape = shape,
-        border = BorderStroke(1.dp, colors.border),
+        border = BorderStroke(1.dp, borderColor),
         topHighlightInDark = true,
+        shadowElevation = lightElevation,
+        shadowColor = lightShadowColor,
     ) {
         CompositionLocalProvider(LocalInsideToneCard provides true) {
             Column(

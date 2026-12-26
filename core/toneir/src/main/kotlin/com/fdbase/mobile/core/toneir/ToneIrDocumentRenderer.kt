@@ -370,3 +370,124 @@ fun UiManifestSlotFallbackCard(
         }
     }
 }
+
+/**
+ * Resolves a [UiManifestSlot] via [UiManifestMobileResolver] and renders native L1 Tone IR,
+ * dynamic/compact Tone IR (`tone_ir_compact` / `tone_ir_endpoint` -> [DynamicToneIrSlotCard]
+ * with graceful offline degradation to [UiManifestSlotFallbackCard]), static summary card,
+ * or hides the slot cleanly. Symmetric with iOS `ToneIRSlotView`.
+ */
+@Composable
+fun UiManifestSlotRenderer(
+    slot: UiManifestSlot,
+    onOpenExternalUrl: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    allowedEntryOrigins: List<String> = emptyList(),
+    validator: ToneIrValidator = DefaultToneIrValidator,
+    dynamicLoadState: DynamicToneIrLoadState? = null,
+    onRetryDynamic: (() -> Unit)? = null,
+    callbacks: ToneIrCallbacks = ToneIrCallbacks(),
+    actionStatus: ToneIrActionStatus = ToneIrActionStatus.Idle,
+    onOpenApproval: ((String?) -> Unit)? = null,
+    onDismissActionStatus: (() -> Unit)? = null,
+    locale: ErrorLocale = ErrorLocale.ZH,
+) {
+    val decision = remember(slot, allowedEntryOrigins, validator) {
+        UiManifestMobileResolver.resolve(
+            slot = slot,
+            allowedEntryOrigins = allowedEntryOrigins,
+            validator = validator,
+        )
+    }
+
+    when (decision) {
+        is UiManifestSlotDecision.RenderNativeL1 -> {
+            ToneIrDocumentRenderer(
+                document = decision.document,
+                modifier = modifier,
+                validator = validator,
+                callbacks = callbacks,
+                locale = locale,
+                onRetry = onRetryDynamic,
+            )
+        }
+
+        is UiManifestSlotDecision.RenderDynamicL1 -> {
+            if (dynamicLoadState != null) {
+                DynamicToneIrSlotCard(
+                    slot = decision.slot,
+                    loadState = dynamicLoadState,
+                    fallback = decision.fallback,
+                    safeEntryUrl = decision.safeEntryUrl,
+                    onRetry = onRetryDynamic ?: {},
+                    onOpenExternalUrl = onOpenExternalUrl,
+                    modifier = modifier,
+                    callbacks = callbacks,
+                    actionStatus = actionStatus,
+                    onOpenApproval = onOpenApproval,
+                    onDismissActionStatus = onDismissActionStatus,
+                    locale = locale,
+                )
+            } else {
+                UiManifestSlotFallbackCard(
+                    slot = decision.slot,
+                    fallback = decision.fallback ?: MobileFallbackPolicy(mode = MobileFallbackMode.TONE_IR_COMPACT),
+                    safeEntryUrl = decision.safeEntryUrl,
+                    onOpenExternalUrl = onOpenExternalUrl,
+                    modifier = modifier,
+                    locale = locale,
+                    onRetry = onRetryDynamic,
+                )
+            }
+        }
+
+        is UiManifestSlotDecision.RenderSummaryCard -> {
+            if (!decision.toneIrEndpoint.isNullOrBlank() && dynamicLoadState != null) {
+                DynamicToneIrSlotCard(
+                    slot = decision.slot,
+                    loadState = dynamicLoadState,
+                    fallback = decision.fallback,
+                    safeEntryUrl = decision.safeEntryUrl,
+                    onRetry = onRetryDynamic ?: {},
+                    onOpenExternalUrl = onOpenExternalUrl,
+                    modifier = modifier,
+                    callbacks = callbacks,
+                    actionStatus = actionStatus,
+                    onOpenApproval = onOpenApproval,
+                    onDismissActionStatus = onDismissActionStatus,
+                    locale = locale,
+                )
+            } else {
+                UiManifestSlotFallbackCard(
+                    slot = decision.slot,
+                    fallback = decision.fallback,
+                    safeEntryUrl = decision.safeEntryUrl,
+                    onOpenExternalUrl = onOpenExternalUrl,
+                    modifier = modifier,
+                    locale = locale,
+                    onRetry = onRetryDynamic,
+                )
+            }
+        }
+
+        UiManifestSlotDecision.HideSlot -> Unit
+
+        is UiManifestSlotDecision.Rejected -> {
+            val humanError = HumanError(
+                title = if (locale == ErrorLocale.ZH) "此扩展视图暂不可用" else "Extension view unavailable",
+                message = if (locale == ErrorLocale.ZH) {
+                    "该扩展视图未通过移动端安全校验。"
+                } else {
+                    "This extension view did not pass mobile security checks."
+                },
+                recoveryAction = ErrorRecoveryAction.DISMISS,
+                diagnostic = decision.reason,
+            )
+            ToneHumanErrorView(
+                error = humanError,
+                modifier = modifier,
+                locale = locale,
+            )
+        }
+    }
+}

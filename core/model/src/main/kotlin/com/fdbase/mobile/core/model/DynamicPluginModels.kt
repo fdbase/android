@@ -109,7 +109,7 @@ object ToneIrEndpointValidator {
             return ToneIrEndpointValidationResult.Invalid("tone_ir_endpoint contains invalid plugin slug '$slug'")
         }
 
-        val expected = expectedPluginSlug?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val expected = expectedPluginSlug?.trim()?.lowercase()?.removePrefix("fdbase.")?.takeIf { it.isNotEmpty() }
         if (expected != null && slug != expected) {
             return ToneIrEndpointValidationResult.Invalid(
                 "Cross-plugin tone_ir_endpoint rejected: path slug '$slug' does not match plugin '$expected'",
@@ -329,7 +329,7 @@ object InstalledPluginDiscovery {
 
         val slotsBySlug = linkedMapOf<String, MutableList<UiManifestSlot>>()
         for (slot in manifest.slots) {
-            val slug = slot.extension.trim().lowercase()
+            val slug = slot.normalizedExtensionSlug()
             if (!isSlugActive(slug)) continue
             if (slot.slot !in LAUNCHABLE_SLOT_KINDS) continue
 
@@ -348,15 +348,18 @@ object InstalledPluginDiscovery {
                     if (excludesMobile) {
                         fallbackMode == MobileFallbackMode.SUMMARY_CARD ||
                             fallbackMode == MobileFallbackMode.LINK ||
+                            fallbackMode == MobileFallbackMode.TONE_IR_COMPACT ||
                             validToneEndpoint
                     } else {
                         hasEmbeddedToneIr || validToneEndpoint
                     }
                 }
 
-                "l2_iframe", "l3_iframe", "l2", "l3" -> {
+                "trusted_esm", "l1_5_trusted_esm", "l2_iframe", "l3_iframe", "l2", "l3" -> {
                     fallbackMode == MobileFallbackMode.SUMMARY_CARD ||
                         fallbackMode == MobileFallbackMode.LINK ||
+                        fallbackMode == MobileFallbackMode.TONE_IR_COMPACT ||
+                        hasEmbeddedToneIr ||
                         validToneEndpoint
                 }
 
@@ -378,7 +381,8 @@ object InstalledPluginDiscovery {
             val primary = sortedSlots.first()
             val hasDynamic = sortedSlots.any { s ->
                 val ep = s.effectiveToneIrEndpoint()
-                ep != null && ToneIrEndpointValidator.validate(ep, slug) is ToneIrEndpointValidationResult.Valid
+                (ep != null && ToneIrEndpointValidator.validate(ep, slug) is ToneIrEndpointValidationResult.Valid) ||
+                    s.effectiveMobileFallback()?.mode == MobileFallbackMode.TONE_IR_COMPACT
             }
             val hasEmbedded = sortedSlots.any { it.meta?.toneIr != null }
             DynamicPluginEntry(

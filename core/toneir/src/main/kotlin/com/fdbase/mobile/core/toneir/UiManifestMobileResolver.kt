@@ -76,6 +76,16 @@ object UiManifestMobileResolver {
         "settings.opsSection",
     )
 
+    /**
+     * Canonical Tier 1.5 Trusted ESM in-table slots (`fdbase/fdbase:server/internal/ext/contract/schema.go`).
+     */
+    val TRUSTED_ESM_SLOTS: Set<String> = setOf(
+        "table.fieldRenderer",
+        "table.view",
+        "table.recordSidebar",
+        "table.dataSource",
+    )
+
     private val FORBIDDEN_SCHEMES: Set<String> = setOf(
         "http",
         "javascript",
@@ -161,29 +171,46 @@ object UiManifestMobileResolver {
         allowedEntryOrigins: List<String> = emptyList(),
         validator: ToneIrValidator = DefaultToneIrValidator,
     ): UiManifestSlotDecision {
-        if (slot.slot !in STANDARD_UI_SLOTS) {
+        val rawTier = slot.effectiveRenderTier()
+        val normalizedMode = slot.effectiveRenderMode()
+        val normalizedTier = if (rawTier == "l1_block" && normalizedMode == "trusted_esm" && slot.meta?.toneIr == null) {
+            "trusted_esm"
+        } else {
+            rawTier
+        }
+        val isTrustedEsmTier = normalizedTier == "trusted_esm" || normalizedTier == "l1_5_trusted_esm"
+        val isAllowedSlot = slot.slot in STANDARD_UI_SLOTS || (isTrustedEsmTier && slot.slot in TRUSTED_ESM_SLOTS)
+        if (!isAllowedSlot) {
             return UiManifestSlotDecision.Rejected("Non-standard UI manifest slot '${slot.slot}'")
         }
 
-        val normalizedTier = slot.effectiveRenderTier()
         val platforms = slot.meta?.platforms.orEmpty().map { it.trim().lowercase() }
         val explicitlyExcludesMobile = platforms.isNotEmpty() && "mobile" !in platforms
         val fallback = slot.effectiveMobileFallback()
         val rawEntryUrl = slot.effectiveEntryUrl()
         val rawToneIrEndpoint = slot.effectiveToneIrEndpoint()
-        val expectedSlug = slot.extension.trim().lowercase().takeIf { it.isNotEmpty() }
+        val expectedSlug = slot.normalizedExtensionSlug().takeIf { it.isNotEmpty() }
 
         return when (normalizedTier) {
             "l1_block", "l1" -> {
                 if (explicitlyExcludesMobile) {
                     val safeEntryUrl = validateOptionalEntryUrl(rawEntryUrl, allowedEntryOrigins)
                         ?: return UiManifestSlotDecision.Rejected("Unsafe entry_url in excluded mobile L1 slot '${slot.id}'")
+                    if (fallback?.mode == MobileFallbackMode.TONE_IR_COMPACT && rawToneIrEndpoint != null) {
+                        val endpointCheck = validateToneIrEndpoint(rawToneIrEndpoint, expectedSlug)
+                        if (endpointCheck is ToneIrEndpointValidationResult.Invalid) {
+                            return UiManifestSlotDecision.Rejected(
+                                "Invalid tone_ir_endpoint in slot '${slot.id}': ${endpointCheck.reason}",
+                            )
+                        }
+                    }
                     val validEndpoint = validateOptionalToneIrEndpointForFallback(rawToneIrEndpoint, expectedSlug)
                     return fallbackDecision(
                         slot = slot,
                         fallback = fallback,
                         safeEntryUrl = safeEntryUrl.value,
                         validEndpoint = validEndpoint,
+                        validator = validator,
                     )
                 }
 
@@ -233,6 +260,66 @@ object UiManifestMobileResolver {
                 UiManifestSlotDecision.Rejected("L1 slot '${slot.id}' is missing meta.tone_ir and tone_ir_endpoint")
             }
 
+            "trusted_esm", "l1_5_trusted_esm" -> {
+                val safeEntryUrl = if (rawEntryUrl != null) {
+                    when (val urlCheck = validateUiEntryUrl(rawEntryUrl, allowedEntryOrigins)) {
+                        is UiEntryUrlValidationResult.Valid -> urlCheck.normalizedUrl
+                        is UiEntryUrlValidationResult.Invalid -> {
+                            return UiManifestSlotDecision.Rejected(urlCheck.reason)
+                        }
+                    }
+                } else {
+                    null
+                }
+                val validEndpoint = if (rawToneIrEndpoint != null) {
+                    when (val endpointCheck = validateToneIrEndpoint(rawToneIrEndpoint, expectedSlug)) {
+                        is ToneIrEndpointValidationResult.Valid -> endpointCheck
+                        is ToneIrEndpointValidationResult.Invalid -> {
+                            return UiManifestSlotDecision.Rejected(
+                                "Invalid tone_ir_endpoint in trusted_esm slot '${slot.id}': ${endpointCheck.reason}",
+                            )
+                        }
+                    }
+                } else {
+                    null
+                }
+                // Pure-native Android NEVER executes browser ESM bundles; route to native Tone IR
+                // (`tone_ir_compact` / `tone_ir_endpoint` / embedded `meta.tone_ir`) or summary card.
+                if (fallback == null) {
+                    if (validEndpoint != null) {
+                        return UiManifestSlotDecision.RenderDynamicL1(
+                            slot = slot,
+                            toneIrEndpoint = validEndpoint.normalizedEndpoint,
+                            pluginSlug = validEndpoint.pluginSlug,
+                            subpath = validEndpoint.subpath,
+                            queryParams = validEndpoint.queryParams,
+                            fallback = MobileFallbackPolicy(mode = MobileFallbackMode.TONE_IR_COMPACT),
+                            safeEntryUrl = safeEntryUrl,
+                        )
+                    }
+                    val embeddedDoc = slot.meta?.toneIr
+                    if (embeddedDoc != null) {
+                        return when (val result = validator.validate(embeddedDoc)) {
+                            is ToneIrValidationResult.Valid -> UiManifestSlotDecision.RenderNativeL1(
+                                slot = slot,
+                                document = embeddedDoc,
+                            )
+
+                            is ToneIrValidationResult.Invalid -> UiManifestSlotDecision.Rejected(
+                                "Invalid Tone IR in slot '${slot.id}': ${result.issues.firstOrNull()?.code ?: "validation_failed"}",
+                            )
+                        }
+                    }
+                }
+                fallbackDecision(
+                    slot = slot,
+                    fallback = fallback,
+                    safeEntryUrl = safeEntryUrl,
+                    validEndpoint = validEndpoint,
+                    validator = validator,
+                )
+            }
+
             "l2_iframe", "l3_iframe", "l2", "l3" -> {
                 val safeEntryUrl = if (rawEntryUrl != null) {
                     when (val urlCheck = validateUiEntryUrl(rawEntryUrl, allowedEntryOrigins)) {
@@ -244,7 +331,15 @@ object UiManifestMobileResolver {
                 } else {
                     null
                 }
-                // Fail-closed: strip any invalid/cross-plugin tone_ir_endpoint on L2/L3 fallback slots.
+                if (fallback?.mode == MobileFallbackMode.TONE_IR_COMPACT && rawToneIrEndpoint != null) {
+                    val endpointCheck = validateToneIrEndpoint(rawToneIrEndpoint, expectedSlug)
+                    if (endpointCheck is ToneIrEndpointValidationResult.Invalid) {
+                        return UiManifestSlotDecision.Rejected(
+                            "Invalid tone_ir_endpoint in slot '${slot.id}': ${endpointCheck.reason}",
+                        )
+                    }
+                }
+                // Fail-closed: strip any invalid/cross-plugin tone_ir_endpoint on L2/L3 summary_card fallback slots.
                 val validEndpoint = validateOptionalToneIrEndpointForFallback(rawToneIrEndpoint, expectedSlug)
                 // Mobile NEVER embeds arbitrary L2/L3 iframes in WebView; degrades cleanly via mobile_fallback + optional live Tone IR.
                 fallbackDecision(
@@ -252,6 +347,7 @@ object UiManifestMobileResolver {
                     fallback = fallback,
                     safeEntryUrl = safeEntryUrl,
                     validEndpoint = validEndpoint,
+                    validator = validator,
                 )
             }
 
@@ -285,8 +381,55 @@ object UiManifestMobileResolver {
         fallback: MobileFallbackPolicy?,
         safeEntryUrl: String?,
         validEndpoint: ToneIrEndpointValidationResult.Valid?,
+        validator: ToneIrValidator,
     ): UiManifestSlotDecision {
         return when (fallback?.mode) {
+            MobileFallbackMode.TONE_IR_COMPACT -> {
+                if (validEndpoint != null) {
+                    return UiManifestSlotDecision.RenderDynamicL1(
+                        slot = slot,
+                        toneIrEndpoint = validEndpoint.normalizedEndpoint,
+                        pluginSlug = validEndpoint.pluginSlug,
+                        subpath = validEndpoint.subpath,
+                        queryParams = validEndpoint.queryParams,
+                        fallback = fallback,
+                        safeEntryUrl = safeEntryUrl,
+                    )
+                }
+                val embeddedDoc = slot.meta?.toneIr
+                if (embeddedDoc != null) {
+                    return when (val result = validator.validate(embeddedDoc)) {
+                        is ToneIrValidationResult.Valid -> UiManifestSlotDecision.RenderNativeL1(
+                            slot = slot,
+                            document = embeddedDoc,
+                        )
+
+                        is ToneIrValidationResult.Invalid -> UiManifestSlotDecision.Rejected(
+                            "Invalid Tone IR in slot '${slot.id}': ${result.issues.firstOrNull()?.code ?: "validation_failed"}",
+                        )
+                    }
+                }
+                val defaultCompact = slot.defaultCompactToneIrEndpoint()
+                val expectedSlug = slot.normalizedExtensionSlug().takeIf { it.isNotEmpty() }
+                val compactCheck = defaultCompact?.let { validateToneIrEndpoint(it, expectedSlug) }
+                if (compactCheck is ToneIrEndpointValidationResult.Valid) {
+                    return UiManifestSlotDecision.RenderDynamicL1(
+                        slot = slot,
+                        toneIrEndpoint = compactCheck.normalizedEndpoint,
+                        pluginSlug = compactCheck.pluginSlug,
+                        subpath = compactCheck.subpath,
+                        queryParams = compactCheck.queryParams,
+                        fallback = fallback,
+                        safeEntryUrl = safeEntryUrl,
+                    )
+                }
+                UiManifestSlotDecision.RenderSummaryCard(
+                    slot = slot,
+                    fallback = fallback,
+                    safeEntryUrl = safeEntryUrl,
+                )
+            }
+
             MobileFallbackMode.SUMMARY_CARD,
             MobileFallbackMode.LINK,
             -> UiManifestSlotDecision.RenderSummaryCard(

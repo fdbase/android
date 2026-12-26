@@ -63,6 +63,19 @@ class DynamicPluginContractTest {
             MobileFallbackMode.LINK,
             json.decodeFromString<MobileFallbackPolicy>("""{"mode":"link","title_zh":"打开页面"}""").mode,
         )
+        assertEquals(
+            MobileFallbackMode.TONE_IR_COMPACT,
+            json.decodeFromString<MobileFallbackPolicy>(""""tone_ir_compact"""").mode,
+        )
+        assertEquals(
+            MobileFallbackMode.TONE_IR_COMPACT,
+            json.decodeFromString<MobileFallbackPolicy>("""{"mode":"tone_ir_compact","title_zh":"精简视图"}""").mode,
+        )
+        val encodedCompact = json.encodeToString(
+            MobileFallbackPolicy.serializer(),
+            MobileFallbackPolicy(mode = MobileFallbackMode.TONE_IR_COMPACT, titleZh = "精简视图"),
+        )
+        assertTrue(encodedCompact.contains(""""tone_ir_compact""""))
     }
 
     @Test
@@ -218,6 +231,63 @@ class DynamicPluginContractTest {
             FdbRoute.ExtensionView(pluginSlug = "ext-pm", slotId = "pm.milestones.timeline"),
             FdbDeepLinkParser.parse("fdb://ext/ext-pm/pm.milestones.timeline"),
         )
+    }
+
+    @Test
+    fun `UiManifest decodes trusted_esm descriptors and InstalledPluginDiscovery surfaces trusted_esm tone_ir_compact plugins`() {
+        val rawManifest = """
+            {
+              "version": 12,
+              "extensions": [
+                { "slug": "plugin-tables-pro", "enabled": true, "status": "ready" }
+              ],
+              "trusted_esm": [
+                {
+                  "plugin_id": "plugin-tables-pro",
+                  "version": "0.15.0",
+                  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                  "entry": "index.mjs",
+                  "entry_url": "/api/v1/ext/trusted-esm/plugin-tables-pro/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/index.mjs",
+                  "slots": ["table.view", "table.recordSidebar"],
+                  "sdk_version": "1.0.0",
+                  "mobile_fallback": "tone_ir_compact",
+                  "official_signed": true,
+                  "render_mode": "trusted_esm"
+                }
+              ],
+              "slots": [
+                {
+                  "id": "tables-pro.nav",
+                  "slot": "nav.workspace",
+                  "extension": "fdbase.plugin-tables-pro",
+                  "title": "Tables Pro",
+                  "title_zh": "多维表格专业版",
+                  "order": 5,
+                  "entry_url": "/api/v1/ext/trusted-esm/plugin-tables-pro/deadbeef/index.mjs",
+                  "meta": {
+                    "render_mode": "trusted_esm",
+                    "platforms": ["web", "desktop"],
+                    "mobile_fallback": "tone_ir_compact"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val manifest = json.decodeFromString<UiManifest>(rawManifest)
+        assertEquals(1, manifest.trustedEsm.size)
+        assertEquals("plugin-tables-pro", manifest.trustedEsm[0].pluginId)
+        assertEquals(MobileFallbackMode.TONE_IR_COMPACT, manifest.trustedEsm[0].mobileFallback?.mode)
+        assertTrue(manifest.trustedEsm[0].officialSigned)
+
+        val slot = manifest.slots.single()
+        assertEquals("trusted_esm", slot.effectiveRenderTier())
+        assertEquals("plugin-tables-pro", slot.normalizedExtensionSlug())
+        assertEquals("/api/v1/ext/routes/plugin-tables-pro/mobile/summary", slot.defaultCompactToneIrEndpoint())
+
+        val discovered = InstalledPluginDiscovery.discover(manifest)
+        assertEquals(listOf("plugin-tables-pro"), discovered.map { it.slug })
+        assertTrue(discovered[0].hasDynamicToneIr)
     }
 
     @Test

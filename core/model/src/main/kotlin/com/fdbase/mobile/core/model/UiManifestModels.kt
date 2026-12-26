@@ -19,6 +19,9 @@ enum class MobileFallbackMode {
 
     @SerialName("link")
     LINK,
+
+    @SerialName("tone_ir_compact")
+    TONE_IR_COMPACT,
 }
 
 @Serializable(with = MobileFallbackPolicySerializer::class)
@@ -66,6 +69,7 @@ object MobileFallbackPolicySerializer : KSerializer<MobileFallbackPolicy> {
     private fun parseMode(raw: String?): MobileFallbackMode = when (raw?.trim()?.lowercase()) {
         "summary_card" -> MobileFallbackMode.SUMMARY_CARD
         "link" -> MobileFallbackMode.LINK
+        "tone_ir_compact" -> MobileFallbackMode.TONE_IR_COMPACT
         "hide", "hidden", null, "" -> MobileFallbackMode.HIDE
         else -> MobileFallbackMode.HIDE
     }
@@ -74,6 +78,7 @@ object MobileFallbackPolicySerializer : KSerializer<MobileFallbackPolicy> {
         MobileFallbackMode.HIDE -> "hide"
         MobileFallbackMode.SUMMARY_CARD -> "summary_card"
         MobileFallbackMode.LINK -> "link"
+        MobileFallbackMode.TONE_IR_COMPACT -> "tone_ir_compact"
     }
 
     override fun serialize(encoder: Encoder, value: MobileFallbackPolicy) {
@@ -206,25 +211,63 @@ data class UiManifestSlot(
             ?: meta?.renderMode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
 
     /**
+     * Normalizes `extension` (e.g. `"fdbase.plugin-tables-pro"` or `"plugin-tables-pro"`)
+     * to its canonical plugin slug for route scoping and UI display.
+     */
+    fun normalizedExtensionSlug(): String = normalizeExtensionSlug(extension)
+
+    /**
+     * Canonical compact mobile Tone IR summary endpoint derived from [normalizedExtensionSlug]
+     * when a slot requests `mobile_fallback == "tone_ir_compact"` without an explicit `tone_ir_endpoint`.
+     */
+    fun defaultCompactToneIrEndpoint(): String? {
+        val slug = normalizedExtensionSlug()
+        if (slug.isEmpty()) return null
+        return "/api/v1/ext/routes/$slug/mobile/summary"
+    }
+
+    /**
      * Derives the canonical `render_tier` when omitted on the wire:
      * 1. Explicit `render_tier` (top-level or `meta.render_tier`) wins;
-     * 2. Otherwise `render_mode == "iframe"` derives `"l2_iframe"`;
-     * 3. Otherwise an `/apps/...` entry without embedded `meta.tone_ir` derives `"l2_iframe"`;
-     * 4. Otherwise defaults to `"l1_block"`.
+     * 2. Otherwise `render_mode == "trusted_esm"` derives `"trusted_esm"`;
+     * 3. Otherwise `render_mode == "iframe"` derives `"l2_iframe"`;
+     * 4. Otherwise a `/api/v1/ext/trusted-esm/...` entry without embedded `meta.tone_ir` derives `"trusted_esm"`;
+     * 5. Otherwise an `/apps/...` entry without embedded `meta.tone_ir` derives `"l2_iframe"`;
+     * 6. Otherwise defaults to `"l1_block"`.
      */
     fun effectiveRenderTier(): String {
         val explicit = renderTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
             ?: meta?.renderTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         if (explicit != null) return explicit
 
-        if (effectiveRenderMode() == "iframe") {
+        val mode = effectiveRenderMode()
+        if (mode == "trusted_esm") {
+            return "trusted_esm"
+        }
+        if (mode == "iframe") {
             return "l2_iframe"
         }
-        val entryCandidate = effectiveEntryUrl()
-        if (entryCandidate != null && entryCandidate.startsWith("/apps/") && meta?.toneIr == null) {
-            return "l2_iframe"
+        val entryCandidate = effectiveEntryUrl()?.lowercase()
+        if (entryCandidate != null && meta?.toneIr == null) {
+            if (entryCandidate.startsWith("/api/v1/ext/trusted-esm/")) {
+                return "trusted_esm"
+            }
+            if (entryCandidate.startsWith("/apps/")) {
+                return "l2_iframe"
+            }
         }
         return "l1_block"
+    }
+
+    companion object {
+        fun normalizeExtensionSlug(raw: String): String {
+            val trimmed = raw.trim().lowercase()
+            return if (trimmed.startsWith("fdbase.")) {
+                trimmed.removePrefix("fdbase.")
+            } else {
+                trimmed
+            }
+        }
     }
 
     /**
@@ -240,6 +283,26 @@ data class UiManifestSlot(
 }
 
 @Serializable
+data class UiManifestTrustedEsmPlugin(
+    @SerialName("plugin_id")
+    val pluginId: String,
+    val version: String = "",
+    val sha256: String = "",
+    val entry: String = "",
+    @SerialName("entry_url")
+    val entryUrl: String = "",
+    val slots: List<String> = emptyList(),
+    @SerialName("sdk_version")
+    val sdkVersion: String = "",
+    @SerialName("mobile_fallback")
+    val mobileFallback: MobileFallbackPolicy? = null,
+    @SerialName("official_signed")
+    val officialSigned: Boolean = false,
+    @SerialName("render_mode")
+    val renderMode: String = "trusted_esm",
+)
+
+@Serializable
 data class UiManifest(
     val version: Long? = null,
     val profile: String? = null,
@@ -247,6 +310,8 @@ data class UiManifest(
     val capabilities: Map<String, Boolean> = emptyMap(),
     val extensions: List<UiManifestExtension> = emptyList(),
     val slots: List<UiManifestSlot> = emptyList(),
+    @SerialName("trusted_esm")
+    val trustedEsm: List<UiManifestTrustedEsmPlugin> = emptyList(),
     @SerialName("allowed_entry_origins")
     val allowedEntryOrigins: List<String> = emptyList(),
 )

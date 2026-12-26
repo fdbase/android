@@ -172,6 +172,26 @@ class FdbSseClient(
         initialAfterSeq = initialLastEventId?.toLongOrNull(),
     )
 
+    fun streamAgentRunEvents(
+        endpoint: ServerEndpoint,
+        runId: String,
+        initialLastEventId: String? = null,
+    ): Flow<SseFrame> {
+        val cleanRunId = try {
+            OkHttpFdbaseApiClient.sanitizePathSegment(runId, "run_id")
+        } catch (ex: IllegalArgumentException) {
+            FdbLogger.w(TAG, "Rejected unsafe agent run SSE path; refusing to connect", ex)
+            return emptyFlow()
+        }
+        return stream(
+            endpoint = endpoint,
+            pathSegments = listOf("api", "v1", "agent", "runs", cleanRunId, "events"),
+            initialLastEventId = initialLastEventId,
+            initialAfterSeq = initialLastEventId?.toLongOrNull(),
+            terminateOnNotFound = true,
+        )
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     fun stream(
         endpoint: ServerEndpoint,

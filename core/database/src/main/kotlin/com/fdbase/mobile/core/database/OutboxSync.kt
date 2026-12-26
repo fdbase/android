@@ -28,6 +28,8 @@ data class OutboxChatDraftPayload(
     val deliveredUserMessageId: String? = null,
     @SerialName("delivered_seq")
     val deliveredSeq: Long? = null,
+    @SerialName("optimistic_id")
+    val optimisticId: String? = null,
 )
 
 @Serializable

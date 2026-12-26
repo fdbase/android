@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -31,6 +32,7 @@ import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
@@ -72,6 +74,20 @@ fun ChatRoute(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    DisposableEffect(viewModel, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.setForeground(true)
+                Lifecycle.Event.ON_STOP -> viewModel.setForeground(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     LaunchedEffect(viewModel, conversationId) {
         if (!conversationId.isNullOrBlank()) {
             viewModel.bindConversation(conversationId)
@@ -105,6 +121,9 @@ fun ChatRoute(
         onSubmitInlineForm = viewModel::submitInlineToneForm,
         onDecideInlineApproval = viewModel::decideInlineToneApproval,
         onDismissInlineActionStatus = viewModel::dismissInlineActionStatus,
+        onSubmitClarification = viewModel::submitClarification,
+        onDismissClarification = viewModel::dismissClarification,
+        onPreserveClarificationDraft = viewModel::preserveClarificationDraft,
         modifier = modifier,
     )
 }
@@ -124,6 +143,9 @@ fun ChatScreen(
     onSubmitInlineForm: (messageId: String, actionUri: String?, values: Map<String, String>) -> Unit = { _, _, _ -> },
     onDecideInlineApproval: (messageId: String, blockId: String, actionUri: String?, approve: Boolean, note: String?) -> Unit = { _, _, _, _, _ -> },
     onDismissInlineActionStatus: (String) -> Unit = {},
+    onSubmitClarification: (selectedValues: List<String>, freeText: String) -> Unit = { _, _ -> },
+    onDismissClarification: (uncommittedDraft: String) -> Unit = {},
+    onPreserveClarificationDraft: (uncommittedDraft: String) -> Unit = {},
 ) {
     val colors = ToneTheme.colors
     val spacing = ToneTheme.spacing
@@ -136,17 +158,20 @@ fun ChatScreen(
             lastVisibleIndex >= total - 2
         }
     }
-    val lastMessageLength = state.messages.lastOrNull()?.message?.content?.length ?: 0
+    val streamingLength = state.streamingTurn?.content?.length ?: 0
+    val totalItemCount = state.messages.size +
+        (if (state.streamingTurn != null) 1 else 0) +
+        (if (state.activeClarification != null) 1 else 0)
 
-    LaunchedEffect(state.messages.size) {
-        if (state.messages.isNotEmpty() && (isNearBottom || state.messages.size <= 2)) {
-            listState.animateScrollToItem(state.messages.lastIndex)
+    LaunchedEffect(totalItemCount) {
+        if (totalItemCount > 0 && (isNearBottom || totalItemCount <= 2)) {
+            listState.animateScrollToItem(totalItemCount - 1)
         }
     }
 
-    LaunchedEffect(state.isStreaming, lastMessageLength) {
-        if (state.isStreaming && isNearBottom && state.messages.isNotEmpty()) {
-            listState.scrollToItem(state.messages.lastIndex)
+    LaunchedEffect(state.isStreaming, streamingLength) {
+        if (state.isStreaming && isNearBottom && totalItemCount > 0) {
+            listState.scrollToItem(totalItemCount - 1)
         }
     }
 
@@ -218,7 +243,7 @@ fun ChatScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(spacing.space4),
         ) {
-            if (state.messages.isEmpty() && !state.isLoading) {
+            if (state.messages.isEmpty() && state.streamingTurn == null && !state.isLoading) {
                 item(key = "chat_empty", contentType = "empty") {
                     ToneEmptyState(
                         title = "开始新的协作对话",
@@ -229,7 +254,7 @@ fun ChatScreen(
                 val showAssistantSenderLabels = shouldShowAssistantSenderLabels(state.messages)
                 items(
                     items = state.messages,
-                    key = { it.message.id },
+                    key = { it.sendKey },
                     contentType = { it.message.role.name },
                 ) { item ->
                     ChatMessageItemView(
@@ -246,6 +271,49 @@ fun ChatScreen(
                         onDismissActionStatus = { onDismissInlineActionStatus(item.message.id) },
                     )
                 }
+
+                state.streamingTurn?.let { turn ->
+                    item(
+                        key = "streaming_turn_${turn.messageId}",
+                        contentType = "streaming_assistant",
+                    ) {
+                        StreamingTurnItemView(
+                            turn = turn,
+                            onOpenDeepLink = onOpenDeepLink,
+                        )
+                    }
+                }
+
+                state.activeClarification?.let { clarify ->
+                    item(
+                        key = "clarification_${clarify.questionId}",
+                        contentType = "clarification_card",
+                    ) {
+                        ClarificationCard(
+                            clarification = clarify,
+                            onSubmit = onSubmitClarification,
+                            onDismiss = onDismissClarification,
+                            onPreserveDraftOnDispose = onPreserveClarificationDraft,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (state.steerQueueDepth > 0 && state.supportsSteerClarify) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.bgSurface)
+                    .padding(horizontal = spacing.space4, vertical = spacing.space1),
+                horizontalArrangement = Arrangement.Start,
+            ) {
+                ToneBadge(
+                    label = "已排队 ${state.steerQueueDepth} 条追问",
+                    tone = ToneSemanticTone.Ai,
+                    tabular = true,
+                    modifier = Modifier.semantics { testTag = "chat_steer_queue_badge" },
+                )
             }
         }
 
@@ -261,16 +329,21 @@ fun ChatScreen(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(spacing.space2),
         ) {
+            val composerPlaceholder = when {
+                state.isOffline -> "离线输入消息，联网后自动发送…"
+                state.isStreaming && state.supportsSteerClarify -> "运行中可输入追问或纠偏…"
+                else -> "输入消息…"
+            }
             ToneTextField(
                 value = state.composerInput,
                 onValueChange = onComposerChanged,
-                placeholder = if (state.isOffline) "离线输入消息，联网后自动发送…" else "输入消息…",
+                placeholder = composerPlaceholder,
                 singleLine = false,
                 maxLines = 4,
                 enabled = (!state.isOffline || state.conversationId.isNotBlank()) && !state.sessionRevoked && !state.isChatUnavailable,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 onSubmit = {
-                    if (state.canSend) onSendMessage()
+                    if (state.canSendOrSteer) onSendMessage()
                 },
                 modifier = Modifier
                     .weight(1f)
@@ -278,6 +351,15 @@ fun ChatScreen(
             )
 
             if (state.isStreaming) {
+                if (state.supportsSteerClarify && !state.isOffline) {
+                    ToneButton(
+                        label = "追问",
+                        onClick = onSendMessage,
+                        variant = ToneButtonVariant.Primary,
+                        enabled = state.canSteer,
+                        modifier = Modifier.semantics { testTag = "chat_steer_btn" },
+                    )
+                }
                 ToneButton(
                     label = "停止",
                     onClick = onStopRun,
@@ -292,6 +374,143 @@ fun ChatScreen(
                     loading = state.isSending,
                     modifier = Modifier.semantics { testTag = "chat_send_btn" },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamingTurnItemView(
+    turn: StreamingTurnUiState,
+    onOpenDeepLink: (String) -> Unit,
+) {
+    val colors = ToneTheme.colors
+    val spacing = ToneTheme.spacing
+    val uriHandler = LocalUriHandler.current
+    val handleMarkdownLink: (String) -> Unit = remember(onOpenDeepLink, uriHandler) {
+        { url ->
+            val trimmed = url.trim()
+            if (trimmed.startsWith("fdb://", ignoreCase = true) ||
+                trimmed.startsWith("ontology://", ignoreCase = true) ||
+                trimmed.startsWith("action://", ignoreCase = true)
+            ) {
+                onOpenDeepLink(trimmed)
+            } else if (trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("mailto:", ignoreCase = true)
+            ) {
+                runCatching { uriHandler.openUri(trimmed) }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { testTag = "chat_streaming_turn" },
+        verticalArrangement = Arrangement.spacedBy(spacing.space2),
+    ) {
+        val l0Summary = turn.l0ToolSummary
+        if (l0Summary != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+            ) {
+                if (turn.toolSteps.any { it.status == ChatToolStepStatus.RUNNING }) {
+                    ToneSpinner(size = spacing.space3, contentDescription = "正在查阅资料")
+                }
+                ToneBadge(
+                    label = l0Summary,
+                    tone = ToneSemanticTone.Neutral,
+                    tabular = true,
+                )
+            }
+
+            ToneL2Disclosure(title = "查看执行过程") {
+                turn.toolSteps.forEach { step ->
+                    Column(verticalArrangement = Arrangement.spacedBy(spacing.space1)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            ToneText(
+                                text = step.humanSummary,
+                                color = colors.inkSecondary,
+                                style = ToneTheme.typography.sm,
+                                modifier = Modifier.weight(1f),
+                            )
+                            val duration = step.durationMs
+                            if (duration != null) {
+                                Spacer(modifier = Modifier.width(spacing.space2))
+                                ToneText(
+                                    text = "${duration}ms",
+                                    color = colors.inkFaint,
+                                    style = ToneTheme.typography.xs.tabularNums(),
+                                )
+                            }
+                        }
+                        ToneText(
+                            text = "${step.toolName} (${step.status.name.lowercase()})",
+                            color = colors.inkMuted,
+                            style = ToneTheme.typography.code,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!turn.thinking.isNullOrBlank()) {
+            ToneL2Disclosure(title = "查看思考过程") {
+                ToneText(
+                    text = turn.thinking,
+                    color = colors.inkMuted,
+                    style = ToneTheme.typography.caption,
+                )
+            }
+        }
+
+        ToneSurface(
+            color = colors.bgCard,
+            contentColor = colors.ink,
+            shape = ToneTheme.shapes.lg,
+            border = BorderStroke(1.dp, colors.border),
+            topHighlightInDark = true,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(spacing.space4),
+                verticalArrangement = Arrangement.spacedBy(spacing.space2),
+            ) {
+                // Render immutable closed Markdown blocks independently of the active trailing block
+                turn.closedMarkdownBlocks.forEach { block ->
+                    if (block.isNotBlank()) {
+                        ToneMarkdownText(
+                            markdown = block,
+                            color = colors.ink,
+                            baseStyle = ToneTheme.typography.base,
+                            onLinkClick = handleMarkdownLink,
+                        )
+                    }
+                }
+                if (turn.activeMarkdownBlock.isNotEmpty()) {
+                    ToneMarkdownText(
+                        markdown = turn.activeMarkdownBlock,
+                        color = colors.ink,
+                        baseStyle = ToneTheme.typography.base,
+                        onLinkClick = handleMarkdownLink,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(spacing.space2),
+                ) {
+                    ToneSpinner(size = spacing.space3, contentDescription = "正在生成回复")
+                    ToneText(
+                        text = "正在生成…",
+                        color = colors.inkMuted,
+                        style = ToneTheme.typography.xs,
+                    )
+                }
             }
         }
     }

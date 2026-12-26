@@ -210,6 +210,35 @@ interface FdbaseApiClient : CapabilitiesApi {
         reason: String? = null,
     ): AppResult<CancelAgentRunResult>
 
+    suspend fun steerAgentRun(
+        endpoint: ServerEndpoint,
+        runId: String,
+        request: SteerAgentRunRequest,
+        idempotencyKey: String? = null,
+    ): AppResult<SteerAgentRunResult> = AppResult.Failure(
+        HumanError(
+            title = "当前服务器暂不支持运行中追问",
+            message = "请等待当前回复完成后再发送新消息。",
+            recoveryAction = ErrorRecoveryAction.DISMISS,
+            diagnostic = "status=404",
+        ),
+    )
+
+    suspend fun submitAgentClarification(
+        endpoint: ServerEndpoint,
+        runId: String,
+        questionId: String,
+        request: SubmitClarificationRequest,
+        idempotencyKey: String? = null,
+    ): AppResult<SubmitClarificationResult> = AppResult.Failure(
+        HumanError(
+            title = "当前服务器暂不支持结构化澄清回复",
+            message = "您可以直接在下方输入框补充说明。",
+            recoveryAction = ErrorRecoveryAction.DISMISS,
+            diagnostic = "status=404",
+        ),
+    )
+
     // --- HITL Approvals ---
     suspend fun listApprovals(
         endpoint: ServerEndpoint,

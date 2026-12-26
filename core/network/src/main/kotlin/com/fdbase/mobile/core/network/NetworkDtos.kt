@@ -384,6 +384,39 @@ data class CancelAgentRunResult(
 )
 
 @Serializable
+data class SteerAgentRunRequest(
+    val content: String,
+    @SerialName("client_send_key")
+    val clientSendKey: String,
+)
+
+@Serializable
+data class SteerAgentRunResult(
+    val queued: Boolean = true,
+    val status: String? = null,
+    @SerialName("queue_depth")
+    val queueDepth: Int? = null,
+    @SerialName("client_send_key")
+    val clientSendKey: String? = null,
+)
+
+@Serializable
+data class SubmitClarificationRequest(
+    val answer: String? = null,
+    @SerialName("selected_options")
+    val selectedOptions: List<String> = emptyList(),
+    val text: String? = null,
+)
+
+@Serializable
+data class SubmitClarificationResult(
+    val accepted: Boolean = true,
+    val status: String? = null,
+    @SerialName("question_id")
+    val questionId: String? = null,
+)
+
+@Serializable
 data class ApprovalCountSummary(
     val count: Int = 0,
     val pending: Int = 0,

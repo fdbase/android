@@ -55,6 +55,10 @@ import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.ServerHealthResponse
 import com.fdbase.mobile.core.network.SpaceFileContent
 import com.fdbase.mobile.core.network.StartAgentRunResult
+import com.fdbase.mobile.core.network.SteerAgentRunRequest
+import com.fdbase.mobile.core.network.SteerAgentRunResult
+import com.fdbase.mobile.core.network.SubmitClarificationRequest
+import com.fdbase.mobile.core.network.SubmitClarificationResult
 import com.fdbase.mobile.core.network.TriggerConversationRunRequest
 import com.fdbase.mobile.core.network.TriggerConversationRunResult
 import kotlinx.coroutines.Dispatchers
@@ -71,8 +75,10 @@ import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -157,9 +163,10 @@ class ChatViewModelTest {
             ),
         )
         advanceUntilIdle()
-        val runningAssistant = vm.uiState.value.messages.last()
-        assertEquals(1, runningAssistant.message.toolSteps.size)
-        assertEquals(ChatToolStepStatus.RUNNING, runningAssistant.message.toolSteps.single().status)
+        val runningTurn = vm.uiState.value.streamingTurn
+        assertNotNull(runningTurn)
+        assertEquals(1, runningTurn!!.toolSteps.size)
+        assertEquals(ChatToolStepStatus.RUNNING, runningTurn.toolSteps.single().status)
 
         sseFlow.emit(
             SseFrame(
@@ -745,6 +752,270 @@ class ChatViewModelTest {
         assertEquals("财务分析 Agent", messages.last().message.senderName)
         assertTrue(shouldShowAssistantSenderLabels(messages))
     }
+
+    @Test
+    fun `1000 streaming text_delta frames keep historical messages reference identical and archive once on done`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient().apply {
+            historyMessages = listOf(
+                ChatMessage(id = "h1", conversationId = "conv_perf", role = ChatMessageRole.USER, content = "历史问题", seq = 1L),
+                ChatMessage(id = "h2", conversationId = "conv_perf", role = ChatMessageRole.ASSISTANT, content = "历史回答", seq = 2L),
+            )
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_perf",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.loadMessages()
+        advanceUntilIdle()
+        val historyRefBeforeStream = vm.uiState.value.messages
+        assertEquals(2, historyRefBeforeStream.size)
+
+        vm.startSseStream(runId = "run_1k")
+        advanceUntilIdle()
+
+        repeat(1_000) { idx ->
+            sseFlow.emit(
+                SseFrame(
+                    id = (idx + 3).toString(),
+                    event = "text_delta",
+                    seq = (idx + 3).toLong(),
+                    data = """{"run_id":"run_1k","delta":"a"}""",
+                ),
+            )
+            if (idx % 200 == 0) {
+                // Physical isolation invariant: historical ImmutableList reference NEVER changes mid-stream
+                assertSame(historyRefBeforeStream, vm.uiState.value.messages)
+            }
+        }
+        advanceUntilIdle()
+        assertSame(historyRefBeforeStream, vm.uiState.value.messages)
+        assertEquals(1_000, vm.uiState.value.streamingTurn?.content?.length)
+
+        sseFlow.emit(SseFrame(id = "1004", event = "done", seq = 1004L, data = """{"run_id":"run_1k"}"""))
+        advanceUntilIdle()
+
+        assertNull(vm.uiState.value.streamingTurn)
+        assertFalse(vm.uiState.value.isStreaming)
+        assertEquals(3, vm.uiState.value.messages.size)
+        assertEquals(1_000, vm.uiState.value.messages.last().message.content.length)
+    }
+
+    @Test
+    fun `SendKey remains constant when optimistic outbox user message upgrades to server id`() = runTest {
+        val api = FakeChatApiClient().apply {
+            sendResult = AppResult.Success(
+                SendMessageResult(
+                    userMessage = ChatMessage(
+                        id = "srv_user_777",
+                        conversationId = "conv_sendkey",
+                        role = ChatMessageRole.USER,
+                        content = "测试零闪烁 SendKey",
+                        seq = 1L,
+                    ),
+                    run = AgentRunSummary(id = "run_sk", status = "running"),
+                    lastSeq = 1L,
+                ),
+            )
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_sendkey",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> emptyFlow() },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.onComposerInputChanged("测试零闪烁 SendKey")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val promoted = vm.uiState.value.messages.single()
+        assertEquals("srv_user_777", promoted.message.id)
+        assertNotNull(promoted.optimisticId)
+        assertTrue(promoted.optimisticId!!.startsWith("outbox_"))
+        assertEquals(promoted.optimisticId, promoted.sendKey)
+        assertNotEquals(promoted.message.id, promoted.sendKey)
+    }
+
+    @Test
+    fun `DeepSeek call_0 tool IDs across two consecutive runs remain isolated via 4-tuple buildToolPartKey`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_call0",
+            apiClient = FakeChatApiClient(),
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.startSseStream(runId = "run_alpha")
+        advanceUntilIdle()
+        sseFlow.emit(SseFrame(id = "1", event = "tool_start", seq = 1L, data = """{"run_id":"run_alpha","tool_call_id":"call_0","tool_name":"kb_search","human_summary":"第一轮检索"}"""))
+        sseFlow.emit(SseFrame(id = "2", event = "tool_end", seq = 2L, data = """{"run_id":"run_alpha","tool_call_id":"call_0","tool_name":"kb_search","status":"completed"}"""))
+        sseFlow.emit(SseFrame(id = "3", event = "text_delta", seq = 3L, data = """{"run_id":"run_alpha","delta":"第一轮结果"}"""))
+        sseFlow.emit(SseFrame(id = "4", event = "done", seq = 4L, data = """{"run_id":"run_alpha"}"""))
+        advanceUntilIdle()
+
+        vm.startSseStream(runId = "run_beta")
+        advanceUntilIdle()
+        sseFlow.emit(SseFrame(id = "5", event = "tool_start", seq = 5L, data = """{"run_id":"run_beta","tool_call_id":"call_0","tool_name":"file_read","human_summary":"第二轮读文件"}"""))
+        sseFlow.emit(SseFrame(id = "6", event = "tool_end", seq = 6L, data = """{"run_id":"run_beta","tool_call_id":"call_0","tool_name":"file_read","status":"completed"}"""))
+        sseFlow.emit(SseFrame(id = "7", event = "text_delta", seq = 7L, data = """{"run_id":"run_beta","delta":"第二轮结果"}"""))
+        sseFlow.emit(SseFrame(id = "8", event = "done", seq = 8L, data = """{"run_id":"run_beta"}"""))
+        advanceUntilIdle()
+
+        val msgs = vm.uiState.value.messages
+        assertEquals(2, msgs.size)
+        val step1 = msgs[0].message.toolSteps.single()
+        val step2 = msgs[1].message.toolSteps.single()
+        assertNotEquals(step1.id, step2.id)
+        assertTrue(step1.id.startsWith("run_alpha::") && step1.id.endsWith("::call_0"))
+        assertTrue(step2.id.startsWith("run_beta::") && step2.id.endsWith("::call_0"))
+    }
+
+    @Test
+    fun `steer sends client_send_key during streaming and transparently falls back to normal send on 409`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient().apply {
+            steerResult = AppResult.Success(SteerAgentRunResult(queued = true, queueDepth = 1))
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_steer",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.startSseStream(runId = "run_live")
+        advanceUntilIdle()
+
+        // 1. Successful steer while streaming
+        vm.onComposerInputChanged("请重点关注现金流")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertEquals(1, api.steerCalls.size)
+        assertEquals("run_live", api.steerCalls.single().first)
+        assertEquals("请重点关注现金流", api.steerCalls.single().second.content)
+        assertTrue(api.steerCalls.single().second.clientSendKey.isNotBlank())
+        assertEquals(1, vm.uiState.value.steerQueueDepth)
+        assertEquals("", vm.uiState.value.composerInput)
+
+        // 2. HTTP 409 (run already terminal) -> transparently falls back to normal sendMessage
+        api.steerResult = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(409)))
+        api.sendResult = AppResult.Success(
+            SendMessageResult(
+                userMessage = ChatMessage(id = "srv_u_fallback", conversationId = "conv_steer", role = ChatMessageRole.USER, content = "补充第二个问题", seq = 20L),
+                run = AgentRunSummary(id = "run_next", status = "running"),
+                lastSeq = 20L,
+            ),
+        )
+        vm.onComposerInputChanged("补充第二个问题")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertEquals(2, api.steerCalls.size)
+        assertTrue(vm.uiState.value.messages.any { it.message.id == "srv_u_fallback" })
+        assertEquals("run_next", vm.uiState.value.activeRunId)
+    }
+
+    @Test
+    fun `clarify required strips Recommended badges, submits original value, and preserves draft on dismiss`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient().apply {
+            clarifyResult = AppResult.Success(SubmitClarificationResult(accepted = true, questionId = "q_db"))
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_clarify",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.startSseStream(runId = "run_c1")
+        advanceUntilIdle()
+
+        sseFlow.emit(
+            SseFrame(
+                id = "10",
+                event = "clarify.required",
+                seq = 10L,
+                data = """{"run_id":"run_c1","question_id":"q_db","prompt":"请选择目标数据库？","options":["PostgreSQL 17 (Recommended)","SQLite（推荐）","MySQL 8"],"multi_select":false,"allow_free_text":true}""",
+            ),
+        )
+        advanceUntilIdle()
+
+        val card = vm.uiState.value.activeClarification
+        assertNotNull(card)
+        assertEquals("q_db", card!!.questionId)
+        assertEquals(3, card.options.size)
+        assertEquals("PostgreSQL 17", card.options[0].displayLabel)
+        assertEquals("PostgreSQL 17 (Recommended)", card.options[0].value)
+        assertTrue(card.options[0].isRecommended)
+        assertEquals("SQLite", card.options[1].displayLabel)
+        assertEquals("SQLite（推荐）", card.options[1].value)
+        assertTrue(card.options[1].isRecommended)
+        assertFalse(card.options[2].isRecommended)
+
+        // Submitting sends original option value to POST /clarify/{question_id}
+        vm.submitClarification(selectedValues = listOf(card.options[0].value), freeText = "需要开启分表")
+        advanceUntilIdle()
+
+        assertNull(vm.uiState.value.activeClarification)
+        assertEquals(1, api.clarifyCalls.size)
+        assertEquals("q_db", api.clarifyCalls.single().second)
+        assertEquals(listOf("PostgreSQL 17 (Recommended)"), api.clarifyCalls.single().third.selectedOptions)
+        assertEquals("需要开启分表", api.clarifyCalls.single().third.text)
+
+        // Dismissing preserves uncommitted draft text into main composerInput
+        sseFlow.emit(
+            SseFrame(
+                id = "11",
+                event = "clarify.required",
+                seq = 11L,
+                data = """{"run_id":"run_c1","question_id":"q_2","prompt":"补充区域？","options":[]}""",
+            ),
+        )
+        advanceUntilIdle()
+        vm.dismissClarification("华东区生产环境")
+        assertNull(vm.uiState.value.activeClarification)
+        assertEquals("华东区生产环境", vm.uiState.value.composerInput)
+    }
+
+    @Test
+    fun `legacy server returning 404 on steer gracefully hides steer and clarify controls without error`() = runTest {
+        val sseFlow = MutableSharedFlow<SseFrame>()
+        val api = FakeChatApiClient().apply {
+            steerResult = AppResult.Failure(HumanErrorPresenter.present(ErrorCause.HttpStatus(404)))
+        }
+        val vm = ChatViewModel(
+            endpoint = endpoint,
+            conversationId = "conv_legacy",
+            apiClient = api,
+            eventStreamSource = { _, _, _, _ -> sseFlow },
+            offlineCacheStore = FakeChatCacheStore(),
+        )
+
+        vm.startSseStream(runId = "run_old")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.supportsSteerClarify)
+
+        vm.onComposerInputChanged("旧服务器追问测试")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.supportsSteerClarify)
+        assertNull(vm.uiState.value.error)
+        assertEquals("旧服务器追问测试", vm.uiState.value.composerInput)
+        assertFalse(vm.uiState.value.canSteer)
+    }
 }
 
 private class FakeOutboxSyncScheduler : OutboxSyncScheduler {
@@ -841,6 +1112,10 @@ private class FakeChatApiClient : FdbaseApiClient {
     var lastMarkedRead: Pair<String, Long>? = null
     var lastSendIdempotencyKey: String? = null
     var lastTriggerIdempotencyKey: String? = null
+    var steerResult: AppResult<SteerAgentRunResult> = AppResult.Success(SteerAgentRunResult(queued = true, queueDepth = 1))
+    var clarifyResult: AppResult<SubmitClarificationResult> = AppResult.Success(SubmitClarificationResult(accepted = true))
+    val steerCalls = mutableListOf<Pair<String, SteerAgentRunRequest>>()
+    val clarifyCalls = mutableListOf<Triple<String, String, SubmitClarificationRequest>>()
 
     override suspend fun fetchCapabilities(baseUrl: String): AppResult<ServerCapabilities> = AppResult.Success(ServerCapabilities())
     override suspend fun fetchHealth(baseUrl: String): AppResult<ServerHealthResponse> = AppResult.Success(ServerHealthResponse())
@@ -914,6 +1189,14 @@ private class FakeChatApiClient : FdbaseApiClient {
         cancelAgentRunCalls++
         lastCanceledRunId = runId
         return AppResult.Success(CancelAgentRunResult(canceled = true))
+    }
+    override suspend fun steerAgentRun(endpoint: ServerEndpoint, runId: String, request: SteerAgentRunRequest, idempotencyKey: String?): AppResult<SteerAgentRunResult> {
+        steerCalls.add(runId to request)
+        return steerResult
+    }
+    override suspend fun submitAgentClarification(endpoint: ServerEndpoint, runId: String, questionId: String, request: SubmitClarificationRequest, idempotencyKey: String?): AppResult<SubmitClarificationResult> {
+        clarifyCalls.add(Triple(runId, questionId, request))
+        return clarifyResult
     }
     override suspend fun listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?): AppResult<List<ApprovalItem>> =
         AppResult.Success(emptyList())

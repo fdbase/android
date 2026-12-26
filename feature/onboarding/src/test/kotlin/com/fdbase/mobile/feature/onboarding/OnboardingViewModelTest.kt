@@ -595,6 +595,102 @@ class OnboardingViewModelTest {
     }
 
     @Test
+    fun `single instance onboarding preserves settings 3B preferences across first login and add server`() = runTest {
+        val api = FakeOnboardingApiClient().apply {
+            capabilitiesResult = AppResult.Success(
+                ServerCapabilities(serverVersion = "0.5.0", passwordLoginEnabled = true),
+            )
+            loginResult = AppResult.Success(
+                LoginResponse(
+                    sessionId = "sess_a",
+                    desktopToken = "fdb_token_a",
+                    user = UserProfile(id = "u1", username = "alice", displayName = "Alice"),
+                    org = OrgSummary(id = "o1", name = "工作区 A"),
+                ),
+            )
+        }
+        val vault = FakeCredentialVault()
+        val cache = FakeOfflineCacheStore()
+        val diagnostics = FakeDiagnosticsService(
+            initial = DiagnosticsPreferencesSnapshot(
+                installId = "install-single-instance",
+                crashReportingEnabled = false,
+                telemetryEnabled = false,
+                consentConfirmed = false,
+                route = DiagnosticsRoute.WORKSPACE_SERVER,
+            ),
+        )
+        val vm = OnboardingViewModel(
+            apiClient = api,
+            credentialVault = vault,
+            offlineCacheStore = cache,
+            diagnosticsService = diagnostics,
+        )
+        advanceUntilIdle()
+
+        // 1. First install: user explicitly enables diagnostics consent and logs into Server A
+        vm.onDiagnosticsConsentChanged(true)
+        vm.onServerUrlChanged("https://server-a.example.com")
+        vm.probeServer()
+        advanceUntilIdle()
+        vm.onUsernameChanged("alice")
+        vm.onPasswordChanged("secret-a")
+        vm.submitPasswordLogin()
+        advanceUntilIdle()
+
+        val consentCallsAfterServerA = diagnostics.setOnboardingConsentCalls
+        assertTrue(consentCallsAfterServerA >= 1)
+        assertTrue(diagnostics.snapshot.consentConfirmed)
+        assertTrue(diagnostics.snapshot.crashReportingEnabled)
+        assertTrue(diagnostics.snapshot.telemetryEnabled)
+
+        // 2. Simulate Settings screen updating 3B toggles (crash=true, telemetry=false, route=PUBLIC_CLOUD)
+        diagnostics.setCrashReportingEnabled(true)
+        diagnostics.setTelemetryEnabled(false)
+        diagnostics.setRoute(DiagnosticsRoute.PUBLIC_CLOUD)
+
+        // 3. Simulate tapping "Add Workspace" on the SAME OnboardingViewModel instance
+        vm.resetForm()
+        vm.refreshDiagnosticsPreferencesIfUnmodified()
+        advanceUntilIdle()
+
+        // Assert form is cleared and checkbox reflects latest diagnostics state
+        assertEquals("", vm.uiState.value.serverUrlInput)
+        assertEquals("", vm.uiState.value.usernameInput)
+        assertEquals("", vm.uiState.value.passwordInput)
+        assertTrue(vm.uiState.value.diagnosticsConsentEnabled)
+
+        // 4. Login to Server B without touching the diagnostics checkbox
+        api.loginResult = AppResult.Success(
+            LoginResponse(
+                sessionId = "sess_b",
+                desktopToken = "fdb_token_b",
+                user = UserProfile(id = "u2", username = "bob", displayName = "Bob"),
+                org = OrgSummary(id = "o2", name = "工作区 B"),
+            ),
+        )
+        vm.onServerUrlChanged("https://server-b.example.com")
+        vm.probeServer()
+        advanceUntilIdle()
+        vm.onUsernameChanged("bob")
+        vm.onPasswordChanged("secret-b")
+        vm.submitPasswordLogin()
+        advanceUntilIdle()
+
+        // Assert Server B login did NOT overwrite Settings 3B preferences or re-invoke setOnboardingConsent
+        assertTrue(diagnostics.snapshot.crashReportingEnabled)
+        assertFalse(diagnostics.snapshot.telemetryEnabled)
+        assertEquals(DiagnosticsRoute.PUBLIC_CLOUD, diagnostics.snapshot.route)
+        assertEquals(consentCallsAfterServerA, diagnostics.setOnboardingConsentCalls)
+
+        // Bonus check: if Settings later turns both off, refreshDiagnosticsPreferencesIfUnmodified updates UI checkbox
+        diagnostics.setCrashReportingEnabled(false)
+        vm.refreshDiagnosticsPreferencesIfUnmodified()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.diagnosticsConsentEnabled)
+    }
+
+    @Test
     fun `OIDC callback after process death hydrates saved SPKI pin before token exchange`() = runTest {
         val origin = "https://private-sso.lan"
         val serverId = OnboardingViewModel.deriveServerId(origin)

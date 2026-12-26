@@ -165,6 +165,13 @@ class OnboardingViewModel internal constructor(
         }
     }
 
+    fun refreshDiagnosticsPreferencesIfUnmodified() {
+        if (userModifiedDiagnosticsConsent) return
+        viewModelScope.launch {
+            syncDiagnosticsPreferences()
+        }
+    }
+
     suspend fun hasRestorableOidcSession(): Boolean {
         if (pendingOidcSession != null) return true
         val persisted = runCatching { credentialVault.readPendingOidcSession() }.getOrNull()
@@ -773,6 +780,9 @@ class OnboardingViewModel internal constructor(
                 existingConsentConfirmed = true
             }
         }
+        userModifiedDiagnosticsConsent = false
+        savedStateHandle[KEY_DIAG_CONSENT_MODIFIED] = false
+        existingConsentConfirmed = true
         return profile
     }
 

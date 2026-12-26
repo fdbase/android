@@ -237,6 +237,7 @@ fun FdbShellApp(
 
         when (route) {
             is FdbRoute.PairConfirm -> {
+                onboardingViewModel.resetForm()
                 isAddingServer = activeServer != null
                 onboardingViewModel.handlePairDeepLink(route.origin, route.code)
             }
@@ -253,6 +254,7 @@ fun FdbShellApp(
             }
 
             FdbRoute.Onboarding -> {
+                onboardingViewModel.resetForm()
                 isAddingServer = true
             }
 
@@ -300,6 +302,7 @@ fun FdbShellApp(
                             deps.offlineCacheStore.readBrand(profile.id)
                         }
                         sessionStoreHost.clearSession(profile.id)
+                        onboardingViewModel.resetForm()
                         activeServer = profile
                         brandConfig = nextBrand
                         orgMode = null
@@ -400,11 +403,15 @@ fun FdbShellApp(
                         val parsed = FdbDeepLinkParser.parse(uri)
                         when (parsed) {
                             is FdbRoute.PairConfirm -> {
+                                onboardingViewModel.resetForm()
                                 isAddingServer = true
                                 onboardingViewModel.handlePairDeepLink(parsed.origin, parsed.code)
                             }
                             is FdbRoute.AuthCallback -> Unit
-                            FdbRoute.Onboarding -> isAddingServer = true
+                            FdbRoute.Onboarding -> {
+                                onboardingViewModel.resetForm()
+                                isAddingServer = true
+                            }
                             null -> Unit
                             else -> parsed.toShellNavKey()?.let { navigateToNavKey(backStack, it) }
                         }
@@ -427,7 +434,10 @@ fun FdbShellApp(
                             resetBackStackTo(backStack, FdbNavKey.Hub)
                         }
                     },
-                    onAddServer = { isAddingServer = true },
+                    onAddServer = {
+                        onboardingViewModel.resetForm()
+                        isAddingServer = true
+                    },
                         onSessionExpired = { transitionAfterServerSignOut(server, true) },
                         onLoggedOut = { transitionAfterServerSignOut(server, false) },
                     )

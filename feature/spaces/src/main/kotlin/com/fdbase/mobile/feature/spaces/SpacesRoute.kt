@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -73,8 +74,14 @@ fun SpacesRoute(
         viewModel.loadSpaces()
         if (!initialSpaceSlug.isNullOrBlank()) {
             viewModel.openSpaceBySlug(initialSpaceSlug)
-        } else if (viewModel.uiState.value.pane != SpacesPane.LIST) {
-            viewModel.resetToList()
+        }
+    }
+
+    DisposableEffect(viewModel, initialSpaceSlug) {
+        onDispose {
+            if (!initialSpaceSlug.isNullOrBlank()) {
+                viewModel.resetToList()
+            }
         }
     }
 

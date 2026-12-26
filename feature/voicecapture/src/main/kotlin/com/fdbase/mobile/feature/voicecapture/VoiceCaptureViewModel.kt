@@ -1,15 +1,17 @@
 package com.fdbase.mobile.feature.voicecapture
 
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.fdbase.mobile.core.common.AppResult
 import com.fdbase.mobile.core.model.MeetingPromotionOptions
 import com.fdbase.mobile.core.model.SpaceSummary
 import com.fdbase.mobile.core.network.ServerEndpoint
+import com.fdbase.mobile.core.voicecapture.AudioInputDevice
 import com.fdbase.mobile.core.voicecapture.VoiceCaptureEngine
 import com.fdbase.mobile.core.voicecapture.VoiceCaptureStartRequest
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,7 +20,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
- * Strict-UDF ViewModel coordinating pure-native 6-layer voice capture, offline segment flushing,
+ * Strict-UDF Lifecycle [ViewModel] coordinating pure-native 6-layer voice capture,
+ * offline VFS segment flushing, audio input device switching, plugin availability degradation,
  * and explicit `personal-*` promotion confirmation (enforcing `ArchitectureConstitutionTest`).
  */
 class VoiceCaptureViewModel(
@@ -27,15 +30,25 @@ class VoiceCaptureViewModel(
     private val deviceId: String,
     private val sourceSpaceSlug: String? = null,
     private val sourceSpaceId: String? = null,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-) {
+    private val scope: CoroutineScope? = null,
+    meetingsPluginInstalled: Boolean = true,
+) : ViewModel() {
+
+    private val workScope: CoroutineScope
+        get() = scope ?: viewModelScope
+
     private val _uiState = MutableStateFlow(
-        VoiceCaptureUiState(sourceSpaceSlug = sourceSpaceSlug),
+        VoiceCaptureUiState(
+            isMeetingsPluginInstalled = meetingsPluginInstalled,
+            sourceSpaceSlug = sourceSpaceSlug,
+        ),
     )
     val uiState: StateFlow<VoiceCaptureUiState> = _uiState.asStateFlow()
 
+    private val snapshotCollectJob: Job
+
     init {
-        scope.launch {
+        snapshotCollectJob = workScope.launch {
             engine.snapshot.collect { snap ->
                 _uiState.update { current ->
                     current.copy(
@@ -46,8 +59,10 @@ class VoiceCaptureViewModel(
                         currentSeqNo = snap.currentSeqNo,
                         sealedSegmentCount = snap.sealedSegmentCount,
                         pendingUploadCount = snap.pendingUploadCount,
+                        permanentFailedUploadCount = snap.permanentFailedUploadCount,
                         activeRoute = snap.activeRoute,
                         activeDeviceLabel = snap.activeDeviceLabel,
+                        availableInputDevices = snap.availableInputDevices.toImmutableList(),
                         routeHistory = snap.routeHistory.toImmutableList(),
                         hardwareEffects = snap.hardwareEffects,
                         interruptionCount = snap.interruptionCount,
@@ -62,15 +77,29 @@ class VoiceCaptureViewModel(
         }
     }
 
+    fun setMeetingsPluginInstalled(installed: Boolean) {
+        _uiState.update { it.copy(isMeetingsPluginInstalled = installed) }
+    }
+
+    fun refreshInputDevices() {
+        val devices = engine.refreshAvailableInputDevices()
+        _uiState.update { it.copy(availableInputDevices = devices.toImmutableList()) }
+    }
+
+    fun selectInputDevice(device: AudioInputDevice) {
+        engine.selectInputDevice(device)
+    }
+
     fun startRecording(
         title: String? = null,
         hasMicrophonePermission: Boolean = true,
     ) {
-        scope.launch {
+        val remoteEndpoint = if (_uiState.value.isMeetingsPluginInstalled) endpoint else null
+        workScope.launch {
             _uiState.update { it.copy(networkError = null, captureErrorCode = null) }
             engine.startCapture(
                 VoiceCaptureStartRequest(
-                    endpoint = endpoint,
+                    endpoint = remoteEndpoint,
                     spaceId = sourceSpaceId,
                     spaceSlug = sourceSpaceSlug,
                     deviceId = deviceId,
@@ -89,9 +118,10 @@ class VoiceCaptureViewModel(
         title: String? = null,
         consentAck: Boolean = false,
     ) {
-        scope.launch {
+        val remoteEndpoint = if (_uiState.value.isMeetingsPluginInstalled) endpoint else null
+        workScope.launch {
             val outcome = engine.finalizeCapture(
-                endpoint = endpoint,
+                endpoint = remoteEndpoint,
                 title = title,
                 consentAck = consentAck,
             )
@@ -99,6 +129,7 @@ class VoiceCaptureViewModel(
                 current.copy(
                     activeMeetingId = outcome.serverSession?.meetingId ?: current.activeMeetingId,
                     pendingUploadCount = outcome.uploadReport?.remainingCount ?: engine.uploadQueue.pendingCount(),
+                    permanentFailedUploadCount = engine.uploadQueue.permanentFailedCount(),
                     lastFingerprint = outcome.sessionFingerprint,
                 )
             }
@@ -106,13 +137,30 @@ class VoiceCaptureViewModel(
     }
 
     fun flushOfflineQueue() {
-        scope.launch {
+        if (!_uiState.value.isMeetingsPluginInstalled) return
+        workScope.launch {
             _uiState.update { it.copy(isSyncingQueue = true, networkError = null) }
             val report = engine.flushPendingUploads(endpoint = endpoint, forceAll = true)
             _uiState.update {
                 it.copy(
                     isSyncingQueue = false,
                     pendingUploadCount = report.remainingCount,
+                    permanentFailedUploadCount = engine.uploadQueue.permanentFailedCount(),
+                )
+            }
+        }
+    }
+
+    fun retryPermanentFailedUploads() {
+        if (!_uiState.value.isMeetingsPluginInstalled) return
+        workScope.launch {
+            _uiState.update { it.copy(isSyncingQueue = true, networkError = null) }
+            val report = engine.retryPermanentFailedUploads(endpoint = endpoint)
+            _uiState.update {
+                it.copy(
+                    isSyncingQueue = false,
+                    pendingUploadCount = report.remainingCount,
+                    permanentFailedUploadCount = engine.uploadQueue.permanentFailedCount(),
                 )
             }
         }
@@ -122,6 +170,7 @@ class VoiceCaptureViewModel(
         meetingId: String,
         targetSpaces: List<SpaceSummary>,
     ) {
+        if (!_uiState.value.isMeetingsPluginInstalled) return
         val currentSourceSlug = _uiState.value.sourceSpaceSlug
         val eligibleTargets = targetSpaces.filter { it.slug != currentSourceSlug }
         _uiState.update { current ->
@@ -200,6 +249,7 @@ class VoiceCaptureViewModel(
      * Explicit confirmation action for `personal-*` -> Team Space promotion.
      */
     fun confirmExplicitPromotion() {
+        if (!_uiState.value.isMeetingsPluginInstalled) return
         val draft = _uiState.value.promotionDraft
         val meetingId = draft.meetingId ?: return
         val targetSlug = draft.selectedTargetSpaceSlug ?: return
@@ -209,7 +259,7 @@ class VoiceCaptureViewModel(
             .firstOrNull { it.slug == targetSlug }
             ?.id
 
-        scope.launch {
+        workScope.launch {
             _uiState.update { current ->
                 current.copy(
                     networkError = null,
@@ -240,6 +290,7 @@ class VoiceCaptureViewModel(
                         )
                     }
                 }
+
                 is AppResult.Failure -> {
                     _uiState.update { current ->
                         current.copy(
@@ -256,7 +307,13 @@ class VoiceCaptureViewModel(
         _uiState.update { it.copy(networkError = null, captureErrorCode = null) }
     }
 
+    public override fun onCleared() {
+        snapshotCollectJob.cancel()
+        super.onCleared()
+    }
+
     fun close() {
-        scope.cancel()
+        onCleared()
+        scope?.cancel()
     }
 }

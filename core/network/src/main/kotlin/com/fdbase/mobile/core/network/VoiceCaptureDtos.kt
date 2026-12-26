@@ -9,8 +9,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
 /**
- * Step 2 Control Plane wire DTOs for `/api/v1/meetings/capture-sessions` and
- * `/api/v1/meetings/{id}/promote` (aligned with ADR-0011 Step 2 flat Huma JSON schema).
+ * Stage 3B wire DTOs for `/api/v1/ext/routes/workspace-meetings/capture-sessions*`,
+ * `/api/v1/ext/routes/workspace-meetings/meetings/{id}/promote`, and KB Space VFS chunked uploads
+ * (`/api/v1/spaces/{slug}/uploads/init|parts|complete`).
  */
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -103,4 +104,83 @@ data class PromoteMeetingRequest(
     @SerialName("include_voiceprint_matches")
     val includeVoiceprintMatches: Boolean = false,
     val note: String? = null,
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class VfsUploadInitRequest(
+    val path: String,
+    @SerialName("size_bytes")
+    val sizeBytes: Long,
+    @EncodeDefault
+    @SerialName("mime_type")
+    val mimeType: String = "audio/wav",
+)
+
+@Serializable
+data class VfsUploadInitResponse(
+    @SerialName("upload_id")
+    val uploadId: String,
+    @SerialName("space_slug")
+    val spaceSlug: String? = null,
+    @SerialName("rel_path")
+    val relPath: String? = null,
+    @SerialName("total_size")
+    val totalSize: Long = 0L,
+    @SerialName("part_size")
+    val partSize: Long = 0L,
+    @SerialName("part_size_bytes")
+    val partSizeBytes: Long = 0L,
+    @SerialName("total_parts")
+    val totalParts: Int = 1,
+    @SerialName("disk_warning")
+    val diskWarning: Boolean = false,
+) {
+    fun effectivePartSizeBytes(defaultPartSizeBytes: Long = DEFAULT_PART_SIZE_BYTES): Long =
+        when {
+            partSizeBytes > 0L -> partSizeBytes
+            partSize > 0L -> partSize
+            else -> defaultPartSizeBytes
+        }
+
+    companion object {
+        const val DEFAULT_PART_SIZE_BYTES: Long = 5L * 1024L * 1024L
+    }
+}
+
+@Serializable
+data class VfsSpaceFileDto(
+    val id: String,
+    @SerialName("space_id")
+    val spaceId: String? = null,
+    @SerialName("space_slug")
+    val spaceSlug: String? = null,
+    @SerialName("rel_path")
+    val relPath: String? = null,
+    @SerialName("size_bytes")
+    val sizeBytes: Long = 0L,
+    @SerialName("mime_type")
+    val mimeType: String? = null,
+    val sha256: String? = null,
+)
+
+@Serializable
+data class VfsUploadCompleteResponse(
+    val file: VfsSpaceFileDto? = null,
+    @SerialName("rel_path")
+    val relPath: String? = null,
+    val name: String? = null,
+    @SerialName("size_bytes")
+    val sizeBytes: Long = 0L,
+    val sha256: String? = null,
+    @SerialName("refinery_status")
+    val refineryStatus: String? = null,
+)
+
+data class UploadedAudioBlobInfo(
+    val vfsFileId: String,
+    val spaceSlug: String,
+    val relPath: String,
+    val sizeBytes: Long,
+    val sha256: String? = null,
 )

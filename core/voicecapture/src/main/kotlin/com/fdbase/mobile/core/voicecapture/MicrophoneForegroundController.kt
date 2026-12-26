@@ -12,6 +12,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.fdbase.mobile.core.common.FdbLogger
+import java.util.concurrent.atomic.AtomicLong
 
 data class ForegroundCaptureNotification(
     val title: String,
@@ -40,15 +41,18 @@ class AndroidMicrophoneForegroundController(
         get() = running
 
     override fun startForegroundCapture(notification: ForegroundCaptureNotification): Boolean {
+        val token = AndroidMicrophoneForegroundService.nextActiveToken()
         val intent = Intent(context.applicationContext, AndroidMicrophoneForegroundService::class.java).apply {
             action = AndroidMicrophoneForegroundService.ACTION_START
             putExtra(AndroidMicrophoneForegroundService.EXTRA_TITLE, notification.title)
             putExtra(AndroidMicrophoneForegroundService.EXTRA_DETAIL, notification.detail)
+            putExtra(AndroidMicrophoneForegroundService.EXTRA_SESSION_TOKEN, token)
         }
         val started = runCatching {
             context.applicationContext.startForegroundService(intent)
             true
         }.getOrElse { ex ->
+            AndroidMicrophoneForegroundService.invalidateActiveToken()
             FdbLogger.w(TAG, "Failed to start microphone foreground service", ex)
             false
         }
@@ -58,15 +62,21 @@ class AndroidMicrophoneForegroundController(
 
     override fun updateNotification(notification: ForegroundCaptureNotification) {
         if (!running) return
+        val token = AndroidMicrophoneForegroundService.currentActiveToken()
         val intent = Intent(context.applicationContext, AndroidMicrophoneForegroundService::class.java).apply {
             action = AndroidMicrophoneForegroundService.ACTION_UPDATE
             putExtra(AndroidMicrophoneForegroundService.EXTRA_TITLE, notification.title)
             putExtra(AndroidMicrophoneForegroundService.EXTRA_DETAIL, notification.detail)
+            putExtra(AndroidMicrophoneForegroundService.EXTRA_SESSION_TOKEN, token)
         }
         runCatching { context.applicationContext.startService(intent) }
     }
 
     override fun stopForegroundCapture() {
+        // Invalidate token first so an in-flight startForegroundService(ACTION_START) still promotes
+        // to foreground safely (avoiding Android 14–16 ForegroundServiceDidNotStartInTimeException)
+        // and immediately tears itself down cleanly.
+        AndroidMicrophoneForegroundService.invalidateActiveToken()
         if (!running) return
         running = false
         val intent = Intent(context.applicationContext, AndroidMicrophoneForegroundService::class.java).apply {
@@ -86,33 +96,83 @@ class AndroidMicrophoneForegroundController(
  */
 class AndroidMicrophoneForegroundService : Service() {
 
+    @Volatile
+    private var inForeground: Boolean = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        return when (resolveStartDisposition(intent?.action)) {
+        val action = intent?.action
+        val intentToken = intent?.getLongExtra(EXTRA_SESSION_TOKEN, NO_TOKEN) ?: NO_TOKEN
+        val currentToken = activeSessionToken.get()
+
+        return when (resolveStartDisposition(action)) {
             MicServiceStartDisposition.STOP_SELF -> {
-                if (intent?.action == ACTION_STOP) {
-                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                if (action == ACTION_STOP) {
+                    if (!inForeground) {
+                        // Guard against ForegroundServiceDidNotStartInTimeException when stop arrives
+                        // right after startForegroundService() before initial promotion completed.
+                        promoteToForegroundSafely(DEFAULT_TITLE, DEFAULT_DETAIL)
+                    }
+                    demoteForegroundSafely()
                 }
-                stopSelf()
+                stopSelf(startId)
                 SERVICE_START_MODE
             }
+
             MicServiceStartDisposition.START_FOREGROUND -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_TITLE
                 val detail = intent?.getStringExtra(EXTRA_DETAIL)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_DETAIL
-                ensureNotificationChannel()
-                val notification = buildNotification(title, detail)
-                val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                } else {
-                    0
+
+                val promoted = promoteToForegroundSafely(title, detail)
+                if (!promoted) {
+                    stopSelf(startId)
+                    return SERVICE_START_MODE
                 }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+
+                if (shouldStopImmediatelyAfterPromotion(intentToken, currentToken)) {
+                    FdbLogger.i(TAG, "Foreground service stop requested during startup; stopping cleanly after promotion")
+                    demoteForegroundSafely()
+                    stopSelf(startId)
+                    return SERVICE_START_MODE
+                }
+
                 FdbLogger.i(TAG, "Microphone foreground service active")
                 SERVICE_START_MODE
             }
+        }
+    }
+
+    override fun onDestroy() {
+        demoteForegroundSafely()
+        super.onDestroy()
+    }
+
+    private fun promoteToForegroundSafely(title: String, detail: String): Boolean {
+        ensureNotificationChannel()
+        val notification = buildNotification(title, detail)
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        return runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+            inForeground = true
+            true
+        }.getOrElse { ex ->
+            FdbLogger.w(TAG, "Unable to promote microphone service to foreground", ex)
+            false
+        }
+    }
+
+    private fun demoteForegroundSafely() {
+        if (!inForeground) return
+        inForeground = false
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
     }
 
@@ -151,15 +211,25 @@ class AndroidMicrophoneForegroundService : Service() {
         private const val TAG = "MicForegroundService"
         internal const val SERVICE_START_MODE: Int = START_NOT_STICKY
         const val CHANNEL_ID = "fdbase_voice_capture"
-        const val CHANNEL_NAME = "Voice Capture"
+        const val CHANNEL_NAME = "会议收音"
         const val NOTIFICATION_ID = 4102
         const val ACTION_START = "com.fdbase.mobile.voicecapture.ACTION_START"
         const val ACTION_UPDATE = "com.fdbase.mobile.voicecapture.ACTION_UPDATE"
         const val ACTION_STOP = "com.fdbase.mobile.voicecapture.ACTION_STOP"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_DETAIL = "extra_detail"
-        private const val DEFAULT_TITLE = "Recording in progress"
-        private const val DEFAULT_DETAIL = "Audio segments are saved safely on device"
+        const val EXTRA_SESSION_TOKEN = "extra_session_token"
+        private const val NO_TOKEN = -1L
+        internal const val DEFAULT_TITLE = "正在进行会议收音"
+        internal const val DEFAULT_DETAIL = "音频分片正在安全保存至本地"
+
+        private val activeSessionToken = AtomicLong(0L)
+
+        internal fun nextActiveToken(): Long = activeSessionToken.incrementAndGet()
+
+        internal fun currentActiveToken(): Long = activeSessionToken.get()
+
+        internal fun invalidateActiveToken(): Long = activeSessionToken.incrementAndGet()
 
         /**
          * Determines whether `onStartCommand` may call `startForeground(FOREGROUND_SERVICE_TYPE_MICROPHONE)`.
@@ -171,5 +241,15 @@ class AndroidMicrophoneForegroundService : Service() {
                 ACTION_START, ACTION_UPDATE -> MicServiceStartDisposition.START_FOREGROUND
                 else -> MicServiceStartDisposition.STOP_SELF
             }
+
+        /**
+         * Returns true when a stop occurred between `startForegroundService()` and `onStartCommand()`.
+         * The service MUST still call `startForeground()` first to satisfy Android 14–16 FGS timing
+         * contracts, then immediately stop itself.
+         */
+        internal fun shouldStopImmediatelyAfterPromotion(
+            intentToken: Long,
+            currentToken: Long,
+        ): Boolean = intentToken != NO_TOKEN && intentToken != currentToken
     }
 }

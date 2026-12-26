@@ -10,6 +10,8 @@ import com.fdbase.mobile.core.model.HardwareEffectsStatus
 import com.fdbase.mobile.core.model.PromotedMeetingInfo
 import com.fdbase.mobile.core.model.SpaceSummary
 import com.fdbase.mobile.core.model.VoiceCaptureErrorCode
+import com.fdbase.mobile.core.voicecapture.AndroidAudioRouteMonitor
+import com.fdbase.mobile.core.voicecapture.AudioInputDevice
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 
@@ -38,15 +40,20 @@ data class PromotionDraftState(
 @Immutable
 data class VoiceCaptureUiState(
     val captureState: CaptureSessionState = CaptureSessionState.IDLE,
+    val isMeetingsPluginInstalled: Boolean = true,
     val sourceSpaceSlug: String? = null,
     val activeMeetingId: String? = null,
     val elapsedMs: Long = 0L,
     val currentSeqNo: Int = 0,
     val sealedSegmentCount: Int = 0,
     val pendingUploadCount: Int = 0,
+    val permanentFailedUploadCount: Int = 0,
     val isSyncingQueue: Boolean = false,
     val activeRoute: AudioRouteKind = AudioRouteKind.BUILTIN_MIC,
-    val activeDeviceLabel: String = "Built-in Mic",
+    val activeDeviceLabel: String = AndroidAudioRouteMonitor.DEFAULT_BUILTIN_DEVICE.label,
+    val availableInputDevices: ImmutableList<AudioInputDevice> = persistentListOf(
+        AndroidAudioRouteMonitor.DEFAULT_BUILTIN_DEVICE,
+    ),
     val routeHistory: ImmutableList<AudioRouteChangeEvent> = persistentListOf(),
     val hardwareEffects: HardwareEffectsStatus = HardwareEffectsStatus(),
     val interruptionCount: Int = 0,
@@ -59,7 +66,8 @@ data class VoiceCaptureUiState(
     val promotionDraft: PromotionDraftState = PromotionDraftState(),
 ) {
     val canOpenPersonalPromotion: Boolean
-        get() = captureState == CaptureSessionState.IDLE &&
+        get() = isMeetingsPluginInstalled &&
+            captureState == CaptureSessionState.IDLE &&
             !activeMeetingId.isNullOrBlank() &&
             sourceSpaceSlug?.startsWith("personal-") == true
 }

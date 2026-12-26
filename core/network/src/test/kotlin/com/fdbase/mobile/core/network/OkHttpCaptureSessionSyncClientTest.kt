@@ -11,33 +11,38 @@ import kotlinx.coroutines.test.runTest
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
+import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 
 class OkHttpCaptureSessionSyncClientTest {
 
     private class InMemoryVault(
-        private val token: String = "fdb_test_bearer_token",
+        private val token: String? = "fdb_test_bearer_token",
+        private val cookie: String? = null,
     ) : CredentialVault {
         override suspend fun saveCredentials(serverId: String, credentials: ServerCredentials) = Unit
         override suspend fun readCredentials(serverId: String): ServerCredentials =
-            ServerCredentials(bearerToken = token)
+            ServerCredentials(bearerToken = token, sessionCookie = cookie)
         override suspend fun saveBearerToken(serverId: String, token: String) = Unit
-        override suspend fun readBearerToken(serverId: String): String = token
+        override suspend fun readBearerToken(serverId: String): String? = token
         override suspend fun saveSessionCookie(serverId: String, cookie: String) = Unit
-        override suspend fun readSessionCookie(serverId: String): String? = null
+        override suspend fun readSessionCookie(serverId: String): String? = cookie
         override suspend fun clearServer(serverId: String) = Unit
         override suspend fun readSpkiPins(serverId: String): Set<String> = emptySet()
         override suspend fun saveSpkiPins(serverId: String, pins: Set<String>) = Unit
     }
 
     @Test
-    fun `createCaptureSession, uploadCaptureSegment (unique and dup_exact), finalize, fetch, and promote match Step 2 wire contract`() =
+    fun `createCaptureSession, uploadCaptureSegment (unique and dup_exact), finalize, fetch, and promote use Stage 3B workspace-meetings proxy routes`() =
         runTest {
             val server = MockWebServer()
-            // 1. POST /api/v1/meetings/capture-sessions (201)
+            // 1. POST /api/v1/ext/routes/workspace-meetings/capture-sessions (201)
             server.enqueue(
                 MockResponse(
                     code = 201,
@@ -59,7 +64,7 @@ class OkHttpCaptureSessionSyncClientTest {
                     """.trimIndent(),
                 ),
             )
-            // 2. POST /api/v1/meetings/capture-sessions/cs_01/segments (unique)
+            // 2. POST /api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01/segments (unique)
             server.enqueue(
                 MockResponse(
                     code = 201,
@@ -73,6 +78,7 @@ class OkHttpCaptureSessionSyncClientTest {
                           "end_ms": 30000,
                           "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                           "audio_fingerprint": "env32:v1:255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128",
+                          "vfs_file_id": "11111111-1111-4111-8111-111111111111",
                           "duration_ms": 30000,
                           "size_bytes": 960044,
                           "dedup_status": "unique",
@@ -81,7 +87,7 @@ class OkHttpCaptureSessionSyncClientTest {
                     """.trimIndent(),
                 ),
             )
-            // 3. POST /api/v1/meetings/capture-sessions/cs_01/segments (dup_exact)
+            // 3. POST /api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01/segments (dup_exact)
             server.enqueue(
                 MockResponse(
                     code = 201,
@@ -94,6 +100,7 @@ class OkHttpCaptureSessionSyncClientTest {
                           "start_ms": 0,
                           "end_ms": 30000,
                           "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          "vfs_file_id": "11111111-1111-4111-8111-111111111111",
                           "duration_ms": 30000,
                           "size_bytes": 960044,
                           "dedup_status": "dup_exact",
@@ -103,7 +110,7 @@ class OkHttpCaptureSessionSyncClientTest {
                     """.trimIndent(),
                 ),
             )
-            // 4. POST /api/v1/meetings/capture-sessions/cs_01/finalize (200)
+            // 4. POST /api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01/finalize (200)
             server.enqueue(
                 MockResponse(
                     code = 200,
@@ -128,7 +135,7 @@ class OkHttpCaptureSessionSyncClientTest {
                     """.trimIndent(),
                 ),
             )
-            // 5. GET /api/v1/meetings/capture-sessions/cs_01 (200)
+            // 5. GET /api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01 (200)
             server.enqueue(
                 MockResponse(
                     code = 200,
@@ -147,6 +154,7 @@ class OkHttpCaptureSessionSyncClientTest {
                               "start_ms": 0,
                               "end_ms": 30000,
                               "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                              "vfs_file_id": "11111111-1111-4111-8111-111111111111",
                               "dedup_status": "unique",
                               "is_duplicate": false
                             }
@@ -155,7 +163,7 @@ class OkHttpCaptureSessionSyncClientTest {
                     """.trimIndent(),
                 ),
             )
-            // 6. POST /api/v1/meetings/mtg_100/promote (201)
+            // 6. POST /api/v1/ext/routes/workspace-meetings/meetings/mtg_100/promote (201)
             server.enqueue(
                 MockResponse(
                     code = 201,
@@ -204,12 +212,14 @@ class OkHttpCaptureSessionSyncClientTest {
 
                 val sha = "a".repeat(64)
                 val fp = "env32:v1:" + (List(16) { 255 } + List(16) { 128 }).joinToString(",")
+                val vfsId = "11111111-1111-4111-8111-111111111111"
                 val segReq = UploadCaptureSegmentRequest(
                     seqNo = 1,
                     startMs = 0L,
                     endMs = 30_000L,
                     sha256 = sha,
                     audioFingerprint = fp,
+                    vfsFileId = vfsId,
                     durationMs = 30_000L,
                     sizeBytes = 960_044L,
                 )
@@ -217,6 +227,7 @@ class OkHttpCaptureSessionSyncClientTest {
                 val seg1 = client.uploadCaptureSegment(endpoint, "cs_01", segReq, idempotencyKey = "idem-seg-1")
                 assertTrue(seg1 is AppResult.Success)
                 assertEquals(SegmentDedupStatus.UNIQUE, (seg1 as AppResult.Success).value.dedupStatus)
+                assertEquals(vfsId, seg1.value.vfsFileId)
                 assertFalse(seg1.value.isDuplicate)
 
                 val segDup = client.uploadCaptureSegment(endpoint, "cs_01", segReq, idempotencyKey = "idem-seg-1")
@@ -260,10 +271,10 @@ class OkHttpCaptureSessionSyncClientTest {
                 assertEquals("mtg_100", promoted.value.promotedFromMeetingId)
                 assertEquals("team-eng", promoted.value.spaceSlug)
 
-                // Verify exact wire paths, auth headers, and serialized JSON fields
+                // Verify exact Stage 3B wire paths, auth headers, and serialized JSON fields
                 val r1 = server.takeRequest()
                 assertEquals("POST", r1.method)
-                assertEquals("/api/v1/meetings/capture-sessions", r1.target)
+                assertEquals("/api/v1/ext/routes/workspace-meetings/capture-sessions", r1.target)
                 assertEquals("Bearer fdb_test_bearer_token", r1.headers["Authorization"])
                 val body1 = r1.body?.utf8().orEmpty()
                 assertTrue(body1.contains(""""source_type":"mobile_android""""))
@@ -272,32 +283,228 @@ class OkHttpCaptureSessionSyncClientTest {
                 assertTrue(body1.contains(""""space_slug":"personal-u1""""))
 
                 val r2 = server.takeRequest()
-                assertEquals("/api/v1/meetings/capture-sessions/cs_01/segments", r2.target)
+                assertEquals("/api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01/segments", r2.target)
                 assertEquals("idem-seg-1", r2.headers["Idempotency-Key"])
                 val body2 = r2.body?.utf8().orEmpty()
                 assertTrue(body2.contains(""""seq_no":1"""))
                 assertTrue(body2.contains(""""start_ms":0"""))
                 assertTrue(body2.contains(""""end_ms":30000"""))
                 assertTrue(body2.contains(""""sha256":"$sha""""))
+                assertTrue(body2.contains(""""vfs_file_id":"$vfsId""""))
                 assertTrue(body2.contains(""""audio_fingerprint":"$fp""""))
 
                 server.takeRequest() // r3 dup segment
                 val r4 = server.takeRequest()
-                assertEquals("/api/v1/meetings/capture-sessions/cs_01/finalize", r4.target)
+                assertEquals("/api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01/finalize", r4.target)
 
                 val r5 = server.takeRequest()
                 assertEquals("GET", r5.method)
-                assertEquals("/api/v1/meetings/capture-sessions/cs_01", r5.target)
+                assertEquals("/api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01", r5.target)
 
                 val r6 = server.takeRequest()
                 assertEquals("POST", r6.method)
-                assertEquals("/api/v1/meetings/mtg_100/promote", r6.target)
+                assertEquals("/api/v1/ext/routes/workspace-meetings/meetings/mtg_100/promote", r6.target)
                 assertEquals("idem-promote-1", r6.headers["Idempotency-Key"])
                 val body6 = r6.body?.utf8().orEmpty()
                 assertTrue(body6.contains(""""target_space_slug":"team-eng""""))
                 assertTrue(body6.contains(""""strip_raw_audio":true"""))
                 assertTrue(body6.contains(""""redact_speakers":true"""))
                 assertTrue(body6.contains(""""include_voiceprint_matches":false"""))
+            } finally {
+                server.close()
+            }
+        }
+
+    @Test
+    fun `cookie authentication prepends fdbase_session prefix when raw token is stored and preserves formatted cookie`() =
+        runTest {
+            val server = MockWebServer()
+            server.enqueue(MockResponse(code = 200, body = """{"id":"cs_cookie_1","status":"recording"}"""))
+            server.enqueue(MockResponse(code = 200, body = """{"id":"cs_cookie_2","status":"recording"}"""))
+            server.start()
+
+            try {
+                val dispatcher = StandardTestDispatcher(testScheduler)
+                val endpoint = ServerEndpoint("srv-cookie", server.url("/").toString().trimEnd('/'))
+
+                // Raw cookie value without "fdbase_session=" prefix
+                val rawClient = OkHttpCaptureSessionSyncClient(
+                    httpClient = OkHttpClient(),
+                    credentialVault = InMemoryVault(token = null, cookie = "sess_raw_abc123"),
+                    ioDispatcher = dispatcher,
+                )
+                val res1 = rawClient.fetchCaptureSession(endpoint, "cs_cookie_1")
+                assertTrue(res1 is AppResult.Success)
+                val req1 = server.takeRequest()
+                assertNull(req1.headers["Authorization"])
+                assertEquals("fdbase_session=sess_raw_abc123", req1.headers["Cookie"])
+
+                // Already formatted cookie value containing "="
+                val formattedClient = OkHttpCaptureSessionSyncClient(
+                    httpClient = OkHttpClient(),
+                    credentialVault = InMemoryVault(token = null, cookie = "fdbase_session=sess_pre_456"),
+                    ioDispatcher = dispatcher,
+                )
+                val res2 = formattedClient.fetchCaptureSession(endpoint, "cs_cookie_2")
+                assertTrue(res2 is AppResult.Success)
+                val req2 = server.takeRequest()
+                assertNull(req2.headers["Authorization"])
+                assertEquals("fdbase_session=sess_pre_456", req2.headers["Cookie"])
+            } finally {
+                server.close()
+            }
+        }
+
+    @Test
+    fun `uploadAudioSegmentFile streams multi-part WAV bytes through VFS init, parts, and complete to obtain vfs_file_id`(@TempDir tempDir: File) =
+        runTest {
+            val wavBytes = ByteArray(10) { idx -> (idx + 1).toByte() }
+            val wavFile = File(tempDir, "seg_00001.wav").apply { writeBytes(wavBytes) }
+
+            val server = MockWebServer()
+            // 1. init returns part_size_bytes = 4 -> 3 parts (4 + 4 + 2 bytes)
+            server.enqueue(
+                MockResponse(
+                    code = 201,
+                    body = """
+                        {
+                          "upload_id": "up_wav_1",
+                          "space_slug": "personal-u1",
+                          "rel_path": ".meetings/capture-sessions/cs_01/seg_00001.wav",
+                          "total_size": 10,
+                          "part_size": 4,
+                          "part_size_bytes": 4,
+                          "total_parts": 3
+                        }
+                    """.trimIndent(),
+                ),
+            )
+            // 2-4. PUT part 1, 2, 3
+            server.enqueue(MockResponse(code = 200, body = """{"part_index":0,"size_bytes":4}"""))
+            server.enqueue(MockResponse(code = 200, body = """{"part_index":1,"size_bytes":4}"""))
+            server.enqueue(MockResponse(code = 200, body = """{"part_index":2,"size_bytes":2}"""))
+            // 5. complete returns authoritative space file UUID
+            server.enqueue(
+                MockResponse(
+                    code = 200,
+                    body = """
+                        {
+                          "file": {
+                            "id": "22222222-2222-4222-8222-222222222222",
+                            "space_id": "sp_personal",
+                            "space_slug": "personal-u1",
+                            "rel_path": ".meetings/capture-sessions/cs_01/seg_00001.wav",
+                            "size_bytes": 10,
+                            "mime_type": "audio/wav",
+                            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                          },
+                          "rel_path": ".meetings/capture-sessions/cs_01/seg_00001.wav",
+                          "name": "seg_00001.wav",
+                          "size_bytes": 10,
+                          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                          "refinery_status": "skipped"
+                        }
+                    """.trimIndent(),
+                ),
+            )
+            server.start()
+
+            try {
+                val dispatcher = StandardTestDispatcher(testScheduler)
+                val client = OkHttpCaptureSessionSyncClient(
+                    httpClient = OkHttpClient(),
+                    credentialVault = InMemoryVault(token = null, cookie = "cookie_vfs_tok"),
+                    ioDispatcher = dispatcher,
+                )
+                val endpoint = ServerEndpoint("srv-vfs", server.url("/").toString().trimEnd('/'))
+
+                val res = client.uploadAudioSegmentFile(
+                    endpoint = endpoint,
+                    spaceSlug = "personal-u1",
+                    relPath = ".meetings/capture-sessions/cs_01/seg_00001.wav",
+                    audioFile = wavFile,
+                )
+                assertTrue(res is AppResult.Success)
+                val blob = (res as AppResult.Success).value
+                assertEquals("22222222-2222-4222-8222-222222222222", blob.vfsFileId)
+                assertEquals("personal-u1", blob.spaceSlug)
+                assertEquals(10L, blob.sizeBytes)
+
+                val reqInit = server.takeRequest()
+                assertEquals("POST", reqInit.method)
+                assertEquals("/api/v1/spaces/personal-u1/uploads/init", reqInit.target)
+                assertEquals("fdbase_session=cookie_vfs_tok", reqInit.headers["Cookie"])
+                val initBody = reqInit.body?.utf8().orEmpty()
+                assertTrue(initBody.contains(""""path":".meetings/capture-sessions/cs_01/seg_00001.wav""""))
+                assertTrue(initBody.contains(""""size_bytes":10"""))
+                assertTrue(initBody.contains(""""mime_type":"audio/wav""""))
+
+                val reqPart1 = server.takeRequest()
+                assertEquals("PUT", reqPart1.method)
+                assertEquals("/api/v1/spaces/personal-u1/uploads/up_wav_1/parts/1", reqPart1.target)
+                assertEquals("fdbase_session=cookie_vfs_tok", reqPart1.headers["Cookie"])
+                assertArrayEquals(byteArrayOf(1, 2, 3, 4), reqPart1.body?.toByteArray())
+
+                val reqPart2 = server.takeRequest()
+                assertEquals("PUT", reqPart2.method)
+                assertEquals("/api/v1/spaces/personal-u1/uploads/up_wav_1/parts/2", reqPart2.target)
+                assertArrayEquals(byteArrayOf(5, 6, 7, 8), reqPart2.body?.toByteArray())
+
+                val reqPart3 = server.takeRequest()
+                assertEquals("PUT", reqPart3.method)
+                assertEquals("/api/v1/spaces/personal-u1/uploads/up_wav_1/parts/3", reqPart3.target)
+                assertArrayEquals(byteArrayOf(9, 10), reqPart3.body?.toByteArray())
+
+                val reqComplete = server.takeRequest()
+                assertEquals("POST", reqComplete.method)
+                assertEquals("/api/v1/spaces/personal-u1/uploads/up_wav_1/complete", reqComplete.target)
+                assertEquals("fdbase_session=cookie_vfs_tok", reqComplete.headers["Cookie"])
+            } finally {
+                server.close()
+            }
+        }
+
+    @Test
+    fun `uploadAudioSegmentFile fails cleanly when complete response lacks vfs file id or local file is missing`(@TempDir tempDir: File) =
+        runTest {
+            val server = MockWebServer()
+            server.enqueue(
+                MockResponse(
+                    code = 201,
+                    body = """{"upload_id":"up_bad","part_size_bytes":1024,"total_parts":1}""",
+                ),
+            )
+            server.enqueue(MockResponse(code = 200, body = """{"part_index":0,"size_bytes":4}"""))
+            server.enqueue(MockResponse(code = 200, body = """{"rel_path":".meetings/x.wav","size_bytes":4}"""))
+            server.start()
+
+            try {
+                val dispatcher = StandardTestDispatcher(testScheduler)
+                val client = OkHttpCaptureSessionSyncClient(
+                    httpClient = OkHttpClient(),
+                    credentialVault = InMemoryVault(),
+                    ioDispatcher = dispatcher,
+                )
+                val endpoint = ServerEndpoint("srv-1", server.url("/").toString().trimEnd('/'))
+
+                // Missing local file -> fails before any network call
+                val missingRes = client.uploadAudioSegmentFile(
+                    endpoint = endpoint,
+                    spaceSlug = "personal-u1",
+                    relPath = ".meetings/x.wav",
+                    audioFile = File(tempDir, "does_not_exist.wav"),
+                )
+                assertTrue(missingRes is AppResult.Failure)
+
+                // Existing file but server complete omits file.id -> fails
+                val existing = File(tempDir, "ok.wav").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+                val badResp = client.uploadAudioSegmentFile(
+                    endpoint = endpoint,
+                    spaceSlug = "personal-u1",
+                    relPath = ".meetings/x.wav",
+                    audioFile = existing,
+                )
+                assertTrue(badResp is AppResult.Failure)
             } finally {
                 server.close()
             }

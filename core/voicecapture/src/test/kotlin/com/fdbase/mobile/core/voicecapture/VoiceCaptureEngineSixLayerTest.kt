@@ -1,5 +1,6 @@
 package com.fdbase.mobile.core.voicecapture
 
+import android.telephony.TelephonyManager
 import com.fdbase.mobile.core.common.AppResult
 import com.fdbase.mobile.core.common.ErrorCause
 import com.fdbase.mobile.core.common.ErrorLocale
@@ -20,26 +21,35 @@ import com.fdbase.mobile.core.network.FinalizeCaptureSessionRequest
 import com.fdbase.mobile.core.network.PromoteMeetingRequest
 import com.fdbase.mobile.core.network.ServerEndpoint
 import com.fdbase.mobile.core.network.UploadCaptureSegmentRequest
+import com.fdbase.mobile.core.network.UploadedAudioBlobInfo
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class VoiceCaptureEngineSixLayerTest {
 
-    private class FakeForegroundController : MicrophoneForegroundController {
+    private class FakeForegroundController(
+        private val events: MutableList<String> = mutableListOf(),
+    ) : MicrophoneForegroundController {
         override var isRunning: Boolean = false
         val notifications = mutableListOf<ForegroundCaptureNotification>()
         override fun startForegroundCapture(notification: ForegroundCaptureNotification): Boolean {
             isRunning = true
             notifications.add(notification)
+            events.add("fgs_start")
             return true
         }
         override fun updateNotification(notification: ForegroundCaptureNotification) {
@@ -47,13 +57,21 @@ class VoiceCaptureEngineSixLayerTest {
         }
         override fun stopForegroundCapture() {
             isRunning = false
+            events.add("fgs_stop")
         }
     }
 
-    private class FakeAudioFocusController(var grantFocus: Boolean = true) : AudioFocusController {
+    private class FakeAudioFocusController(
+        var grantFocus: Boolean = true,
+        private val events: MutableList<String> = mutableListOf(),
+    ) : AudioFocusController {
         var listener: ((AudioFocusEvent) -> Unit)? = null
         var abandoned: Boolean = false
+        var requestCount: Int = 0
+
         override fun requestFocus(listener: (AudioFocusEvent) -> Unit): Boolean {
+            requestCount++
+            events.add("focus_request")
             if (!grantFocus) return false
             this.listener = listener
             abandoned = false
@@ -62,14 +80,17 @@ class VoiceCaptureEngineSixLayerTest {
         override fun abandonFocus() {
             abandoned = true
             listener = null
+            events.add("focus_abandon")
         }
     }
 
     private class FakeAudioRouteMonitor(
         var device: AudioInputDevice = AndroidAudioRouteMonitor.DEFAULT_BUILTIN_DEVICE,
+        var allDevices: List<AudioInputDevice> = listOf(device),
     ) : AudioRouteMonitor {
         var listener: ((AudioInputDevice) -> Unit)? = null
         override fun currentInputDevice(): AudioInputDevice = device
+        override fun availableInputDevices(): List<AudioInputDevice> = allDevices
         override fun startMonitoring(onRouteChanged: (AudioInputDevice) -> Unit) {
             listener = onRouteChanged
         }
@@ -78,6 +99,9 @@ class VoiceCaptureEngineSixLayerTest {
         }
         fun simulateSwitch(next: AudioInputDevice) {
             device = next
+            if (allDevices.none { it.id == next.id }) {
+                allDevices = allDevices + next
+            }
             listener?.invoke(next)
         }
     }
@@ -101,7 +125,10 @@ class VoiceCaptureEngineSixLayerTest {
         }
     }
 
-    private class FakeAudioInputSource : AudioInputSource {
+    private class FakeAudioInputSource(
+        var startSucceeds: Boolean = true,
+        private val events: MutableList<String> = mutableListOf(),
+    ) : AudioInputSource {
         override var audioSessionId: Int = 42
         override var isCapturing: Boolean = false
         var rebindCount: Int = 0
@@ -112,6 +139,8 @@ class VoiceCaptureEngineSixLayerTest {
             preferredDevice: AudioInputDevice?,
             onPcmFrame: (ByteArray) -> Unit,
         ): Boolean {
+            events.add("audio_start")
+            if (!startSucceeds) return false
             isCapturing = true
             lastDevice = preferredDevice
             return true
@@ -127,14 +156,17 @@ class VoiceCaptureEngineSixLayerTest {
 
         override fun stop() {
             isCapturing = false
+            events.add("audio_stop")
         }
     }
 
     private class RecordingSyncClient(var offline: Boolean = false) : CaptureSessionSyncClient {
         val createdRequests = mutableListOf<CreateCaptureSessionRequest>()
+        val uploadedAudioBlobs = mutableListOf<String>()
         val uploadedSegments = mutableListOf<UploadCaptureSegmentRequest>()
         val finalizedRequests = mutableListOf<FinalizeCaptureSessionRequest>()
         val promotedRequests = mutableListOf<Pair<String, PromoteMeetingRequest>>()
+        private val vfsSeq = AtomicInteger(0)
 
         override suspend fun createCaptureSession(
             endpoint: ServerEndpoint,
@@ -149,11 +181,36 @@ class VoiceCaptureEngineSixLayerTest {
             return AppResult.Success(
                 CaptureSessionInfo(
                     id = "cs_srv_01",
-                    spaceSlug = request.spaceSlug,
+                    spaceSlug = request.spaceSlug ?: "personal-default",
                     deviceId = request.deviceId,
                     sourceType = request.sourceType,
                     channelLayout = request.channelLayout,
                     status = "recording",
+                ),
+            )
+        }
+
+        override suspend fun uploadAudioSegmentFile(
+            endpoint: ServerEndpoint,
+            spaceSlug: String,
+            relPath: String,
+            audioFile: File,
+            mimeType: String,
+        ): AppResult<UploadedAudioBlobInfo> {
+            if (offline) {
+                return AppResult.Failure(
+                    HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline"), ErrorLocale.ZH),
+                )
+            }
+            assertTrue(audioFile.isFile && audioFile.length() > 0L)
+            uploadedAudioBlobs.add(relPath)
+            val idx = vfsSeq.incrementAndGet()
+            return AppResult.Success(
+                UploadedAudioBlobInfo(
+                    vfsFileId = "00000000-0000-4000-8000-${idx.toString().padStart(12, '0')}",
+                    spaceSlug = spaceSlug,
+                    relPath = relPath,
+                    sizeBytes = audioFile.length(),
                 ),
             )
         }
@@ -169,6 +226,7 @@ class VoiceCaptureEngineSixLayerTest {
                     HumanErrorPresenter.present(ErrorCause.NetworkUnavailable("offline"), ErrorLocale.ZH),
                 )
             }
+            assertFalse(request.vfsFileId.isNullOrBlank(), "Segment registration must include real vfs_file_id")
             uploadedSegments.add(request)
             return AppResult.Success(
                 CaptureAudioSegmentInfo(
@@ -179,6 +237,7 @@ class VoiceCaptureEngineSixLayerTest {
                     endMs = request.endMs,
                     sha256 = request.sha256,
                     audioFingerprint = request.audioFingerprint,
+                    vfsFileId = request.vfsFileId,
                     dedupStatus = SegmentDedupStatus.UNIQUE,
                     isDuplicate = false,
                 ),
@@ -255,6 +314,146 @@ class VoiceCaptureEngineSixLayerTest {
         assertTrue(sm.transition(CaptureSessionState.FINALIZING, "stop"))
         assertTrue(sm.transition(CaptureSessionState.IDLE, "done"))
     }
+
+    @Test
+    fun `startCapture validates AudioRecord before starting foreground service and uses Chinese notification copy`(@TempDir tempDir: File) =
+        runTest {
+            // Case 1: AudioRecord init fails -> FGS MUST NEVER be started (avoids Android 14–16 crash)
+            val failEvents = mutableListOf<String>()
+            val fgFail = FakeForegroundController(failEvents)
+            val engineFail = VoiceCaptureEngine(
+                storageRootDir = File(tempDir, "fail"),
+                foregroundController = fgFail,
+                audioFocusController = FakeAudioFocusController(events = failEvents),
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = FakeAudioInputSource(startSucceeds = false, events = failEvents),
+                syncClient = RecordingSyncClient(),
+            )
+            assertFalse(engineFail.startCapture(VoiceCaptureStartRequest(deviceId = "d1")))
+            assertEquals(listOf("focus_request", "audio_start", "focus_abandon"), failEvents)
+            assertFalse(fgFail.isRunning)
+            assertTrue(fgFail.notifications.isEmpty())
+
+            // Case 2: AudioRecord succeeds -> audio_start happens strictly before fgs_start, Chinese notification copy
+            val okEvents = mutableListOf<String>()
+            val fgOk = FakeForegroundController(okEvents)
+            val engineOk = VoiceCaptureEngine(
+                storageRootDir = File(tempDir, "ok"),
+                foregroundController = fgOk,
+                audioFocusController = FakeAudioFocusController(events = okEvents),
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = FakeAudioInputSource(startSucceeds = true, events = okEvents),
+                syncClient = RecordingSyncClient(),
+            )
+            assertTrue(engineOk.startCapture(VoiceCaptureStartRequest(deviceId = "d1")))
+            assertEquals(listOf("focus_request", "audio_start", "fgs_start"), okEvents)
+            assertEquals("正在录音", fgOk.notifications.first().title)
+            assertTrue(fgOk.notifications.first().detail.contains("本机麦克风"))
+        }
+
+    @Test
+    fun `permanent AUDIOFOCUS_LOSS requires explicit focus re-acquisition on resumeFromInterruption`(@TempDir tempDir: File) =
+        runTest {
+            val focus = FakeAudioFocusController()
+            val engine = VoiceCaptureEngine(
+                storageRootDir = tempDir,
+                foregroundController = FakeForegroundController(),
+                audioFocusController = focus,
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = FakeAudioInputSource(),
+                syncClient = RecordingSyncClient(),
+                storageSpaceProvider = object : StorageSpaceProvider {
+                    override fun usableBytes(directory: File): Long = 500L * 1024L * 1024L
+                },
+            )
+
+            assertTrue(engine.startCapture(VoiceCaptureStartRequest(deviceId = "d1")))
+            assertEquals(1, focus.requestCount)
+
+            // Permanent focus loss
+            focus.listener?.invoke(AudioFocusEvent.LOSS)
+            assertEquals(CaptureSessionState.INTERRUPTED, engine.snapshot.value.state)
+
+            // Re-acquire rejected -> stays INTERRUPTED with AUDIO_FOCUS_DENIED
+            focus.grantFocus = false
+            assertFalse(engine.resumeFromInterruption())
+            assertEquals(2, focus.requestCount)
+            assertEquals(CaptureSessionState.INTERRUPTED, engine.snapshot.value.state)
+            assertEquals(VoiceCaptureErrorCode.AUDIO_FOCUS_DENIED, engine.snapshot.value.errorCode)
+
+            // Re-acquire granted -> resumes RECORDING cleanly
+            focus.grantFocus = true
+            assertTrue(engine.resumeFromInterruption())
+            assertEquals(3, focus.requestCount)
+            assertEquals(CaptureSessionState.RECORDING, engine.snapshot.value.state)
+            assertNull(engine.snapshot.value.errorCode)
+        }
+
+    @Test
+    fun `rolling segment disk write executes off the real-time onPcmFrame thread on single-threaded IO pipeline`(@TempDir tempDir: File) =
+        runTest {
+            val writerThreads = CopyOnWriteArrayList<String>()
+            val writeLatch = CountDownLatch(1)
+            val syncClient = RecordingSyncClient()
+            val endpoint = ServerEndpoint("srv-io", "https://box.example.com")
+
+            val engine = VoiceCaptureEngine(
+                storageRootDir = tempDir,
+                foregroundController = FakeForegroundController(),
+                audioFocusController = FakeAudioFocusController(),
+                audioRouteMonitor = FakeAudioRouteMonitor(),
+                hardwareEffectsController = FakeHardwareEffectsController(),
+                audioInputSource = FakeAudioInputSource(),
+                syncClient = syncClient,
+                writerConfig = SegmentWriterConfig(
+                    sampleRateHz = 16_000,
+                    minSegmentDurationMs = 1_000L,
+                    maxSegmentDurationMs = 1_000L,
+                    minFreeStorageBytes = 1024L,
+                ),
+                storageSpaceProvider = object : StorageSpaceProvider {
+                    override fun usableBytes(directory: File): Long {
+                        writerThreads.add(Thread.currentThread().name)
+                        writeLatch.countDown()
+                        return 500L * 1024L * 1024L
+                    }
+                },
+            )
+
+            assertTrue(
+                engine.startCapture(
+                    VoiceCaptureStartRequest(
+                        endpoint = endpoint,
+                        spaceSlug = "personal-u1",
+                        deviceId = "d-io",
+                    ),
+                ),
+            )
+
+            val callerThreadName = Thread.currentThread().name
+            // Feed 1s PCM -> triggers roll, offloaded to Dispatchers.IO.limitedParallelism(1)
+            engine.onPcmFrame(pcmChunk(1_000))
+            assertTrue(writeLatch.await(3, TimeUnit.SECONDS), "Off-thread disk write should execute")
+            engine.awaitPendingDiskWrites()
+
+            assertTrue(writerThreads.isNotEmpty())
+            assertTrue(
+                writerThreads.all { it != callerThreadName },
+                "WAV encoding & fd.sync() must run off the real-time audio caller thread ($callerThreadName vs $writerThreads)",
+            )
+            assertEquals(1, engine.snapshot.value.sealedSegmentCount)
+            assertEquals(1, engine.uploadQueue.pendingCount())
+
+            val outcome = engine.finalizeCapture(endpoint = endpoint, title = "Off-thread test")
+            assertEquals(1, outcome.sealedSegments)
+            assertEquals(1, syncClient.uploadedAudioBlobs.size)
+            assertEquals(1, syncClient.uploadedSegments.size)
+            assertNull(engine.snapshot.value.localSessionId)
+            assertNull(engine.snapshot.value.remoteSessionId)
+        }
 
     @Test
     fun `Layers 1 to 6 end-to-end interruption sealing, BT route hot-swap, hardware effects, finalize, and explicit promotion`(@TempDir tempDir: File) =
@@ -339,13 +538,14 @@ class VoiceCaptureEngineSixLayerTest {
             engine.onPhoneCallStateChanged(inCall = false)
             assertEquals(CaptureSessionState.RECORDING, engine.snapshot.value.state)
 
-            // Feed 2 final seconds and finalize -> seals segment #3, flushes all 3 segments, calls finalize
+            // Feed 2 final seconds and finalize -> seals segment #3, uploads all 3 WAV blobs + registers, calls finalize
             repeat(2) { engine.onPcmFrame(pcmChunk(1_000, amplitude = 5000)) }
             val outcome = engine.finalizeCapture(endpoint = endpoint, title = "Product Review")
             assertEquals(CaptureSessionState.IDLE, engine.snapshot.value.state)
             assertFalse(fg.isRunning)
             assertTrue(focus.abandoned)
             assertEquals(3, outcome.sealedSegments)
+            assertEquals(3, syncClient.uploadedAudioBlobs.size)
             assertEquals(3, syncClient.uploadedSegments.size)
             assertEquals(listOf(1, 2, 3), syncClient.uploadedSegments.map { it.seqNo })
             assertEquals(0, engine.uploadQueue.pendingCount())
@@ -422,13 +622,14 @@ class VoiceCaptureEngineSixLayerTest {
             focus.listener?.invoke(AudioFocusEvent.LOSS_TRANSIENT)
             assertEquals(1, engine.uploadQueue.pendingCount())
 
-            // Network recovers -> flush lazily registers remote session & uploads pending segment
+            // Network recovers -> flush lazily registers remote session, uploads WAV blob & registers segment
             syncClient.offline = false
             val report = engine.flushPendingUploads(endpoint = endpoint, forceAll = true)
             assertEquals(1, report.uploadedCount)
             assertEquals(0, report.remainingCount)
             assertEquals("cs_srv_01", engine.snapshot.value.remoteSessionId)
             assertEquals(1, syncClient.createdRequests.size)
+            assertEquals(1, syncClient.uploadedAudioBlobs.size)
         }
 
     @Test
@@ -544,11 +745,13 @@ class VoiceCaptureEngineSixLayerTest {
         }
 
     @Test
-    fun `AndroidMicrophoneForegroundService uses START_NOT_STICKY and stops on null intent restart`() {
+    fun `AndroidMicrophoneForegroundService uses START_NOT_STICKY, Chinese defaults, and safe post-promotion stop guard`() {
         assertEquals(
             android.app.Service.START_NOT_STICKY,
             AndroidMicrophoneForegroundService.SERVICE_START_MODE,
         )
+        assertEquals("会议收音", AndroidMicrophoneForegroundService.CHANNEL_NAME)
+        assertEquals("正在进行会议收音", AndroidMicrophoneForegroundService.DEFAULT_TITLE)
         assertEquals(
             AndroidMicrophoneForegroundService.MicServiceStartDisposition.STOP_SELF,
             AndroidMicrophoneForegroundService.resolveStartDisposition(null),
@@ -565,6 +768,39 @@ class VoiceCaptureEngineSixLayerTest {
             AndroidMicrophoneForegroundService.MicServiceStartDisposition.START_FOREGROUND,
             AndroidMicrophoneForegroundService.resolveStartDisposition(AndroidMicrophoneForegroundService.ACTION_UPDATE),
         )
+        assertTrue(AndroidMicrophoneForegroundService.shouldStopImmediatelyAfterPromotion(intentToken = 5L, currentToken = 6L))
+        assertFalse(AndroidMicrophoneForegroundService.shouldStopImmediatelyAfterPromotion(intentToken = 6L, currentToken = 6L))
+    }
+
+    @Test
+    fun `AndroidPhoneCallStateObserver maps telephony call states deterministically`() {
+        assertTrue(AndroidPhoneCallStateObserver.mapCallStateToInCall(TelephonyManager.CALL_STATE_RINGING))
+        assertTrue(AndroidPhoneCallStateObserver.mapCallStateToInCall(TelephonyManager.CALL_STATE_OFFHOOK))
+        assertFalse(AndroidPhoneCallStateObserver.mapCallStateToInCall(TelephonyManager.CALL_STATE_IDLE))
+    }
+
+    @Test
+    fun `AndroidAudioRecordInputSource activates preferredDevice routing and releases on failure or stop`() {
+        val activatedDevices = mutableListOf<AudioInputDevice?>()
+        val releaseCalls = AtomicInteger(0)
+        val fakeBridge = object : AudioRoutingBridge {
+            override fun activatePreferredRoute(preferredDevice: AudioInputDevice?): android.media.AudioDeviceInfo? {
+                activatedDevices.add(preferredDevice)
+                return null
+            }
+
+            override fun releaseRoute() {
+                releaseCalls.incrementAndGet()
+            }
+        }
+        val source = AndroidAudioRecordInputSource(audioManager = null, customRoutingBridge = fakeBridge)
+        val btDevice = AudioInputDevice(id = 9, kind = AudioRouteKind.BLUETOOTH_SCO, label = "蓝牙耳机")
+        // In JVM unit test environment AudioRecord.getMinBufferSize returns 0 -> start returns false,
+        // verifying both preferredDevice activation and immediate route cleanup on init failure.
+        val started = source.start(sampleRateHz = 16_000, preferredDevice = btDevice, onPcmFrame = {})
+        assertFalse(started)
+        assertEquals(listOf(btDevice), activatedDevices)
+        assertTrue(releaseCalls.get() >= 2, "Expected stop()+init-failure route cleanup")
     }
 
     @Test
@@ -599,7 +835,7 @@ class VoiceCaptureEngineSixLayerTest {
                 ),
             )
 
-            val startedLatch = java.util.concurrent.CountDownLatch(1)
+            val startedLatch = CountDownLatch(1)
             val stopProducer = java.util.concurrent.atomic.AtomicBoolean(false)
             val chunk = pcmChunk(500, amplitude = 4000)
 
@@ -610,7 +846,7 @@ class VoiceCaptureEngineSixLayerTest {
                 }
             }
             audioThread.start()
-            assertTrue(startedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
             Thread.sleep(25)
 
             // Concurrently abort & purge while zombie audio thread continues invoking onPcmFrame
